@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bt_core::{
@@ -30,6 +30,7 @@ use crate::modals::{
     ExistingFilesAction, FilesTabAction, PrefsTab, PropertiesDialog, RemoveConfirmAction,
     RemoveConfirmDialog,
 };
+use crate::tray::{send_completion_notification, TrayCommand, TrayController};
 use crate::PeercraftUi;
 
 const SPEED_HISTORY_CAPACITY: usize = 90;
@@ -203,6 +204,16 @@ pub struct PeercraftApp {
     // External CLI %U & single-instance IPC inputs
     pending_launch_inputs: VecDeque<LaunchInput>,
     ipc_rx: Option<mpsc::Receiver<LaunchInput>>,
+
+    // System tray & desktop notifications
+    tray: Option<TrayController>,
+    tray_rx: Option<mpsc::Receiver<TrayCommand>>,
+    tray_repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    notify_err_tx: mpsc::Sender<String>,
+    notify_err_rx: mpsc::Receiver<String>,
+    window_hidden: bool,
+    hidden_since: Option<Instant>,
+    quitting: bool,
 }
 
 impl PeercraftApp {
@@ -223,11 +234,13 @@ impl PeercraftApp {
             message: "Peercraft started (engine ready).".to_owned(),
         });
 
+        let (notify_err_tx, notify_err_rx) = mpsc::channel();
+        let tray_repaint_ctx = Arc::new(Mutex::new(Some(cc.egui_ctx.clone())));
         Self {
             ui: PeercraftUi::new(default_download_dir),
             bridge,
             settings,
-            prefs_tab: PrefsTab::Connection,
+            prefs_tab: PrefsTab::General,
             show_toolbar: true,
             show_sidebar: true,
             show_details: true,
@@ -261,6 +274,164 @@ impl PeercraftApp {
             filter_logs_selected: false,
             pending_launch_inputs: VecDeque::new(),
             ipc_rx: None,
+            tray: None,
+            tray_rx: None,
+            tray_repaint_ctx,
+            notify_err_tx,
+            notify_err_rx,
+            window_hidden: false,
+            hidden_since: None,
+            quitting: false,
+        }
+    }
+
+    /// Spawns the native Linux StatusNotifierItem tray icon if supported by the desktop session.
+    pub fn with_tray(
+        mut self,
+        ctx: &egui::Context,
+        icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    ) -> Self {
+        if let Ok(mut guard) = self.tray_repaint_ctx.lock() {
+            *guard = Some(ctx.clone());
+        }
+        let (tray, rx) = TrayController::spawn(Arc::clone(&self.tray_repaint_ctx), icon_rgba);
+        self.tray = tray;
+        self.tray_rx = Some(rx);
+        self
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.window_hidden = true;
+        self.hidden_since = Some(Instant::now());
+        if std::env::var_os("DISPLAY").is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if let Some(ref mut tray) = self.tray {
+            tray.set_window_hidden(true);
+        }
+    }
+
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.window_hidden = false;
+        self.hidden_since = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if std::env::var_os("DISPLAY").is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        if let Some(ref mut tray) = self.tray {
+            tray.set_window_hidden(false);
+        }
+        ctx.request_repaint();
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        if let Some(ref tray) = self.tray {
+            tray.shutdown();
+        }
+        self.bridge.send_command(EngineCommand::Shutdown);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn drain_tray_commands(&mut self, ctx: &egui::Context) {
+        let mut cmds = Vec::new();
+        if let Some(ref rx) = self.tray_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    self.restore_from_tray(ctx);
+                }
+                TrayCommand::ToggleVisibility => {
+                    if self.window_hidden {
+                        self.restore_from_tray(ctx);
+                    } else {
+                        self.hide_to_tray(ctx);
+                    }
+                }
+                TrayCommand::ResumeAll => {
+                    let hashes: Vec<InfoHash> = self
+                        .ui
+                        .snapshot
+                        .torrents
+                        .iter()
+                        .filter(|t| {
+                            matches!(
+                                t.status,
+                                TorrentStatus::Stopped
+                                    | TorrentStatus::Paused
+                                    | TorrentStatus::Error
+                            )
+                        })
+                        .map(|t| t.info_hash)
+                        .collect();
+                    for h in hashes {
+                        self.ui.resume_torrent(h);
+                    }
+                }
+                TrayCommand::PauseAll => {
+                    let hashes: Vec<InfoHash> = self
+                        .ui
+                        .snapshot
+                        .torrents
+                        .iter()
+                        .filter(|t| {
+                            matches!(
+                                t.status,
+                                TorrentStatus::Downloading
+                                    | TorrentStatus::Seeding
+                                    | TorrentStatus::FetchingMetadata
+                                    | TorrentStatus::Queued
+                            )
+                        })
+                        .map(|t| t.info_hash)
+                        .collect();
+                    for h in hashes {
+                        self.ui.pause_torrent(h);
+                    }
+                }
+                TrayCommand::Quit => {
+                    self.request_quit(ctx);
+                }
+            }
+        }
+    }
+
+    fn update_tray_tooltip(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
+        let (down_bps, up_bps) = self.global_speeds();
+        let downloading = self
+            .ui
+            .snapshot
+            .torrents
+            .iter()
+            .filter(|t| t.status == TorrentStatus::Downloading)
+            .count();
+        let seeding = self
+            .ui
+            .snapshot
+            .torrents
+            .iter()
+            .filter(|t| t.status == TorrentStatus::Seeding)
+            .count();
+        let tooltip = format!(
+            "Peercraft — ↓ {} / ↑ {} ({downloading} down, {seeding} seed)",
+            format_speed(down_bps),
+            format_speed(up_bps),
+        );
+        if let Some(ref mut tray) = self.tray {
+            tray.update_tooltip(tooltip);
         }
     }
 
@@ -286,7 +457,7 @@ impl PeercraftApp {
             }
         }
         if notify_window {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.restore_from_tray(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
             ));
@@ -491,7 +662,15 @@ impl PeercraftApp {
         self.ui.apply_snapshot(snapshot);
 
         for ev in self.bridge.drain_events() {
+            if let EngineEvent::TorrentCompleted { ref name, .. } = ev {
+                if self.settings.desktop_notifications {
+                    send_completion_notification(name.clone(), Some(self.notify_err_tx.clone()));
+                }
+            }
             self.push_log(event_torrent_id(&ev), format_event(&ev));
+        }
+        while let Ok(err_msg) = self.notify_err_rx.try_recv() {
+            self.push_log(None, err_msg);
         }
 
         if self.last_sample_at.elapsed() >= Duration::from_secs(1) {
@@ -671,9 +850,8 @@ impl PeercraftApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Exit").clicked() {
-                            self.bridge.send_command(EngineCommand::Shutdown);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if ui.button("Quit (Ctrl+Q)").clicked() {
+                            self.request_quit(ctx);
                             ui.close_menu();
                         }
                     });
@@ -2108,8 +2286,46 @@ impl PeercraftApp {
 
 impl eframe::App for PeercraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(mut guard) = self.tray_repaint_ctx.lock() {
+            *guard = Some(ctx.clone());
+        }
+        // On pure Wayland (no DISPLAY) where hide_to_tray uses Minimized(true), sync `window_hidden`
+        // if the user unminimizes directly from the taskbar.
+        if self.window_hidden
+            && std::env::var_os("DISPLAY").is_none()
+            && self
+                .hidden_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+            && ctx.input(|i| i.viewport().minimized) == Some(false)
+        {
+            self.window_hidden = false;
+            self.hidden_since = None;
+            if let Some(ref mut tray) = self.tray {
+                tray.set_window_hidden(false);
+            }
+        }
+
         self.sync_engine();
         self.drain_launch_inputs(ctx);
+        self.drain_tray_commands(ctx);
+        self.update_tray_tooltip();
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.request_quit(ctx);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let tray_available = self.tray.as_ref().is_some_and(TrayController::is_running);
+            if !self.quitting && self.settings.close_to_tray && tray_available {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            } else if !self.quitting {
+                self.quitting = true;
+                if let Some(ref tray) = self.tray {
+                    tray.shutdown();
+                }
+                self.bridge.send_command(EngineCommand::Shutdown);
+            }
+        }
 
         self.render_menu_bar(ctx);
         self.render_toolbar(ctx);
@@ -2834,7 +3050,8 @@ fn event_torrent_id(ev: &EngineEvent) -> Option<InfoHash> {
         EngineEvent::TorrentAdded(h)
         | EngineEvent::TorrentRemoved(h)
         | EngineEvent::PieceVerified { info_hash: h, .. }
-        | EngineEvent::StatusChanged { info_hash: h, .. } => Some(*h),
+        | EngineEvent::StatusChanged { info_hash: h, .. }
+        | EngineEvent::TorrentCompleted { info_hash: h, .. } => Some(*h),
         EngineEvent::Log { info_hash, .. } | EngineEvent::Error { info_hash, .. } => *info_hash,
     }
 }
@@ -2848,6 +3065,9 @@ fn format_event(ev: &EngineEvent) -> String {
         } => format!("[piece] {info_hash} verified piece #{piece_index}"),
         EngineEvent::StatusChanged { info_hash, status } => {
             format!("[status] {info_hash} -> {status:?}")
+        }
+        EngineEvent::TorrentCompleted { name, .. } => {
+            format!("[completed] '{name}' finished downloading")
         }
         EngineEvent::Log { info_hash, message } => match info_hash {
             Some(h) => format!("{message} ({})", &h.to_hex()[..8]),

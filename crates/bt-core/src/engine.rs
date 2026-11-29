@@ -345,6 +345,13 @@ pub enum EngineEvent {
         info_hash: InfoHash,
         status: TorrentStatus,
     },
+    /// Emitted once when an active `Downloading` torrent verifies its final wanted piece
+    /// and transitions to `Seeding`.
+    TorrentCompleted {
+        info_hash: InfoHash,
+        name: String,
+        save_dir: PathBuf,
+    },
     /// Human-readable progress line (tracker announces, metadata fetch, peers) for the Logger.
     Log {
         info_hash: Option<InfoHash>,

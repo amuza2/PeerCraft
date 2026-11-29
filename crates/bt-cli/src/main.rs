@@ -168,6 +168,9 @@ async fn run_download(path: &Path, out_dir: PathBuf, port: u16) -> Result<(), St
                             break;
                         }
                     }
+                    Ok(EngineEvent::TorrentCompleted { name, save_dir, .. }) => {
+                        println!("[completed] '{name}' saved to {}", save_dir.display());
+                    }
                     Ok(EngineEvent::Error { message, .. }) => {
                         eprintln!("[warn] {message}");
                     }

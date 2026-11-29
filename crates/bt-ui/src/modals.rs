@@ -23,6 +23,7 @@ const ACCENT_BLUE: Color32 = Color32::from_rgb(0, 120, 215);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefsTab {
+    General,
     Connection,
     Bandwidth,
     BitTorrent,
@@ -32,6 +33,7 @@ pub enum PrefsTab {
 impl PrefsTab {
     const fn title(self) -> &'static str {
         match self {
+            Self::General => "General",
             Self::Connection => "Connection",
             Self::Bandwidth => "Bandwidth",
             Self::BitTorrent => "BitTorrent",
@@ -104,6 +106,7 @@ pub fn render_preferences_modal(
             .show(vp_ctx, |ui| {
                 ui.add_space(6.0);
                 for tab in [
+                    PrefsTab::General,
                     PrefsTab::Connection,
                     PrefsTab::Bandwidth,
                     PrefsTab::BitTorrent,
@@ -155,6 +158,7 @@ pub fn render_preferences_modal(
                 .id_salt(("prefs_page_scroll", *active_tab as u8))
                 .auto_shrink([false, false])
                 .show(ui, |ui| match *active_tab {
+                    PrefsTab::General => render_general_page(ui, settings),
                     PrefsTab::Connection => render_connection_page(ui, settings, download_dir),
                     PrefsTab::Bandwidth => render_bandwidth_page(ui, settings),
                     PrefsTab::BitTorrent => render_bittorrent_page(ui, settings),
@@ -167,6 +171,22 @@ pub fn render_preferences_modal(
         *open = false;
     }
     (saved, theme_changed)
+}
+
+fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
+    Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Behavior").strong());
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut settings.close_to_tray,
+            "Minimize to system tray when closing window",
+        );
+        ui.checkbox(
+            &mut settings.desktop_notifications,
+            "Show desktop notification when a torrent finishes",
+        );
+    });
 }
 
 fn render_connection_page(

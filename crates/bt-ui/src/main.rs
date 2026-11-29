@@ -174,16 +174,24 @@ fn main() -> eframe::Result {
         .with_title("Peercraft")
         .with_inner_size([1120.0, 700.0])
         .with_min_inner_size([760.0, 480.0]);
+    let mut tray_icon_rgba: Option<(u32, u32, Vec<u8>)> = None;
     if let Ok(icon) =
         eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/peercraft-128.png"))
     {
+        tray_icon_rgba = Some((icon.width, icon.height, icon.rgba.clone()));
         viewport = viewport.with_icon(icon);
     }
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_some() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            winit::platform::x11::EventLoopBuilderExtX11::with_x11(builder);
+        }));
+    }
 
     eframe::run_native(
         "Peercraft",
@@ -194,7 +202,8 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(
                 PeercraftApp::new(cc, default_dir, initial_settings, Box::new(bridge))
-                    .with_launch_inputs(initial_inputs, Some(ipc_rx)),
+                    .with_launch_inputs(initial_inputs, Some(ipc_rx))
+                    .with_tray(&cc.egui_ctx, tray_icon_rgba),
             ))
         }),
     )

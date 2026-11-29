@@ -104,6 +104,8 @@ pub struct EngineSettings {
     pub allow_incoming_legacy: bool,
 
     // UI & Labels
+    pub close_to_tray: bool,
+    pub desktop_notifications: bool,
     pub labels: Vec<String>,
 }
 
@@ -144,6 +146,8 @@ impl Default for EngineSettings {
             encryption_mode: EncryptionMode::Enabled,
             allow_incoming_legacy: true,
 
+            close_to_tray: true,
+            desktop_notifications: true,
             labels: vec!["Books".to_owned(), "Linux".to_owned(), "Media".to_owned()],
         }
     }
@@ -217,6 +221,8 @@ impl EngineSettings {
         );
         insert_str(&mut d, "encryption_mode", self.encryption_mode.as_str());
         insert_bool(&mut d, "allow_incoming_legacy", self.allow_incoming_legacy);
+        insert_bool(&mut d, "close_to_tray", self.close_to_tray);
+        insert_bool(&mut d, "desktop_notifications", self.desktop_notifications);
 
         let lbls: Vec<BencodeValue> = self
             .labels
@@ -333,6 +339,12 @@ impl EngineSettings {
         }
         if let Some(v) = get_bool(d, "allow_incoming_legacy") {
             s.allow_incoming_legacy = v;
+        }
+        if let Some(v) = get_bool(d, "close_to_tray") {
+            s.close_to_tray = v;
+        }
+        if let Some(v) = get_bool(d, "desktop_notifications") {
+            s.desktop_notifications = v;
         }
 
         if let Some(list) = d.get(b"labels".as_slice()).and_then(BencodeValue::as_list) {
@@ -476,5 +488,26 @@ mod tests {
         assert_eq!(tiers.len(), 2);
         assert_eq!(tiers[0].len(), 2);
         assert_eq!(tiers[1], vec!["http://t3/announce"]);
+    }
+
+    #[test]
+    fn legacy_settings_without_tray_flags_default_to_true() {
+        // Legacy bencode dictionary missing `close_to_tray` and `desktop_notifications`.
+        let mut legacy = BTreeMap::new();
+        insert_i64(&mut legacy, "listen_port", 6889);
+        let decoded = EngineSettings::decode(&BencodeValue::Dict(legacy).encode());
+        assert_eq!(decoded.listen_port, 6889);
+        assert!(decoded.close_to_tray);
+        assert!(decoded.desktop_notifications);
+
+        // Explicit `false` values round-trip cleanly.
+        let custom = EngineSettings {
+            close_to_tray: false,
+            desktop_notifications: false,
+            ..EngineSettings::default()
+        };
+        let rt = EngineSettings::decode(&custom.encode());
+        assert!(!rt.close_to_tray);
+        assert!(!rt.desktop_notifications);
     }
 }

@@ -14,3 +14,8 @@ egui_extras = { workspace = true }
 rfd = { workspace = true }
 open = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3.8"
+notify-rust = "4.19.0"
+winit = { version = "0.30", features = ["x11"] }
