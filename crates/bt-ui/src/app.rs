@@ -5,22 +5,29 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use bt_core::{
-    AddTorrentOptions, EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, FileMode,
-    InfoHash, MagnetLink, Metainfo, TorrentPriority, TorrentSnapshot, TorrentStatus,
+    AddTorrentOptions, CreateTorrentOptions, EngineCommand, EngineEvent, EngineSettings,
+    EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo, TorrentPriority, TorrentSnapshot,
+    TorrentStatus,
 };
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::flags;
-use crate::format::{format_bytes, format_duration, format_eta, format_ratio, format_speed};
+use crate::format::{
+    format_bytes, format_duration, format_eta, format_ratio, format_speed, format_speed_or_empty,
+};
 use crate::icons::{self, Icon};
+use crate::launch::LaunchInput;
 use crate::modals::{
-    render_files_tree_tab, render_preferences_modal, render_properties_modal, FilesTabAction,
-    PrefsTab, PropertiesDialog,
+    find_existing_target_paths, render_create_torrent_modal, render_existing_files_modal,
+    render_files_tree_tab, render_preferences_modal, render_properties_modal, CreateTorrentAction,
+    CreateTorrentDialog, CreateTorrentJob, ExistingFilesAction, FilesTabAction, PrefsTab,
+    PropertiesDialog,
 };
 use crate::PeercraftUi;
 
@@ -39,6 +46,18 @@ pub trait EngineBridge {
     fn preview_magnet(&self, uri: &str) -> MagnetPreviewRx;
     fn open_in_folder(&self, path: &Path) -> Result<(), String>;
     fn open_file(&self, path: &Path) -> Result<(), String>;
+    fn torrent_magnet_uri(&self, info_hash: InfoHash) -> Option<String>;
+    fn export_torrent_bytes(&self, info_hash: InfoHash) -> Option<Vec<u8>>;
+    fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
+    fn start_create_torrent(
+        &self,
+        options: CreateTorrentOptions,
+        output_path: PathBuf,
+        bytes_done: Arc<AtomicU64>,
+        bytes_total: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+        repaint_ctx: egui::Context,
+    ) -> mpsc::Receiver<Result<Vec<u8>, String>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,12 +175,16 @@ pub struct PeercraftApp {
     pending_top_hashes: Vec<InfoHash>,
     detail_tab: DetailTab,
 
-    // Sorting
+    // Sorting & search filter
     sort_col: SortColumn,
     sort_asc: bool,
+    search_query: String,
+    focus_search_requested: bool,
 
     // Modals
     add_dialog: Option<AddTorrentDialog>,
+    existing_files_warning: Option<Vec<PathBuf>>,
+    create_torrent_dialog: Option<CreateTorrentDialog>,
     properties_dialog: Option<PropertiesDialog>,
     label_modal: Option<LabelModal>,
     confirm_remove: Option<(InfoHash, String)>,
@@ -175,6 +198,10 @@ pub struct PeercraftApp {
     last_sample_at: Instant,
     logs: VecDeque<LogEntry>,
     filter_logs_selected: bool,
+
+    // External CLI %U & single-instance IPC inputs
+    pending_launch_inputs: VecDeque<LaunchInput>,
+    ipc_rx: Option<mpsc::Receiver<LaunchInput>>,
 }
 
 impl PeercraftApp {
@@ -215,7 +242,11 @@ impl PeercraftApp {
             detail_tab: DetailTab::Info,
             sort_col: SortColumn::Queue,
             sort_asc: true,
+            search_query: String::new(),
+            focus_search_requested: false,
             add_dialog: None,
+            existing_files_warning: None,
+            create_torrent_dialog: None,
             properties_dialog: None,
             label_modal: None,
             confirm_remove: None,
@@ -227,6 +258,53 @@ impl PeercraftApp {
             last_sample_at: Instant::now(),
             logs,
             filter_logs_selected: false,
+            pending_launch_inputs: VecDeque::new(),
+            ipc_rx: None,
+        }
+    }
+
+    /// Attaches startup CLI `%U` targets and an optional single-instance IPC receiver.
+    pub fn with_launch_inputs(
+        mut self,
+        initial: Vec<LaunchInput>,
+        ipc_rx: Option<mpsc::Receiver<LaunchInput>>,
+    ) -> Self {
+        self.pending_launch_inputs.extend(initial);
+        self.ipc_rx = ipc_rx;
+        self
+    }
+
+    fn drain_launch_inputs(&mut self, ctx: &egui::Context) {
+        let mut notify_window = false;
+        if let Some(ref rx) = self.ipc_rx {
+            while let Ok(input) = rx.try_recv() {
+                notify_window = true;
+                if !matches!(input, LaunchInput::FocusOnly) {
+                    self.pending_launch_inputs.push_back(input);
+                }
+            }
+        }
+        if notify_window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+
+        if self.add_dialog.is_none() {
+            while let Some(next) = self.pending_launch_inputs.pop_front() {
+                match next {
+                    LaunchInput::Magnet(uri) => {
+                        self.open_add_dialog_for_magnet(uri);
+                        break;
+                    }
+                    LaunchInput::TorrentFile(path) => {
+                        self.open_add_dialog_for_file(path);
+                        break;
+                    }
+                    LaunchInput::FocusOnly => {}
+                }
+            }
         }
     }
 
@@ -492,13 +570,10 @@ impl PeercraftApp {
         let Some(sel) = self.selected_hash else {
             return;
         };
-        let Some(pos) = self.queue_order.iter().position(|&h| h == sel) else {
-            return;
-        };
-        let target = pos as isize + delta;
-        if target >= 0 && (target as usize) < self.queue_order.len() {
-            self.queue_order.swap(pos, target as usize);
-        }
+        self.bridge.send_command(EngineCommand::MoveQueue {
+            info_hash: sel,
+            delta: delta as i32,
+        });
     }
 
     fn category_count(&self, cat: SidebarCategory) -> usize {
@@ -526,20 +601,23 @@ impl PeercraftApp {
             .torrents
             .iter()
             .filter(|t| {
-                if let Some(ref lbl) = self.selected_label {
+                let matches_sidebar = if let Some(ref lbl) = self.selected_label {
                     t.label.as_deref() == Some(lbl.as_str())
                 } else {
                     matches_category(t, self.category)
-                }
+                };
+                matches_sidebar
+                    && matches_search_query(&t.name, t.label.as_deref(), &self.search_query)
             })
             .cloned()
             .collect();
 
         rows.sort_by(|a, b| {
             let ord = match self.sort_col {
-                SortColumn::Queue => self
-                    .queue_index(a.info_hash)
-                    .cmp(&self.queue_index(b.info_hash)),
+                SortColumn::Queue => a
+                    .queue_position
+                    .cmp(&b.queue_position)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
                 SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 SortColumn::Size => a.total_bytes.cmp(&b.total_bytes),
                 SortColumn::Status => status_label(a.status)
@@ -585,6 +663,12 @@ impl PeercraftApp {
                             self.show_magnet_prompt = true;
                             ui.close_menu();
                         }
+                        if ui.button("Create Torrent...").clicked() {
+                            if self.create_torrent_dialog.is_none() {
+                                self.create_torrent_dialog = Some(CreateTorrentDialog::default());
+                            }
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui.button("Exit").clicked() {
                             self.bridge.send_command(EngineCommand::Shutdown);
@@ -620,6 +704,10 @@ impl PeercraftApp {
     }
 
     fn render_toolbar(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.show_toolbar = true;
+            self.focus_search_requested = true;
+        }
         if !self.show_toolbar {
             return;
         }
@@ -690,6 +778,37 @@ impl PeercraftApp {
                         {
                             self.dark_mode = !self.dark_mode;
                             self.apply_theme(ctx);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.push_id("toolbar_search_clear", |ui| {
+                            let clear_resp = ui.add_visible(
+                                !self.search_query.is_empty(),
+                                egui::Button::new("×").min_size(Vec2::new(20.0, 20.0)),
+                            );
+                            if !self.search_query.is_empty()
+                                && clear_resp.on_hover_text("Clear filter (Esc)").clicked()
+                            {
+                                self.search_query.clear();
+                            }
+                        });
+                        let search_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .id(egui::Id::new("toolbar_search_filter"))
+                                .hint_text("Filter torrents...")
+                                .desired_width(180.0),
+                        );
+                        if self.focus_search_requested {
+                            search_resp.request_focus();
+                            self.focus_search_requested = false;
+                        }
+                        if search_resp.has_focus()
+                            && ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            })
+                        {
+                            self.search_query.clear();
+                            search_resp.surrender_focus();
                         }
                     });
                 });
@@ -996,6 +1115,8 @@ impl PeercraftApp {
             let mut open_properties_for: Option<TorrentSnapshot> = None;
             let mut request_remove: Option<(InfoHash, String)> = None;
             let mut copy_hash: Option<String> = None;
+            let mut copy_magnet_for: Option<InfoHash> = None;
+            let mut save_torrent_for: Option<(InfoHash, String)> = None;
             let mut new_selection = self.selected_hash;
             let mut row_clicked = false;
             let panel_rect = ui.max_rect();
@@ -1068,7 +1189,11 @@ impl PeercraftApp {
                             .body(|mut body| {
                                 for t in &rows {
                                     let is_selected = new_selection == Some(t.info_hash);
-                                    let q_num = self.queue_index(t.info_hash);
+                                    let q_num = if t.queue_position > 0 {
+                                        t.queue_position
+                                    } else {
+                                        self.queue_index(t.info_hash)
+                                    };
                                     let remaining =
                                         t.total_bytes.saturating_sub(t.downloaded_bytes);
 
@@ -1105,10 +1230,16 @@ impl PeercraftApp {
                                             cell_label(ui, &t.connected_peers.to_string());
                                         });
                                         row.col(|ui| {
-                                            cell_label(ui, &format_speed(t.download_rate_bps));
+                                            cell_label(
+                                                ui,
+                                                &format_speed_or_empty(t.download_rate_bps),
+                                            );
                                         });
                                         row.col(|ui| {
-                                            cell_label(ui, &format_speed(t.upload_rate_bps));
+                                            cell_label(
+                                                ui,
+                                                &format_speed_or_empty(t.upload_rate_bps),
+                                            );
                                         });
                                         row.col(|ui| {
                                             cell_label(
@@ -1157,6 +1288,34 @@ impl PeercraftApp {
                                                     Some(EngineCommand::ForceRecheck(t.info_hash));
                                                 ui.close_menu();
                                             }
+                                            let mut seq = t.sequential_download;
+                                            if ui
+                                                .checkbox(&mut seq, "Sequential download")
+                                                .changed()
+                                            {
+                                                action_cmd =
+                                                    Some(EngineCommand::SetSequentialDownload {
+                                                        info_hash: t.info_hash,
+                                                        enabled: seq,
+                                                    });
+                                                ui.close_menu();
+                                            }
+                                            ui.menu_button("Queue", |ui| {
+                                                if ui.button("Move Up").clicked() {
+                                                    action_cmd = Some(EngineCommand::MoveQueue {
+                                                        info_hash: t.info_hash,
+                                                        delta: -1,
+                                                    });
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Move Down").clicked() {
+                                                    action_cmd = Some(EngineCommand::MoveQueue {
+                                                        info_hash: t.info_hash,
+                                                        delta: 1,
+                                                    });
+                                                    ui.close_menu();
+                                                }
+                                            });
                                             ui.separator();
                                             if ui.button("Open in Folder").clicked() {
                                                 open_folder_path = Some(t.save_path.clone());
@@ -1217,6 +1376,24 @@ impl PeercraftApp {
                                                 ui.close_menu();
                                             }
                                             ui.separator();
+                                            if ui.button("Copy magnet link").clicked() {
+                                                copy_magnet_for = Some(t.info_hash);
+                                                ui.close_menu();
+                                            }
+                                            let has_metadata = t.status
+                                                != TorrentStatus::FetchingMetadata
+                                                && t.num_pieces > 0;
+                                            if ui
+                                                .add_enabled(
+                                                    has_metadata,
+                                                    egui::Button::new("Save .torrent file..."),
+                                                )
+                                                .clicked()
+                                            {
+                                                save_torrent_for =
+                                                    Some((t.info_hash, t.name.clone()));
+                                                ui.close_menu();
+                                            }
                                             if ui.button("Copy Info-Hash").clicked() {
                                                 copy_hash = Some(t.info_hash.to_hex());
                                                 ui.close_menu();
@@ -1283,6 +1460,33 @@ impl PeercraftApp {
             if let Some(hash) = copy_hash {
                 ctx.copy_text(hash);
             }
+            if let Some(hash) = copy_magnet_for {
+                if let Some(uri) = self.bridge.torrent_magnet_uri(hash) {
+                    ctx.copy_text(uri);
+                }
+            }
+            if let Some((hash, name)) = save_torrent_for {
+                if let Some(bytes) = self.bridge.export_torrent_bytes(hash) {
+                    let default_file = format!("{}.torrent", sanitize_filename(&name));
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Save .torrent file")
+                        .set_file_name(&default_file)
+                        .add_filter("BitTorrent files", &["torrent"])
+                        .save_file()
+                    {
+                        match self.bridge.write_file(&dest, &bytes) {
+                            Ok(()) => self.push_log(
+                                Some(hash),
+                                format!("[export] saved .torrent to {}", dest.display()),
+                            ),
+                            Err(err) => self.push_log(
+                                Some(hash),
+                                format!("[error] failed to save .torrent: {err}"),
+                            ),
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -1341,6 +1545,8 @@ impl PeercraftApp {
 
         let mut confirmed = false;
         let mut cancelled = false;
+        let mut existing_action: Option<ExistingFilesAction> = None;
+        let has_warning = self.existing_files_warning.is_some();
         let labels_list = self.settings.labels.clone();
 
         let vp_id = egui::ViewportId::from_hash_of("peercraft_add_torrent_viewport");
@@ -1357,27 +1563,32 @@ impl PeercraftApp {
             egui::TopBottomPanel::bottom("add_torrent_footer")
                 .exact_height(38.0)
                 .show(vp_ctx, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(6.0);
-                        if ui
-                            .add_enabled(
-                                dialog.parse_error.is_none(),
-                                egui::Button::new("OK").min_size(Vec2::new(72.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            confirmed = true;
-                        }
-                        if ui
-                            .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 24.0)))
-                            .clicked()
-                        {
-                            cancelled = true;
-                        }
+                    ui.add_enabled_ui(!has_warning, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            if ui
+                                .add_enabled(
+                                    dialog.parse_error.is_none(),
+                                    egui::Button::new("OK").min_size(Vec2::new(72.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                confirmed = true;
+                            }
+                            if ui
+                                .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 24.0)))
+                                .clicked()
+                            {
+                                cancelled = true;
+                            }
+                        });
                     });
                 });
 
             egui::CentralPanel::default().show(vp_ctx, |ui| {
+                if has_warning {
+                    ui.disable();
+                }
                 // Save As section
                 ui.label(RichText::new("Save As").strong());
                 ui.horizontal(|ui| {
@@ -1510,44 +1721,180 @@ impl PeercraftApp {
                         });
                 }
             });
+
+            if let Some(ref existing_paths) = self.existing_files_warning {
+                existing_action = render_existing_files_modal(vp_ctx, existing_paths);
+            }
         });
 
-        if confirmed {
-            let download_dir = PathBuf::from(dialog.save_as.trim());
-            self.ui.default_download_dir = download_dir.clone();
-            self.download_dir_input = dialog.save_as.clone();
-            if dialog.add_to_top {
-                if let Some(h) = dialog.info_hash {
-                    self.pending_top_hashes.push(h);
-                }
+        match existing_action {
+            Some(ExistingFilesAction::Continue) => {
+                self.existing_files_warning = None;
+                self.submit_add_dialog(dialog);
             }
-            let options = AddTorrentOptions {
-                download_dir,
-                start_torrent: dialog.start_torrent,
-                skip_hash_check: dialog.skip_hash_check,
-                add_to_top: dialog.add_to_top,
-                label: if dialog.label.is_empty() {
-                    None
+            Some(ExistingFilesAction::GoBack) => {
+                self.existing_files_warning = None;
+                self.add_dialog = Some(dialog);
+            }
+            None => {
+                if confirmed {
+                    let download_dir = PathBuf::from(dialog.save_as.trim());
+                    let is_multi_file = match &dialog.resolved_meta {
+                        Some((meta, _)) => matches!(meta.info.mode, FileMode::MultiFile { .. }),
+                        None => {
+                            dialog.files.len() > 1
+                                || dialog
+                                    .files
+                                    .first()
+                                    .is_some_and(|f| f.path != dialog.name && f.path.contains('/'))
+                        }
+                    };
+                    let file_checks: Vec<(&str, bool)> = dialog
+                        .files
+                        .iter()
+                        .map(|f| (f.path.as_str(), f.selected))
+                        .collect();
+                    let existing = find_existing_target_paths(
+                        &download_dir,
+                        &dialog.name,
+                        is_multi_file,
+                        &file_checks,
+                    );
+                    if existing.is_empty() {
+                        self.submit_add_dialog(dialog);
+                    } else {
+                        self.add_dialog = Some(dialog);
+                        self.existing_files_warning = Some(existing);
+                    }
+                } else if !cancelled {
+                    self.add_dialog = Some(dialog);
                 } else {
-                    Some(dialog.label)
-                },
-                priority: TorrentPriority::Normal,
-                selected_files: dialog.files.iter().map(|f| f.selected).collect(),
-            };
-            match (dialog.source, dialog.resolved_meta) {
-                (AddSource::TorrentFile { path }, _) => {
-                    self.ui.add_torrent_configured(path, options);
-                }
-                (AddSource::Magnet { .. }, Some((meta, info_bytes))) => {
-                    // Reuse already-fetched BEP 9 metadata so download starts immediately!
-                    self.ui.add_resolved_torrent(meta, info_bytes, options);
-                }
-                (AddSource::Magnet { uri }, None) => {
-                    self.ui.add_magnet_configured(uri, options);
+                    self.existing_files_warning = None;
                 }
             }
-        } else if !cancelled {
-            self.add_dialog = Some(dialog);
+        }
+    }
+
+    fn submit_add_dialog(&mut self, dialog: AddTorrentDialog) {
+        let download_dir = PathBuf::from(dialog.save_as.trim());
+        self.ui.default_download_dir = download_dir.clone();
+        self.download_dir_input = dialog.save_as.clone();
+        if dialog.add_to_top {
+            if let Some(h) = dialog.info_hash {
+                self.pending_top_hashes.push(h);
+            }
+        }
+        let options = AddTorrentOptions {
+            download_dir,
+            start_torrent: dialog.start_torrent,
+            skip_hash_check: dialog.skip_hash_check,
+            add_to_top: dialog.add_to_top,
+            label: if dialog.label.is_empty() {
+                None
+            } else {
+                Some(dialog.label)
+            },
+            priority: TorrentPriority::Normal,
+            selected_files: dialog.files.iter().map(|f| f.selected).collect(),
+            sequential_download: false,
+        };
+        match (dialog.source, dialog.resolved_meta) {
+            (AddSource::TorrentFile { path }, _) => {
+                self.ui.add_torrent_configured(path, options);
+            }
+            (AddSource::Magnet { .. }, Some((meta, info_bytes))) => {
+                // Reuse already-fetched BEP 9 metadata so download starts immediately!
+                self.ui.add_resolved_torrent(meta, info_bytes, options);
+            }
+            (AddSource::Magnet { uri }, None) => {
+                self.ui.add_magnet_configured(uri, options);
+            }
+        }
+    }
+
+    fn render_create_torrent_viewport(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.create_torrent_dialog.take() else {
+            return;
+        };
+
+        // Poll background hashing job completion.
+        let mut finished_ok = false;
+        if let Some(job) = dialog.active_job.take() {
+            match job.rx.try_recv() {
+                Ok(Ok(_bytes)) => {
+                    self.push_log(
+                        None,
+                        format!("[create] saved .torrent to {}", job.output_path.display()),
+                    );
+                    if job.start_seeding {
+                        self.bridge
+                            .send_command(EngineCommand::AddTorrentConfigured {
+                                path: job.output_path,
+                                options: AddTorrentOptions {
+                                    download_dir: job.source_parent,
+                                    start_torrent: true,
+                                    skip_hash_check: false,
+                                    ..AddTorrentOptions::default()
+                                },
+                            });
+                    }
+                    finished_ok = true;
+                }
+                Ok(Err(err)) => {
+                    dialog.error_message = Some(err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                    dialog.active_job = Some(job);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    dialog.error_message = Some("torrent creation worker exited".to_owned());
+                }
+            }
+        }
+        if finished_ok {
+            return;
+        }
+
+        match render_create_torrent_modal(ctx, &mut dialog) {
+            Some(CreateTorrentAction::StartCreate {
+                options,
+                output_path,
+                source_parent,
+                start_seeding,
+            }) => {
+                let bytes_done = Arc::new(AtomicU64::new(0));
+                let bytes_total = Arc::new(AtomicU64::new(0));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let rx = self.bridge.start_create_torrent(
+                    *options,
+                    output_path.clone(),
+                    Arc::clone(&bytes_done),
+                    Arc::clone(&bytes_total),
+                    Arc::clone(&cancel),
+                    ctx.clone(),
+                );
+                dialog.active_job = Some(CreateTorrentJob {
+                    bytes_done,
+                    bytes_total,
+                    cancel,
+                    output_path,
+                    source_parent,
+                    start_seeding,
+                    rx,
+                });
+                self.create_torrent_dialog = Some(dialog);
+            }
+            Some(CreateTorrentAction::CancelJob) => {
+                if let Some(ref job) = dialog.active_job {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                self.create_torrent_dialog = Some(dialog);
+            }
+            Some(CreateTorrentAction::Close) => {}
+            None => {
+                self.create_torrent_dialog = Some(dialog);
+            }
         }
     }
 
@@ -1661,6 +2008,7 @@ impl PeercraftApp {
 
     fn render_modals(&mut self, ctx: &egui::Context) {
         self.render_add_torrent_modal(ctx);
+        self.render_create_torrent_viewport(ctx);
         self.render_confirm_remove_modal(ctx);
         self.render_label_modal(ctx);
 
@@ -1740,6 +2088,7 @@ impl PeercraftApp {
 impl eframe::App for PeercraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_engine();
+        self.drain_launch_inputs(ctx);
 
         self.render_menu_bar(ctx);
         self.render_toolbar(ctx);
@@ -1766,13 +2115,45 @@ fn cell_label(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(text).selectable(false));
 }
 
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            _ => c,
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "torrent".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn matches_search_query(name: &str, label: Option<&str>, query: &str) -> bool {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return true;
+    }
+    let needle_lower = needle.to_lowercase();
+    if name.to_lowercase().contains(&needle_lower) {
+        return true;
+    }
+    label.is_some_and(|l| l.to_lowercase().contains(&needle_lower))
+}
+
 fn matches_category(t: &TorrentSnapshot, cat: SidebarCategory) -> bool {
     match cat {
         SidebarCategory::All => true,
-        SidebarCategory::Downloading => matches!(
-            t.status,
-            TorrentStatus::Downloading | TorrentStatus::FetchingMetadata | TorrentStatus::Checking
-        ),
+        SidebarCategory::Downloading => {
+            matches!(
+                t.status,
+                TorrentStatus::Downloading
+                    | TorrentStatus::FetchingMetadata
+                    | TorrentStatus::Checking
+            ) || (t.status == TorrentStatus::Queued && t.progress < 1.0)
+        }
         SidebarCategory::Seeding => t.status == TorrentStatus::Seeding,
         SidebarCategory::Completed => t.progress >= 1.0 || t.status == TorrentStatus::Seeding,
         SidebarCategory::Active => {
@@ -1790,6 +2171,7 @@ fn status_label(status: TorrentStatus) -> &'static str {
         TorrentStatus::Checking => "Checking",
         TorrentStatus::Downloading => "Downloading",
         TorrentStatus::Seeding => "Seeding",
+        TorrentStatus::Queued => "Queued",
         TorrentStatus::Paused => "Paused",
         TorrentStatus::Stopped => "Stopped",
         TorrentStatus::Error => "Error",
@@ -1826,6 +2208,7 @@ fn paint_status_bar(ui: &mut egui::Ui, progress: f32, status: TorrentStatus, dar
     let fill = match status {
         TorrentStatus::Seeding => Color32::from_rgb(122, 193, 98),
         TorrentStatus::Checking => Color32::from_rgb(230, 175, 55),
+        TorrentStatus::Queued => Color32::from_rgb(160, 165, 175),
         TorrentStatus::Paused | TorrentStatus::Stopped => Color32::from_gray(150),
         TorrentStatus::Error => Color32::from_rgb(210, 75, 75),
         _ => Color32::from_rgb(112, 182, 246),
@@ -2204,10 +2587,10 @@ fn render_peers_tab(
                         cell_label(ui, &format!("{:.1}%", p.progress * 100.0));
                     });
                     row.col(|ui| {
-                        cell_label(ui, &format_speed(p.download_rate_bps));
+                        cell_label(ui, &format_speed_or_empty(p.download_rate_bps));
                     });
                     row.col(|ui| {
-                        cell_label(ui, &format_speed(p.upload_rate_bps));
+                        cell_label(ui, &format_speed_or_empty(p.upload_rate_bps));
                     });
 
                     let resp = row.response();
@@ -2337,25 +2720,50 @@ fn render_logger_tab(
     selected_hash: Option<InfoHash>,
     filter_selected_only: &mut bool,
 ) {
+    let visible_lines: Vec<&str> = if *filter_selected_only {
+        match selected_hash {
+            Some(sel) => logs
+                .iter()
+                .rev()
+                .filter(|e| e.torrent_id == Some(sel))
+                .map(|e| e.message.as_str())
+                .collect(),
+            None => Vec::new(),
+        }
+    } else {
+        logs.iter().rev().map(|e| e.message.as_str()).collect()
+    };
+
     ui.horizontal(|ui| {
         ui.checkbox(filter_selected_only, "Selected torrent only");
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(!visible_lines.is_empty(), egui::Button::new("Copy Log"))
+            .on_hover_text("Copy all visible log entries to clipboard")
+            .clicked()
+        {
+            ui.ctx().copy_text(visible_lines.join("\n"));
+        }
     });
     ui.separator();
 
-    if *filter_selected_only {
-        let Some(sel) = selected_hash else {
-            ui.label("Select a torrent to filter its log entries.");
-            return;
-        };
-        for entry in logs.iter().rev() {
-            if entry.torrent_id == Some(sel) {
-                ui.monospace(&entry.message);
+    if *filter_selected_only && selected_hash.is_none() {
+        ui.label("Select a torrent to filter its log entries.");
+        return;
+    }
+
+    for line in &visible_lines {
+        let resp = ui.add(egui::Label::new(RichText::new(*line).monospace()).selectable(true));
+        resp.context_menu(|ui| {
+            if ui.button("Copy Line").clicked() {
+                ui.ctx().copy_text((*line).to_owned());
+                ui.close_menu();
             }
-        }
-    } else {
-        for entry in logs.iter().rev() {
-            ui.monospace(&entry.message);
-        }
+            if ui.button("Copy All Visible").clicked() {
+                ui.ctx().copy_text(visible_lines.join("\n"));
+                ui.close_menu();
+            }
+        });
     }
 }
 
@@ -2388,5 +2796,41 @@ fn format_event(ev: &EngineEvent) -> String {
             Some(h) => format!("[error] {h}: {message}"),
             None => format!("[error] {message}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_search_query;
+
+    #[test]
+    fn search_filter_matches_name_and_label_case_insensitively() {
+        assert!(matches_search_query("Ubuntu-24.04.iso", Some("Linux"), ""));
+        assert!(matches_search_query(
+            "Ubuntu-24.04.iso",
+            Some("Linux"),
+            "   "
+        ));
+        assert!(matches_search_query(
+            "Ubuntu-24.04.iso",
+            Some("Linux"),
+            "UBUNTU"
+        ));
+        assert!(matches_search_query(
+            "Ubuntu-24.04.iso",
+            Some("Linux"),
+            "24.04"
+        ));
+        assert!(matches_search_query(
+            "Ubuntu-24.04.iso",
+            Some("Linux"),
+            "lin"
+        ));
+        assert!(!matches_search_query(
+            "Ubuntu-24.04.iso",
+            Some("Linux"),
+            "fedora"
+        ));
+        assert!(!matches_search_query("Ubuntu-24.04.iso", None, "linux"));
     }
 }

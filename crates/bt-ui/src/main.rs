@@ -1,11 +1,18 @@
+mod ipc;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
-use bt_core::{EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, Metainfo};
+use bt_core::{
+    create_torrent_bytes, CreateTorrentOptions, EngineCommand, EngineEvent, EngineSettings,
+    EngineSnapshot, Metainfo,
+};
 use bt_engine::session::{default_session_path, default_settings_path, load_settings};
 use bt_engine::{EngineHandle, TorrentEngine};
 use bt_ui::app::{EngineBridge, PeercraftApp};
+use bt_ui::launch::parse_cli_args;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -80,9 +87,63 @@ impl EngineBridge for LiveEngineBridge {
         let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         open::that_detached(&abs).map_err(|e| format!("{}: {e}", abs.display()))
     }
+
+    fn torrent_magnet_uri(&self, info_hash: bt_core::InfoHash) -> Option<String> {
+        self.handle.torrent_magnet_uri(info_hash)
+    }
+
+    fn export_torrent_bytes(&self, info_hash: bt_core::InfoHash) -> Option<Vec<u8>> {
+        self.handle.export_torrent_bytes(info_hash)
+    }
+
+    fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn start_create_torrent(
+        &self,
+        options: CreateTorrentOptions,
+        output_path: PathBuf,
+        bytes_done: Arc<AtomicU64>,
+        bytes_total: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+        repaint_ctx: egui::Context,
+    ) -> mpsc::Receiver<Result<Vec<u8>, String>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = create_torrent_bytes(
+                &options,
+                |done, total| {
+                    bytes_done.store(done, Ordering::Relaxed);
+                    bytes_total.store(total, Ordering::Relaxed);
+                    repaint_ctx.request_repaint();
+                },
+                &cancel,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                fs::write(&output_path, &bytes)
+                    .map_err(|e| format!("failed to write {}: {e}", output_path.display()))?;
+                Ok(bytes)
+            });
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        });
+        rx
+    }
 }
 
 fn main() -> eframe::Result {
+    let initial_inputs = parse_cli_args(std::env::args().skip(1));
+    let socket_path = ipc::default_socket_path();
+    if ipc::try_forward_to_running(&socket_path, &initial_inputs) {
+        return Ok(());
+    }
+
+    let (ipc_tx, ipc_rx) = mpsc::channel();
+    let repaint_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    let _ipc_guard = ipc::start_ipc_listener(socket_path, ipc_tx, Arc::clone(&repaint_ctx)).ok();
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -128,12 +189,13 @@ fn main() -> eframe::Result {
         "Peercraft",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(PeercraftApp::new(
-                cc,
-                default_dir,
-                initial_settings,
-                Box::new(bridge),
-            )))
+            if let Ok(mut guard) = repaint_ctx.lock() {
+                *guard = Some(cc.egui_ctx.clone());
+            }
+            Ok(Box::new(
+                PeercraftApp::new(cc, default_dir, initial_settings, Box::new(bridge))
+                    .with_launch_inputs(initial_inputs, Some(ipc_rx)),
+            ))
         }),
     )
 }

@@ -86,6 +86,11 @@ pub struct EngineSettings {
     pub max_peers_per_torrent: usize,
     pub upload_slots_per_torrent: usize,
 
+    // Queueing (0 = unlimited)
+    pub max_active_downloads: usize,
+    pub max_active_seeds: usize,
+    pub max_active_torrents: usize,
+
     // BitTorrent
     pub enable_dht: bool,
     pub enable_dht_new_torrents: bool,
@@ -123,6 +128,10 @@ impl Default for EngineSettings {
             max_global_connections: 200,
             max_peers_per_torrent: 50,
             upload_slots_per_torrent: 4,
+
+            max_active_downloads: 3,
+            max_active_seeds: 5,
+            max_active_torrents: 8,
 
             enable_dht: true,
             enable_dht_new_torrents: true,
@@ -177,6 +186,17 @@ impl EngineSettings {
             &mut d,
             "upload_slots_per_torrent",
             self.upload_slots_per_torrent as i64,
+        );
+        insert_i64(
+            &mut d,
+            "max_active_downloads",
+            self.max_active_downloads as i64,
+        );
+        insert_i64(&mut d, "max_active_seeds", self.max_active_seeds as i64);
+        insert_i64(
+            &mut d,
+            "max_active_torrents",
+            self.max_active_torrents as i64,
         );
 
         insert_bool(&mut d, "enable_dht", self.enable_dht);
@@ -272,7 +292,16 @@ impl EngineSettings {
             s.max_peers_per_torrent = v.max(1) as usize;
         }
         if let Some(v) = get_i64(d, "upload_slots_per_torrent") {
-            s.upload_slots_per_torrent = v.max(1) as usize;
+            s.upload_slots_per_torrent = v.max(0) as usize;
+        }
+        if let Some(v) = get_i64(d, "max_active_downloads") {
+            s.max_active_downloads = v.max(0) as usize;
+        }
+        if let Some(v) = get_i64(d, "max_active_seeds") {
+            s.max_active_seeds = v.max(0) as usize;
+        }
+        if let Some(v) = get_i64(d, "max_active_torrents") {
+            s.max_active_torrents = v.max(0) as usize;
         }
 
         if let Some(v) = get_bool(d, "enable_dht") {

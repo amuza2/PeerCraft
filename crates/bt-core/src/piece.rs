@@ -72,6 +72,23 @@ impl PiecePicker {
         best.map(|(_, idx)| idx)
     }
 
+    /// Sequential piece picker: selects the lowest-index missing piece that
+    /// `peer_bitfield` has and that is not already `in_flight`.
+    pub fn select_sequential(
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        in_flight: &Bitfield,
+    ) -> Option<u32> {
+        let num_pieces = our_bitfield.num_pieces().min(peer_bitfield.num_pieces());
+        (0..num_pieces)
+            .find(|&idx| {
+                !our_bitfield.has_piece(idx)
+                    && !in_flight.has_piece(idx)
+                    && peer_bitfield.has_piece(idx)
+            })
+            .map(|idx| idx as u32)
+    }
+
     /// Endgame fallback: selects any missing piece that `peer_bitfield` has,
     /// even if another peer already has it `in_flight`, so a single slow peer
     /// cannot stall completion at 99%.
@@ -151,5 +168,33 @@ mod tests {
         let expected = sha1(data);
         assert!(verify_piece(data, &expected));
         assert!(!verify_piece(b"corrupted", &expected));
+    }
+
+    #[test]
+    fn picks_sequential_ascending_vs_rarest_first() {
+        let mut ours = Bitfield::new(4);
+        let mut peer = Bitfield::new(4);
+        for i in 0..4 {
+            peer.set_piece(i);
+        }
+        let in_flight = Bitfield::new(4);
+        // Piece 3 is rarest (count 1), piece 0 is most common (count 10).
+        let avail = [10, 8, 5, 1];
+
+        assert_eq!(
+            PiecePicker::select_rarest_first(&ours, &peer, &in_flight, &avail),
+            Some(3)
+        );
+        for expected in 0..4u32 {
+            assert_eq!(
+                PiecePicker::select_sequential(&ours, &peer, &in_flight),
+                Some(expected)
+            );
+            ours.set_piece(expected as usize);
+        }
+        assert_eq!(
+            PiecePicker::select_sequential(&ours, &peer, &in_flight),
+            None
+        );
     }
 }

@@ -8,13 +8,13 @@ pub mod peer_conn;
 pub mod port_map;
 pub mod tracker;
 
-pub use dht::DhtClient;
+pub use dht::{DhtClient, DhtTokenNode, GetPeersResult};
 pub use metadata::{fetch_metadata, MetadataFetchError};
 pub use peer_conn::{PeerConnError, PeerConnection};
 pub use port_map::{map_inbound_port, MappedPort};
 pub use tracker::{
-    announce, http_announce, udp_announce, AnnounceEvent, AnnounceRequest, AnnounceResponse,
-    TrackerError,
+    announce, derive_http_scrape_url, http_announce, http_scrape, scrape, udp_announce, udp_scrape,
+    AnnounceEvent, AnnounceRequest, AnnounceResponse, ScrapeResponse, TrackerError,
 };
 
 use bt_core::PeerMessage;

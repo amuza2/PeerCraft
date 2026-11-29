@@ -37,6 +37,16 @@ pub fn format_speed(bps: u64) -> String {
     }
 }
 
+/// Formats a transfer rate for table cells, returning an empty string when the
+/// rate is zero or rounds to `0.0 kB/s` (`< 0.05 kB/s`).
+pub fn format_speed_or_empty(bps: u64) -> String {
+    if (bps as f64) / 1024.0 < 0.05 {
+        String::new()
+    } else {
+        format_speed(bps)
+    }
+}
+
 /// Formats an elapsed duration in seconds (e.g. `47s`, `12m 5s`, `2h 4m`).
 pub fn format_duration(secs: u64) -> String {
     if secs < 60 {
@@ -78,6 +88,11 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 kB");
         assert_eq!(format_speed(0), "0.0 kB/s");
         assert_eq!(format_speed(2 * 1024 * 1024), "2.0 MB/s");
+        assert_eq!(format_speed_or_empty(0), "");
+        assert_eq!(format_speed_or_empty(51), "");
+        assert_eq!(format_speed_or_empty(52), "0.1 kB/s");
+        assert_eq!(format_speed_or_empty(1024), "1.0 kB/s");
+        assert_eq!(format_speed_or_empty(2 * 1024 * 1024), "2.0 MB/s");
         assert_eq!(format_duration(47), "47s");
         assert_eq!(format_duration(2283), "38m 3s");
         assert_eq!(format_eta(1000, 0), "∞");

@@ -8,6 +8,7 @@ pub mod app;
 pub mod flags;
 pub mod format;
 pub mod icons;
+pub mod launch;
 pub mod modals;
 
 use std::path::PathBuf;

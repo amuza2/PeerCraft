@@ -18,6 +18,7 @@ use tokio_rustls::TlsConnector;
 const UDP_PROTOCOL_ID: u64 = 0x417_2710_1980;
 const UDP_ACTION_CONNECT: u32 = 0;
 const UDP_ACTION_ANNOUNCE: u32 = 1;
+const UDP_ACTION_SCRAPE: u32 = 2;
 const UDP_ACTION_ERROR: u32 = 3;
 
 const TRACKER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -300,6 +301,201 @@ fn resolve_redirect_url(current: &ParsedHttpUrl<'_>, location: &str) -> String {
     }
 }
 
+/// Result of an HTTP/HTTPS or BEP 15 UDP tracker `scrape` request for a single `info_hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrapeResponse {
+    pub complete: u64,
+    pub incomplete: u64,
+    pub downloaded: u64,
+}
+
+impl ScrapeResponse {
+    /// Parses a bencoded HTTP/HTTPS tracker scrape response for `info_hash`.
+    pub fn from_bencode(bytes: &[u8], info_hash: InfoHash) -> Result<Self, TrackerError> {
+        let val = bencode::decode(bytes)?;
+        let dict = val.as_dict().ok_or(TrackerError::NotADict)?;
+        if let Some(reason) = dict
+            .get(b"failure reason".as_slice())
+            .and_then(BencodeValue::as_str)
+        {
+            return Err(TrackerError::FailureReason(reason.to_owned()));
+        }
+        let files = dict
+            .get(b"files".as_slice())
+            .and_then(BencodeValue::as_dict)
+            .ok_or(TrackerError::MissingField("files"))?;
+        let entry = files
+            .get(info_hash.as_bytes().as_slice())
+            .and_then(BencodeValue::as_dict)
+            .ok_or(TrackerError::MissingField("files.<info_hash>"))?;
+        let complete = entry
+            .get(b"complete".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0);
+        let incomplete = entry
+            .get(b"incomplete".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0);
+        let downloaded = entry
+            .get(b"downloaded".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0);
+        Ok(Self {
+            complete,
+            incomplete,
+            downloaded,
+        })
+    }
+}
+
+/// Derives the standard BitTorrent HTTP/HTTPS scrape URL by replacing the last `/announce`
+/// path segment with `/scrape` and appending `info_hash=<percent-encoded>`.
+/// Returns `None` if `tracker_url` is not HTTP(S) or does not contain a `/announce` path segment.
+pub fn derive_http_scrape_url(tracker_url: &str, info_hash: InfoHash) -> Option<String> {
+    let scheme_end = if tracker_url.starts_with("http://") {
+        7
+    } else if tracker_url.starts_with("https://") {
+        8
+    } else {
+        return None;
+    };
+
+    let without_fragment = tracker_url.split('#').next().unwrap_or(tracker_url);
+    let (base, query) = match without_fragment.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_fragment, None),
+    };
+
+    let path_start = base[scheme_end..].find('/').map(|i| scheme_end + i)?;
+    let last_slash = base[path_start..].rfind('/').map(|i| path_start + i)?;
+    let last_seg = &base[last_slash + 1..];
+    let tail = last_seg.strip_prefix("announce")?;
+
+    let mut out = String::with_capacity(without_fragment.len() + 64);
+    out.push_str(&base[..=last_slash]);
+    out.push_str("scrape");
+    out.push_str(tail);
+    let encoded_ih = percent_encode_bytes(info_hash.as_bytes());
+    match query {
+        Some(q) if !q.is_empty() => {
+            out.push('?');
+            out.push_str(q);
+            out.push_str("&info_hash=");
+            out.push_str(&encoded_ih);
+        }
+        _ => {
+            out.push_str("?info_hash=");
+            out.push_str(&encoded_ih);
+        }
+    }
+    Some(out)
+}
+
+/// Scrapes an `http://`, `https://`, or `udp://` tracker for `info_hash`.
+pub async fn scrape(
+    tracker_url: &str,
+    info_hash: InfoHash,
+) -> Result<ScrapeResponse, TrackerError> {
+    if tracker_url.starts_with("http://") || tracker_url.starts_with("https://") {
+        http_scrape(tracker_url, info_hash).await
+    } else if tracker_url.starts_with("udp://") {
+        udp_scrape(tracker_url, info_hash).await
+    } else {
+        Err(TrackerError::UnsupportedScheme(tracker_url.to_owned()))
+    }
+}
+
+/// Performs an HTTP/HTTPS tracker scrape following redirects up to 3 hops.
+pub async fn http_scrape(
+    tracker_url: &str,
+    info_hash: InfoHash,
+) -> Result<ScrapeResponse, TrackerError> {
+    let scrape_url = derive_http_scrape_url(tracker_url, info_hash)
+        .ok_or_else(|| TrackerError::FailureReason("tracker does not support scrape".to_owned()))?;
+    let body = fetch_http_body(&scrape_url).await?;
+    ScrapeResponse::from_bencode(&body, info_hash)
+}
+
+/// Encodes a 36-byte BEP 15 UDP scrape request (action = 2) for a single `info_hash`.
+pub fn encode_udp_scrape_request(connection_id: u64, tx_id: u32, info_hash: InfoHash) -> [u8; 36] {
+    let mut req = [0u8; 36];
+    req[0..8].copy_from_slice(&connection_id.to_be_bytes());
+    req[8..12].copy_from_slice(&UDP_ACTION_SCRAPE.to_be_bytes());
+    req[12..16].copy_from_slice(&tx_id.to_be_bytes());
+    req[16..36].copy_from_slice(info_hash.as_bytes());
+    req
+}
+
+/// Decodes a BEP 15 UDP scrape response (8-byte header + 12-byte `(seeders, completed, leechers)`).
+pub fn decode_udp_scrape_response(
+    buf: &[u8],
+    expected_tx_id: u32,
+) -> Result<ScrapeResponse, TrackerError> {
+    if buf.len() < 8 {
+        return Err(TrackerError::InvalidUdpResponse(
+            "scrape response too short",
+        ));
+    }
+    let resp_action = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let resp_tx = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if resp_tx != expected_tx_id {
+        return Err(TrackerError::InvalidUdpResponse(
+            "scrape transaction id mismatch",
+        ));
+    }
+    if resp_action == UDP_ACTION_ERROR {
+        let msg = String::from_utf8_lossy(&buf[8..]).into_owned();
+        return Err(TrackerError::FailureReason(msg));
+    }
+    if resp_action != UDP_ACTION_SCRAPE {
+        return Err(TrackerError::InvalidUdpResponse("unexpected scrape action"));
+    }
+    if buf.len() < 20 {
+        return Err(TrackerError::InvalidUdpResponse(
+            "scrape payload missing 12-byte entry",
+        ));
+    }
+    let seeders = u64::from(u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]));
+    let completed = u64::from(u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]));
+    let leechers = u64::from(u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]));
+    Ok(ScrapeResponse {
+        complete: seeders,
+        incomplete: leechers,
+        downloaded: completed,
+    })
+}
+
+/// Performs a BEP 15 UDP tracker connect + scrape (action = 2) handshake.
+pub async fn udp_scrape(
+    tracker_url: &str,
+    info_hash: InfoHash,
+) -> Result<ScrapeResponse, TrackerError> {
+    let rest = tracker_url
+        .strip_prefix("udp://")
+        .ok_or_else(|| TrackerError::InvalidUrl(tracker_url.to_owned()))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = split_host_port(authority, 80)?;
+
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.connect((host, port)).await?;
+
+    let (connection_id, tx_connect) = udp_connect(&socket).await?;
+    let tx_scrape = tx_connect.wrapping_add(1);
+    let req = encode_udp_scrape_request(connection_id, tx_scrape, info_hash);
+    timeout(TRACKER_TIMEOUT, socket.send(&req))
+        .await
+        .map_err(|_| TrackerError::Timeout)??;
+
+    let mut resp = [0u8; 256];
+    let n = timeout(TRACKER_TIMEOUT, socket.recv(&mut resp))
+        .await
+        .map_err(|_| TrackerError::Timeout)??;
+    decode_udp_scrape_response(&resp[..n], tx_scrape)
+}
+
 /// Announces to an `http://`, `https://`, or `udp://` tracker URL.
 pub async fn announce(
     tracker_url: &str,
@@ -320,7 +516,13 @@ pub async fn http_announce(
     tracker_url: &str,
     req: &AnnounceRequest,
 ) -> Result<AnnounceResponse, TrackerError> {
-    let mut current_url = req.build_http_url(tracker_url);
+    let url = req.build_http_url(tracker_url);
+    let body = fetch_http_body(&url).await?;
+    AnnounceResponse::from_bencode(&body)
+}
+
+async fn fetch_http_body(initial_url: &str) -> Result<Vec<u8>, TrackerError> {
+    let mut current_url = initial_url.to_owned();
 
     for hop in 0..=MAX_HTTP_REDIRECTS {
         let parsed = parse_http_tracker_url(&current_url)?;
@@ -381,27 +583,13 @@ pub async fn http_announce(
             return Err(TrackerError::HttpStatus(status_code));
         }
 
-        let body = &raw_resp[header_end + 4..];
-        return AnnounceResponse::from_bencode(body);
+        return Ok(raw_resp[header_end + 4..].to_vec());
     }
 
     Err(TrackerError::HttpStatus(310))
 }
 
-/// Performs a BEP 15 UDP tracker connect + announce handshake.
-pub async fn udp_announce(
-    tracker_url: &str,
-    req: &AnnounceRequest,
-) -> Result<AnnounceResponse, TrackerError> {
-    let rest = tracker_url
-        .strip_prefix("udp://")
-        .ok_or_else(|| TrackerError::InvalidUrl(tracker_url.to_owned()))?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = split_host_port(authority, 80)?;
-
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
-    socket.connect((host, port)).await?;
-
+async fn udp_connect(socket: &UdpSocket) -> Result<(u64, u32), TrackerError> {
     let tx_connect = next_transaction_id();
     let mut connect_req = [0u8; 16];
     connect_req[0..8].copy_from_slice(&UDP_PROTOCOL_ID.to_be_bytes());
@@ -453,6 +641,24 @@ pub async fn udp_announce(
         connect_resp[14],
         connect_resp[15],
     ]);
+    Ok((connection_id, tx_connect))
+}
+
+/// Performs a BEP 15 UDP tracker connect + announce handshake.
+pub async fn udp_announce(
+    tracker_url: &str,
+    req: &AnnounceRequest,
+) -> Result<AnnounceResponse, TrackerError> {
+    let rest = tracker_url
+        .strip_prefix("udp://")
+        .ok_or_else(|| TrackerError::InvalidUrl(tracker_url.to_owned()))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = split_host_port(authority, 80)?;
+
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.connect((host, port)).await?;
+
+    let (connection_id, tx_connect) = udp_connect(&socket).await?;
 
     // Build 98-byte BEP 15 announce request
     let tx_announce = tx_connect.wrapping_add(1);
@@ -818,5 +1024,126 @@ mod tests {
         );
         redir_task.await.unwrap();
         target_task.await.unwrap();
+    }
+
+    #[test]
+    fn derives_http_scrape_url_and_parses_bencode_scrape() {
+        let ih = InfoHash::new([0xAB; 20]);
+        let enc_ih = percent_encode_bytes(ih.as_bytes());
+
+        assert_eq!(
+            derive_http_scrape_url("http://tracker.example.com:6969/announce", ih),
+            Some(format!(
+                "http://tracker.example.com:6969/scrape?info_hash={enc_ih}"
+            ))
+        );
+        assert_eq!(
+            derive_http_scrape_url("https://tracker.example.com/x/announce?passkey=abc", ih),
+            Some(format!(
+                "https://tracker.example.com/x/scrape?passkey=abc&info_hash={enc_ih}"
+            ))
+        );
+        assert_eq!(
+            derive_http_scrape_url("http://tracker.example.com/announce.php?k=1", ih),
+            Some(format!(
+                "http://tracker.example.com/scrape.php?k=1&info_hash={enc_ih}"
+            ))
+        );
+        assert_eq!(
+            derive_http_scrape_url("http://tracker.example.com/stats", ih),
+            None
+        );
+        assert_eq!(
+            derive_http_scrape_url("udp://tracker.example.com:6969/announce", ih),
+            None
+        );
+
+        let mut entry = BTreeMap::new();
+        entry.insert(b"complete".to_vec(), BencodeValue::Int(42));
+        entry.insert(b"incomplete".to_vec(), BencodeValue::Int(7));
+        entry.insert(b"downloaded".to_vec(), BencodeValue::Int(1234));
+        let mut files = BTreeMap::new();
+        files.insert(ih.as_bytes().to_vec(), BencodeValue::Dict(entry));
+        let mut root = BTreeMap::new();
+        root.insert(b"files".to_vec(), BencodeValue::Dict(files));
+
+        let parsed = ScrapeResponse::from_bencode(&BencodeValue::Dict(root).encode(), ih).unwrap();
+        assert_eq!(
+            parsed,
+            ScrapeResponse {
+                complete: 42,
+                incomplete: 7,
+                downloaded: 1234,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_scrape_encode_decode_and_local_mock_roundtrip() {
+        let ih = InfoHash::new([0x55; 20]);
+        let req_bytes = encode_udp_scrape_request(0x0102_0304_0506_0708, 0xAABB_CCDD, ih);
+        assert_eq!(req_bytes.len(), 36);
+        assert_eq!(&req_bytes[0..8], &0x0102_0304_0506_0708u64.to_be_bytes());
+        assert_eq!(&req_bytes[8..12], &UDP_ACTION_SCRAPE.to_be_bytes());
+        assert_eq!(&req_bytes[12..16], &0xAABB_CCDDu32.to_be_bytes());
+        assert_eq!(&req_bytes[16..36], ih.as_bytes());
+
+        let mut resp_bytes = [0u8; 20];
+        resp_bytes[0..4].copy_from_slice(&UDP_ACTION_SCRAPE.to_be_bytes());
+        resp_bytes[4..8].copy_from_slice(&0xAABB_CCDDu32.to_be_bytes());
+        resp_bytes[8..12].copy_from_slice(&15u32.to_be_bytes());
+        resp_bytes[12..16].copy_from_slice(&900u32.to_be_bytes());
+        resp_bytes[16..20].copy_from_slice(&4u32.to_be_bytes());
+        let decoded = decode_udp_scrape_response(&resp_bytes, 0xAABB_CCDD).unwrap();
+        assert_eq!(
+            decoded,
+            ScrapeResponse {
+                complete: 15,
+                downloaded: 900,
+                incomplete: 4,
+            }
+        );
+        assert!(decode_udp_scrape_response(&resp_bytes, 0x1111_2222).is_err());
+
+        // End-to-end BEP 15 UDP scrape against local mock UDP tracker.
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let (n, src) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 16);
+            let tx_c = &buf[12..16];
+            let mut c_resp = [0u8; 16];
+            c_resp[0..4].copy_from_slice(&UDP_ACTION_CONNECT.to_be_bytes());
+            c_resp[4..8].copy_from_slice(tx_c);
+            c_resp[8..16].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_be_bytes());
+            server.send_to(&c_resp, src).await.unwrap();
+
+            let (n2, src2) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n2, 36);
+            assert_eq!(
+                u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+                UDP_ACTION_SCRAPE
+            );
+            let tx_s = &buf[12..16];
+            let mut s_resp = [0u8; 20];
+            s_resp[0..4].copy_from_slice(&UDP_ACTION_SCRAPE.to_be_bytes());
+            s_resp[4..8].copy_from_slice(tx_s);
+            s_resp[8..12].copy_from_slice(&88u32.to_be_bytes());
+            s_resp[12..16].copy_from_slice(&500u32.to_be_bytes());
+            s_resp[16..20].copy_from_slice(&12u32.to_be_bytes());
+            server.send_to(&s_resp, src2).await.unwrap();
+        });
+
+        let scraped = scrape(&format!("udp://{addr}/announce"), ih).await.unwrap();
+        assert_eq!(
+            scraped,
+            ScrapeResponse {
+                complete: 88,
+                downloaded: 500,
+                incomplete: 12,
+            }
+        );
+        server_task.await.unwrap();
     }
 }

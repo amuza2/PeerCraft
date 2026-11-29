@@ -250,6 +250,28 @@ pub enum MetadataMessage {
 }
 
 impl MetadataMessage {
+    /// Builds a BEP 9 `data` (msg_type 1) or `reject` (msg_type 2) reply for an incoming
+    /// `request` (msg_type 0) against the raw bencoded `info` dictionary bytes.
+    pub fn reply_for_request(raw_info: &[u8], piece: u32) -> Self {
+        if raw_info.is_empty() {
+            return Self::Reject { piece };
+        }
+        let Some(start) = (piece as usize).checked_mul(METADATA_PIECE_SIZE) else {
+            return Self::Reject { piece };
+        };
+        if start >= raw_info.len() {
+            return Self::Reject { piece };
+        }
+        let end = start
+            .saturating_add(METADATA_PIECE_SIZE)
+            .min(raw_info.len());
+        Self::Data {
+            piece,
+            total_size: raw_info.len(),
+            data: raw_info[start..end].to_vec(),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let (msg_type, piece, total_size) = match self {
             Self::Request { piece } => (0, *piece, None),

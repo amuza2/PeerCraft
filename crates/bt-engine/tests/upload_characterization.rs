@@ -485,3 +485,673 @@ async fn characterize_private_torrent_disables_pex() {
 
     engine.send(EngineCommand::Shutdown).await.unwrap();
 }
+
+/// Verifies that a `private = 1` torrent NEVER sends DHT `get_peers` or `announce_peer`,
+/// while a public torrent on the same engine DOES query and announce to DHT.
+#[tokio::test]
+async fn characterize_private_torrent_blocks_dht() {
+    use std::sync::{Arc, Mutex};
+    use tokio::net::UdpSocket;
+
+    type QueryLog = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    let mock_dht = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mock_dht_addr = mock_dht.local_addr().unwrap();
+    let seen_queries: QueryLog = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_queries);
+
+    let dht_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, src)) = mock_dht.recv_from(&mut buf).await else {
+                break;
+            };
+            let Ok(val) = bt_core::bencode::decode(&buf[..n]) else {
+                continue;
+            };
+            let Some(dict) = val.as_dict() else {
+                continue;
+            };
+            let q = dict
+                .get(b"q".as_slice())
+                .and_then(BencodeValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let t = dict
+                .get(b"t".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                .unwrap_or(b"t0")
+                .to_vec();
+            if q == "get_peers" || q == "announce_peer" {
+                if let Some(ih) = dict
+                    .get(b"a".as_slice())
+                    .and_then(BencodeValue::as_dict)
+                    .and_then(|a| a.get(b"info_hash".as_slice()))
+                    .and_then(BencodeValue::as_bytes)
+                {
+                    seen_bg.lock().unwrap().push((q.clone(), ih.to_vec()));
+                }
+            }
+            let mut r = BTreeMap::new();
+            r.insert(b"id".to_vec(), BencodeValue::Bytes(vec![0x77; 20]));
+            if q == "get_peers" {
+                r.insert(b"token".to_vec(), BencodeValue::Bytes(b"tok1".to_vec()));
+            }
+            r.insert(b"nodes".to_vec(), BencodeValue::Bytes(Vec::new()));
+            let mut resp = BTreeMap::new();
+            resp.insert(b"r".to_vec(), BencodeValue::Dict(r));
+            resp.insert(b"t".to_vec(), BencodeValue::Bytes(t));
+            resp.insert(b"y".to_vec(), BencodeValue::Bytes(b"r".to_vec()));
+            let _ = mock_dht
+                .send_to(&BencodeValue::Dict(resp).encode(), src)
+                .await;
+        }
+    });
+
+    let dht_client =
+        bt_net::DhtClient::spawn_with_bootstrap("127.0.0.1:0", vec![mock_dht_addr.to_string()])
+            .await
+            .unwrap();
+    for _ in 0..40 {
+        if dht_client.node_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(dht_client.node_count() >= 1);
+
+    let engine = TorrentEngine::spawn(0);
+    engine.set_dht_client(Some(dht_client));
+    let mut events = engine.subscribe_events();
+
+    // 1. Add a private = 1 torrent.
+    let priv_payload = vec![0x55u8; DEFAULT_BLOCK_SIZE as usize];
+    let mut priv_info = BTreeMap::new();
+    priv_info.insert(
+        b"length".to_vec(),
+        BencodeValue::Int(priv_payload.len() as i64),
+    );
+    priv_info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"private_dht.bin".to_vec()),
+    );
+    priv_info.insert(
+        b"piece length".to_vec(),
+        BencodeValue::Int(DEFAULT_BLOCK_SIZE as i64),
+    );
+    priv_info.insert(
+        b"pieces".to_vec(),
+        BencodeValue::Bytes(sha1(&priv_payload).to_vec()),
+    );
+    priv_info.insert(b"private".to_vec(), BencodeValue::Int(1));
+    let mut priv_root = BTreeMap::new();
+    priv_root.insert(b"info".to_vec(), BencodeValue::Dict(priv_info));
+    let priv_bytes = BencodeValue::Dict(priv_root).encode();
+    let priv_meta = Metainfo::from_bytes(&priv_bytes).unwrap();
+    let priv_hash = priv_meta.info_hash;
+
+    let tmp_priv = TempDirGuard::new("private-dht");
+    fs::write(tmp_priv.0.join("private_dht.bin"), &priv_payload).unwrap();
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: priv_bytes,
+            download_dir: tmp_priv.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::StatusChanged {
+                info_hash: h,
+                status: TorrentStatus::Seeding,
+            }) = events.recv().await
+            {
+                if h == priv_hash {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("private torrent should enter Seeding");
+
+    // Also trigger manual Update Tracker to ensure it doesn't touch DHT.
+    engine
+        .send(EngineCommand::AnnounceAllTrackers(priv_hash))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    {
+        let qs = seen_queries.lock().unwrap();
+        assert!(
+            !qs.iter()
+                .any(|(_, ih)| ih.as_slice() == priv_hash.as_bytes()),
+            "private=1 torrent must NEVER invoke DHT get_peers or announce_peer; saw {qs:?}"
+        );
+    }
+
+    // 2. Add a public torrent on the same engine and verify it DOES invoke get_peers + announce_peer.
+    let pub_payload = vec![0x66u8; DEFAULT_BLOCK_SIZE as usize];
+    let pub_bytes = build_torrent("public_dht.bin", &pub_payload, DEFAULT_BLOCK_SIZE as usize);
+    let pub_meta = Metainfo::from_bytes(&pub_bytes).unwrap();
+    let pub_hash = pub_meta.info_hash;
+    let tmp_pub = TempDirGuard::new("public-dht");
+    fs::write(tmp_pub.0.join("public_dht.bin"), &pub_payload).unwrap();
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: pub_bytes,
+            download_dir: tmp_pub.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    let mut saw_get_peers = false;
+    let mut saw_announce = false;
+    for _ in 0..80 {
+        {
+            let qs = seen_queries.lock().unwrap();
+            saw_get_peers = qs
+                .iter()
+                .any(|(q, ih)| q == "get_peers" && ih.as_slice() == pub_hash.as_bytes());
+            saw_announce = qs
+                .iter()
+                .any(|(q, ih)| q == "announce_peer" && ih.as_slice() == pub_hash.as_bytes());
+        }
+        if saw_get_peers && saw_announce {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_get_peers, "public torrent should invoke DHT get_peers");
+    assert!(
+        saw_announce,
+        "public torrent should invoke DHT announce_peer"
+    );
+
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+    dht_task.abort();
+}
+
+/// Verifies BEP 9 `ut_metadata` serving: requesting all metadata pieces from Peercraft
+/// reassembles bytes whose SHA-1 matches `info_hash`, and an out-of-bounds piece returns `Reject`.
+#[tokio::test]
+async fn characterize_ut_metadata_serving_and_reject() {
+    use bt_core::extension::{
+        ExtendedHandshake, MetadataAssembler, MetadataMessage, EXTENDED_HANDSHAKE_ID,
+        METADATA_PIECE_SIZE,
+    };
+    use std::net::Ipv4Addr;
+
+    // Create a torrent whose raw `info` dictionary is > 16 KiB (2 BEP 9 metadata pieces).
+    let payload = vec![0x77u8; DEFAULT_BLOCK_SIZE as usize];
+    let mut info = BTreeMap::new();
+    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"ut_meta_serve.bin".to_vec()),
+    );
+    info.insert(
+        b"piece length".to_vec(),
+        BencodeValue::Int(DEFAULT_BLOCK_SIZE as i64),
+    );
+    info.insert(
+        b"pieces".to_vec(),
+        BencodeValue::Bytes(sha1(&payload).to_vec()),
+    );
+    // Extra bencoded key inside `info` so raw_info > 16 KiB while keeping payload 16 KiB.
+    info.insert(
+        b"x-padding".to_vec(),
+        BencodeValue::Bytes(vec![b'P'; METADATA_PIECE_SIZE + 512]),
+    );
+    let mut root = BTreeMap::new();
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let torrent_bytes = BencodeValue::Dict(root).encode();
+    let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+    let info_hash = meta.info_hash;
+    assert!(
+        meta.raw_info.len() > METADATA_PIECE_SIZE,
+        "fixture raw_info should span multiple 16 KiB metadata pieces"
+    );
+
+    let tmp = TempDirGuard::new("ut-metadata-serve");
+    fs::write(tmp.0.join("ut_meta_serve.bin"), &payload).unwrap();
+
+    let engine = TorrentEngine::spawn(0);
+    let listen_addr = engine.listen_addr().expect("engine must bind TCP listener");
+    let mut events = engine.subscribe_events();
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: torrent_bytes,
+            download_dir: tmp.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::StatusChanged {
+                info_hash: h,
+                status: TorrentStatus::Seeding,
+            }) = events.recv().await
+            {
+                if h == info_hash {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("torrent should enter Seeding");
+
+    let mut peer = PeerConnection::connect(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, listen_addr.port())),
+        info_hash,
+        *b"-qB4650-METATEST0001",
+    )
+    .await
+    .unwrap();
+
+    // Receive Peercraft's Bitfield and BEP 10 ExtendedHandshake.
+    assert!(matches!(
+        timeout(Duration::from_secs(3), peer.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        PeerMessage::Bitfield(_)
+    ));
+    let ext_msg = timeout(Duration::from_secs(3), peer.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let PeerMessage::Extended {
+        id: EXTENDED_HANDSHAKE_ID,
+        payload: ext_payload,
+    } = ext_msg
+    else {
+        panic!("expected BEP 10 extended handshake, got {ext_msg:?}");
+    };
+    let hs = ExtendedHandshake::decode(&ext_payload).unwrap();
+    let peercraft_meta_id = hs
+        .ut_metadata
+        .expect("Peercraft must advertise ut_metadata");
+    let advertised_size = hs
+        .metadata_size
+        .expect("Peercraft must advertise metadata_size");
+    assert_eq!(advertised_size, meta.raw_info.len());
+
+    // Send our own BEP 10 extended handshake with a custom remote ut_metadata id (7).
+    let my_meta_id = 7u8;
+    let my_hs = ExtendedHandshake {
+        ut_metadata: Some(my_meta_id),
+        ut_pex: None,
+        metadata_size: None,
+        client: Some("TestPeer/1.0".to_owned()),
+    };
+    peer.send(&PeerMessage::Extended {
+        id: EXTENDED_HANDSHAKE_ID,
+        payload: my_hs.encode(),
+    })
+    .await
+    .unwrap();
+
+    // Request every metadata piece and verify assembly + SHA-1 against info_hash.
+    let mut assembler = MetadataAssembler::new(info_hash, advertised_size).unwrap();
+    let num_meta_pieces = assembler.num_pieces() as u32;
+    assert!(num_meta_pieces >= 2);
+
+    for piece in 0..num_meta_pieces {
+        peer.send(&PeerMessage::Extended {
+            id: peercraft_meta_id,
+            payload: MetadataMessage::Request { piece }.encode(),
+        })
+        .await
+        .unwrap();
+
+        let reply = timeout(Duration::from_secs(3), peer.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let PeerMessage::Extended { id, payload } = reply else {
+            panic!("expected Extended ut_metadata data reply, got {reply:?}");
+        };
+        assert_eq!(id, my_meta_id);
+        match MetadataMessage::decode(&payload).unwrap() {
+            MetadataMessage::Data {
+                piece: got_piece,
+                total_size,
+                data,
+            } => {
+                assert_eq!(got_piece, piece);
+                assert_eq!(total_size, meta.raw_info.len());
+                assembler.insert(got_piece, data).unwrap();
+            }
+            other => panic!("expected MetadataMessage::Data, got {other:?}"),
+        }
+    }
+
+    let assembled = assembler.finish().expect("metadata SHA-1 must verify");
+    assert_eq!(assembled, meta.raw_info);
+    assert_eq!(sha1(&assembled), *info_hash.as_bytes());
+
+    // Out-of-bounds piece index must return Reject (msg_type == 2).
+    let oob_piece = num_meta_pieces;
+    peer.send(&PeerMessage::Extended {
+        id: peercraft_meta_id,
+        payload: MetadataMessage::Request { piece: oob_piece }.encode(),
+    })
+    .await
+    .unwrap();
+
+    let reject_reply = timeout(Duration::from_secs(3), peer.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let PeerMessage::Extended { id, payload } = reject_reply else {
+        panic!("expected Extended ut_metadata reject reply, got {reject_reply:?}");
+    };
+    assert_eq!(id, my_meta_id);
+    assert_eq!(
+        MetadataMessage::decode(&payload).unwrap(),
+        MetadataMessage::Reject { piece: oob_piece }
+    );
+
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+}
+
+/// Verifies `max_global_connections` caps concurrent peer sessions (and releases slots
+/// on disconnect via RAII guard) and `enable_udp_trackers = false` skips `udp://` announces
+/// while marking the tracker status `"disabled"`.
+#[tokio::test]
+async fn characterize_max_global_connections_and_udp_tracker_toggle() {
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+
+    let engine = TorrentEngine::spawn(0);
+    let listen_addr = engine.listen_addr().expect("engine must bind TCP listener");
+    let mut events = engine.subscribe_events();
+
+    // Configure max_global_connections = 1 and enable_udp_trackers = false.
+    let settings = bt_core::EngineSettings {
+        max_global_connections: 1,
+        enable_udp_trackers: false,
+        ..Default::default()
+    };
+    engine
+        .send(EngineCommand::UpdateSettings(Box::new(settings)))
+        .await
+        .unwrap();
+
+    // Start a mock UDP tracker that counts any incoming packet.
+    let udp_tracker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp_tracker.local_addr().unwrap();
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits_bg = Arc::clone(&udp_hits);
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while udp_tracker.recv_from(&mut buf).await.is_ok() {
+            udp_hits_bg.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // Build a torrent pointing to the mock UDP tracker and seed it on disk.
+    let payload = vec![0x88u8; DEFAULT_BLOCK_SIZE as usize];
+    let mut info = BTreeMap::new();
+    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"conn_udp_test.bin".to_vec()),
+    );
+    info.insert(
+        b"piece length".to_vec(),
+        BencodeValue::Int(DEFAULT_BLOCK_SIZE as i64),
+    );
+    info.insert(
+        b"pieces".to_vec(),
+        BencodeValue::Bytes(sha1(&payload).to_vec()),
+    );
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        BencodeValue::Bytes(format!("udp://{udp_addr}/announce").into_bytes()),
+    );
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let torrent_bytes = BencodeValue::Dict(root).encode();
+    let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+    let info_hash = meta.info_hash;
+
+    let tmp = TempDirGuard::new("conn-udp");
+    fs::write(tmp.0.join("conn_udp_test.bin"), &payload).unwrap();
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: torrent_bytes,
+            download_dir: tmp.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::StatusChanged {
+                info_hash: h,
+                status: TorrentStatus::Seeding,
+            }) = events.recv().await
+            {
+                if h == info_hash {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("torrent should enter Seeding");
+
+    // Trigger manual Update Tracker too — UDP tracker must still be skipped and marked "disabled".
+    engine
+        .send(EngineCommand::AnnounceAllTrackers(info_hash))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(
+        udp_hits.load(Ordering::Relaxed),
+        0,
+        "enable_udp_trackers=false must skip all udp:// announces and scrapes"
+    );
+    let snap = engine.current_snapshot();
+    let t_snap = snap
+        .torrents
+        .iter()
+        .find(|t| t.info_hash == info_hash)
+        .unwrap();
+    assert_eq!(t_snap.trackers[0].status, "disabled");
+    assert!(!t_snap.trackers[0].is_error);
+
+    // Part B: Verify max_global_connections = 1 allows Peer 1, drops Peer 2, and allows Peer 3 after Peer 1 drops.
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, listen_addr.port()));
+    let mut peer1 = PeerConnection::connect(target, info_hash, *b"-qB4650-CONNTEST0001")
+        .await
+        .expect("peer 1 should be accepted within max_global_connections=1");
+    assert!(matches!(
+        timeout(Duration::from_secs(3), peer1.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        PeerMessage::Bitfield(_)
+    ));
+
+    // Peer 2 must be rejected cleanly while Peer 1 occupies the only global slot.
+    let peer2_res = timeout(
+        Duration::from_secs(2),
+        PeerConnection::connect(target, info_hash, *b"-qB4650-CONNTEST0002"),
+    )
+    .await;
+    assert!(
+        matches!(peer2_res, Ok(Err(_)) | Err(_)),
+        "peer 2 must be dropped when max_global_connections=1 is full"
+    );
+
+    // Drop Peer 1 so its RAII GlobalConnGuard releases the slot, then verify Peer 3 connects!
+    drop(peer1);
+    let mut peer3_ok = false;
+    for _ in 0..20 {
+        if let Ok(mut p3) =
+            PeerConnection::connect(target, info_hash, *b"-qB4650-CONNTEST0003").await
+        {
+            if let Ok(Ok(PeerMessage::Bitfield(_))) =
+                timeout(Duration::from_secs(2), p3.recv()).await
+            {
+                peer3_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        peer3_ok,
+        "peer 3 should connect once peer 1 disconnects and releases its GlobalConnGuard"
+    );
+
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+    udp_task.abort();
+}
+
+/// Verifies live BEP 3 upload-slot enforcement and immediate `PeerMessage::Choke`
+/// signaling when upload slots are reduced or a higher-ranked peer takes the slot.
+#[tokio::test]
+async fn characterize_live_choker_enforces_upload_slots_and_signals_choke() {
+    use std::net::Ipv4Addr;
+
+    let engine = TorrentEngine::spawn(0);
+    let listen_addr = engine.listen_addr().expect("engine must bind TCP listener");
+    let mut events = engine.subscribe_events();
+
+    // Limit to 1 upload slot per torrent.
+    let settings = bt_core::EngineSettings {
+        upload_slots_per_torrent: 1,
+        ..Default::default()
+    };
+    engine
+        .send(EngineCommand::UpdateSettings(Box::new(settings)))
+        .await
+        .unwrap();
+
+    let payload = vec![0xCCu8; DEFAULT_BLOCK_SIZE as usize];
+    let torrent_bytes = build_torrent("choker_live.bin", &payload, DEFAULT_BLOCK_SIZE as usize);
+    let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+    let info_hash = meta.info_hash;
+
+    let tmp = TempDirGuard::new("choker-live");
+    fs::write(tmp.0.join("choker_live.bin"), &payload).unwrap();
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: torrent_bytes,
+            download_dir: tmp.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::StatusChanged {
+                info_hash: h,
+                status: TorrentStatus::Seeding,
+            }) = events.recv().await
+            {
+                if h == info_hash {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("torrent should enter Seeding");
+
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, listen_addr.port()));
+    let mut peer1 = PeerConnection::connect(target, info_hash, *b"-qB4650-CHOKE0000001")
+        .await
+        .unwrap();
+    let mut peer2 = PeerConnection::connect(target, info_hash, *b"-qB4650-CHOKE0000002")
+        .await
+        .unwrap();
+
+    // Drain initial Bitfield/Extended handshakes and send Interested from Peer 1 first.
+    assert!(matches!(
+        timeout(Duration::from_secs(3), peer1.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        PeerMessage::Bitfield(_)
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(3), peer2.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        PeerMessage::Bitfield(_)
+    ));
+
+    peer1.send(&PeerMessage::Interested).await.unwrap();
+    let got_unchoke = timeout(Duration::from_secs(3), async {
+        loop {
+            match peer1.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                PeerMessage::Unchoke => break true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("peer 1 should be unchoked immediately");
+    assert!(got_unchoke);
+
+    // Peer 2 also sends Interested, but with upload_slots_per_torrent = 1 it stays choked.
+    peer2.send(&PeerMessage::Interested).await.unwrap();
+    let p2_unchoked = timeout(Duration::from_millis(250), async {
+        loop {
+            match peer2.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                PeerMessage::Unchoke => break true,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        p2_unchoked.is_err(),
+        "peer 2 must remain choked while upload_slots_per_torrent=1 is held by peer 1"
+    );
+
+    // Dynamically set upload_slots_per_torrent = 0 -> Peer 1 must receive PeerMessage::Choke immediately!
+    let zero_slots = bt_core::EngineSettings {
+        upload_slots_per_torrent: 0,
+        ..Default::default()
+    };
+    engine
+        .send(EngineCommand::UpdateSettings(Box::new(zero_slots)))
+        .await
+        .unwrap();
+
+    let got_choke = timeout(Duration::from_secs(2), async {
+        loop {
+            match peer1.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                PeerMessage::Choke => break true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("peer 1 must receive PeerMessage::Choke immediately when slots drop to 0");
+    assert!(got_choke);
+
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+}

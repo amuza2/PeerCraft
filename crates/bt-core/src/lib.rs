@@ -5,6 +5,7 @@
 
 pub mod bencode;
 pub mod bitfield;
+pub mod creator;
 pub mod engine;
 pub mod extension;
 pub mod geoip;
@@ -19,13 +20,19 @@ pub mod speed;
 
 pub use bencode::{BencodeError, BencodeValue};
 pub use bitfield::Bitfield;
+pub use creator::{
+    auto_piece_length, create_torrent_bytes, CreateTorrentError, CreateTorrentOptions,
+    PIECE_SIZE_CHOICES,
+};
 pub use engine::{
     AddTorrentOptions, EngineCommand, EngineEvent, EngineSnapshot, FileSnapshot, PeerSnapshot,
     TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
 pub use geoip::lookup_country;
 pub use magnet::{MagnetError, MagnetLink};
-pub use metainfo::{FileMode, Info, Metainfo, MetainfoError, TorrentFile};
+pub use metainfo::{
+    build_magnet_uri, export_torrent_bytes, FileMode, Info, Metainfo, MetainfoError, TorrentFile,
+};
 pub use peer::{Handshake, PeerId, PeerMessage, PeerState, PeerWireError};
 pub use peer_client::{decode_peer_id, sanitize_client_version};
 pub use piece::{blocks_for_piece, verify_piece, BlockSpec, PiecePicker, DEFAULT_BLOCK_SIZE};

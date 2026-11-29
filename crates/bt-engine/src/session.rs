@@ -22,6 +22,12 @@ pub struct SavedTorrent {
     pub file_fingerprints: Vec<(u64, u64)>,
     /// Persisted verified downloaded byte count for fast-resume.
     pub downloaded_bytes: u64,
+    /// Persisted tracker URLs (including manually added trackers).
+    pub custom_trackers: Vec<String>,
+    /// Whether sequential piece downloading is enabled for this torrent.
+    pub sequential_download: bool,
+    /// Deterministic 1-based queue position across torrents.
+    pub queue_position: usize,
 }
 
 /// Default config path for Peercraft's session state file.
@@ -139,6 +145,23 @@ pub fn save_session(path: &Path, entries: &[SavedTorrent]) -> Result<(), std::io
                     BencodeValue::Int(entry.downloaded_bytes as i64),
                 );
             }
+            if !entry.custom_trackers.is_empty() {
+                let trs: Vec<BencodeValue> = entry
+                    .custom_trackers
+                    .iter()
+                    .map(|u| BencodeValue::Bytes(u.as_bytes().to_vec()))
+                    .collect();
+                d.insert(b"custom_trackers".to_vec(), BencodeValue::List(trs));
+            }
+            if entry.sequential_download {
+                d.insert(b"sequential_download".to_vec(), BencodeValue::Int(1));
+            }
+            if entry.queue_position > 0 {
+                d.insert(
+                    b"queue_position".to_vec(),
+                    BencodeValue::Int(entry.queue_position as i64),
+                );
+            }
             BencodeValue::Dict(d)
         })
         .collect();
@@ -230,6 +253,26 @@ pub fn load_session(path: &Path) -> Vec<SavedTorrent> {
             .and_then(BencodeValue::as_int)
             .map(|v| v.max(0) as u64)
             .unwrap_or(0);
+        let custom_trackers = d
+            .get(b"custom_trackers".as_slice())
+            .and_then(BencodeValue::as_list)
+            .map(|l| {
+                l.iter()
+                    .filter_map(BencodeValue::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let sequential_download = d
+            .get(b"sequential_download".as_slice())
+            .and_then(BencodeValue::as_int)
+            .unwrap_or(0)
+            != 0;
+        let queue_position = d
+            .get(b"queue_position".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0);
 
         out.push(SavedTorrent {
             torrent_bytes,
@@ -242,6 +285,9 @@ pub fn load_session(path: &Path) -> Vec<SavedTorrent> {
             verified_bitfield,
             file_fingerprints,
             downloaded_bytes,
+            custom_trackers,
+            sequential_download,
+            queue_position,
         });
     }
     out
@@ -251,6 +297,7 @@ fn status_to_str(status: TorrentStatus) -> &'static str {
     match status {
         TorrentStatus::FetchingMetadata => "metadata",
         TorrentStatus::Checking => "checking",
+        TorrentStatus::Queued => "queued",
         TorrentStatus::Downloading => "downloading",
         TorrentStatus::Seeding => "seeding",
         TorrentStatus::Paused => "paused",
@@ -263,6 +310,7 @@ fn status_from_str(s: &str) -> TorrentStatus {
     match s {
         "metadata" => TorrentStatus::FetchingMetadata,
         "checking" => TorrentStatus::Checking,
+        "queued" => TorrentStatus::Queued,
         "seeding" => TorrentStatus::Seeding,
         "paused" => TorrentStatus::Paused,
         "stopped" => TorrentStatus::Stopped,
@@ -292,6 +340,9 @@ mod tests {
                 verified_bitfield: Some(vec![0b1100_0000]),
                 file_fingerprints: vec![(16384, 1_700_000_000)],
                 downloaded_bytes: 16384,
+                custom_trackers: vec!["http://tracker.example.com/announce".to_owned()],
+                sequential_download: true,
+                queue_position: 1,
             },
             SavedTorrent {
                 torrent_bytes: None,
@@ -306,6 +357,9 @@ mod tests {
                 verified_bitfield: None,
                 file_fingerprints: Vec::new(),
                 downloaded_bytes: 0,
+                custom_trackers: Vec::new(),
+                sequential_download: false,
+                queue_position: 2,
             },
         ];
 

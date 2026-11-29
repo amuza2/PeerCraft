@@ -18,14 +18,33 @@ const BOOTSTRAP_NODES: &[&str] = &[
     "router.utorrent.com:6881",
 ];
 const MAX_ROUTING_NODES: usize = 512;
+const MAX_ANNOUNCE_NODES: usize = 8;
 const COMPACT_NODE_LEN: usize = 26;
 const COMPACT_PEER_LEN: usize = 6;
 
-type NodeId = [u8; 20];
+pub type NodeId = [u8; 20];
+
+/// A Kademlia node that returned a valid opaque `token` in a `get_peers` response
+/// and can therefore accept a BEP 5 `announce_peer` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DhtTokenNode {
+    pub addr: SocketAddr,
+    pub node_id: NodeId,
+    pub token: Vec<u8>,
+}
+
+/// Output of an iterative BEP 5 `get_peers` lookup: discovered peers plus the closest
+/// responding nodes that provided valid announce tokens.
+#[derive(Debug, Clone, Default)]
+pub struct GetPeersResult {
+    pub peers: Vec<SocketAddr>,
+    pub token_nodes: Vec<DhtTokenNode>,
+}
 
 enum LookupReply {
     Peer(SocketAddr),
     Node(SocketAddr, NodeId),
+    Token(SocketAddr, NodeId, Vec<u8>),
 }
 
 type PendingMap = Arc<Mutex<HashMap<Vec<u8>, mpsc::UnboundedSender<LookupReply>>>>;
@@ -177,6 +196,12 @@ impl DhtClient {
     /// nodes across up to 6 rounds (~10 concurrent queries per round) even when the global
     /// routing table is full at `MAX_ROUTING_NODES`.
     pub async fn get_peers(&self, info_hash: InfoHash) -> Vec<SocketAddr> {
+        self.get_peers_with_tokens(info_hash).await.peers
+    }
+
+    /// Queries the DHT iteratively (`get_peers`) for `info_hash`, returning both discovered
+    /// peers and up to 8 closest responding nodes that supplied a valid BEP 5 announce token.
+    pub async fn get_peers_with_tokens(&self, info_hash: InfoHash) -> GetPeersResult {
         let mut candidates: HashMap<SocketAddr, NodeId> = {
             let guard = lock_nodes(&self.nodes);
             let mut entries: Vec<(SocketAddr, NodeId)> =
@@ -189,12 +214,13 @@ impl DhtClient {
         };
 
         if candidates.is_empty() {
-            return Vec::new();
+            return GetPeersResult::default();
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<LookupReply>();
         let mut queried: HashSet<SocketAddr> = HashSet::new();
         let mut found: HashSet<SocketAddr> = HashSet::new();
+        let mut token_map: HashMap<SocketAddr, (NodeId, Vec<u8>)> = HashMap::new();
         let mut sent_tx_ids: Vec<Vec<u8>> = Vec::with_capacity(64);
         let ih = info_hash.as_bytes();
 
@@ -236,6 +262,9 @@ impl DhtClient {
                         LookupReply::Node(node_addr, node_id) => {
                             candidates.entry(node_addr).or_insert(node_id);
                         }
+                        LookupReply::Token(node_addr, node_id, token) => {
+                            token_map.insert(node_addr, (node_id, token));
+                        }
                     }
                 }
             })
@@ -254,7 +283,47 @@ impl DhtClient {
             }
         }
 
-        found.into_iter().collect()
+        let mut token_nodes: Vec<DhtTokenNode> = token_map
+            .into_iter()
+            .map(|(addr, (node_id, token))| DhtTokenNode {
+                addr,
+                node_id,
+                token,
+            })
+            .collect();
+        token_nodes.sort_by_key(|a| xor_distance(&a.node_id, ih));
+        token_nodes.truncate(MAX_ANNOUNCE_NODES);
+
+        GetPeersResult {
+            peers: found.into_iter().collect(),
+            token_nodes,
+        }
+    }
+
+    /// Announces our listening `port` for `info_hash` to the given tokenized Kademlia nodes
+    /// (BEP 5 `announce_peer`). Returns the number of `announce_peer` packets sent.
+    pub async fn announce_peer(
+        &self,
+        info_hash: InfoHash,
+        port: u16,
+        nodes: &[DhtTokenNode],
+    ) -> usize {
+        if port == 0 || nodes.is_empty() {
+            return 0;
+        }
+        let ih = info_hash.as_bytes();
+        let mut sent = 0usize;
+        for node in nodes.iter().take(MAX_ANNOUNCE_NODES) {
+            if node.token.is_empty() {
+                continue;
+            }
+            let tx_id = next_tx_id(&self.tx_counter);
+            let pkt = encode_announce_peer(&tx_id, &self.node_id, ih, port, &node.token);
+            if self.socket.send_to(&pkt, node.addr).await.is_ok() {
+                sent += 1;
+            }
+        }
+        sent
     }
 }
 
@@ -294,14 +363,25 @@ async fn handle_krpc_packet(
                 return;
             };
             // Record the responder itself if it provided a valid 20-byte node ID.
+            let mut responder_id: Option<NodeId> = None;
             if let Some(id_bytes) = r.get(b"id".as_slice()).and_then(BencodeValue::as_bytes) {
                 if id_bytes.len() == 20 {
                     let mut id = [0u8; 20];
                     id.copy_from_slice(id_bytes);
+                    responder_id = Some(id);
                     insert_node(nodes, node_count, src, id);
                 }
             }
             let lookup_tx = lock_pending(pending).get(tx_id).cloned();
+            if let (Some(ref tx), Some(id), Some(token)) = (
+                &lookup_tx,
+                responder_id,
+                r.get(b"token".as_slice()).and_then(BencodeValue::as_bytes),
+            ) {
+                if !token.is_empty() {
+                    let _ = tx.send(LookupReply::Token(src, id, token.to_vec()));
+                }
+            }
             // Parse compact 26-byte `nodes` entries (20B id + 4B IPv4 + 2B port).
             if let Some(compact_nodes) = r.get(b"nodes".as_slice()).and_then(BencodeValue::as_bytes)
             {
@@ -379,6 +459,35 @@ fn encode_get_peers(tx_id: &[u8], node_id: &NodeId, info_hash: &[u8; 20]) -> Vec
     let mut root = BTreeMap::new();
     root.insert(b"a".to_vec(), BencodeValue::Dict(a));
     root.insert(b"q".to_vec(), BencodeValue::Bytes(b"get_peers".to_vec()));
+    root.insert(b"t".to_vec(), BencodeValue::Bytes(tx_id.to_vec()));
+    root.insert(b"y".to_vec(), BencodeValue::Bytes(b"q".to_vec()));
+    BencodeValue::Dict(root).encode()
+}
+
+/// Encodes a BEP 5 KRPC `announce_peer` query with `implied_port = 0`.
+pub fn encode_announce_peer(
+    tx_id: &[u8],
+    node_id: &NodeId,
+    info_hash: &[u8; 20],
+    port: u16,
+    token: &[u8],
+) -> Vec<u8> {
+    let mut a = BTreeMap::new();
+    a.insert(b"id".to_vec(), BencodeValue::Bytes(node_id.to_vec()));
+    a.insert(b"implied_port".to_vec(), BencodeValue::Int(0));
+    a.insert(
+        b"info_hash".to_vec(),
+        BencodeValue::Bytes(info_hash.to_vec()),
+    );
+    a.insert(b"port".to_vec(), BencodeValue::Int(i64::from(port)));
+    a.insert(b"token".to_vec(), BencodeValue::Bytes(token.to_vec()));
+
+    let mut root = BTreeMap::new();
+    root.insert(b"a".to_vec(), BencodeValue::Dict(a));
+    root.insert(
+        b"q".to_vec(),
+        BencodeValue::Bytes(b"announce_peer".to_vec()),
+    );
     root.insert(b"t".to_vec(), BencodeValue::Bytes(tx_id.to_vec()));
     root.insert(b"y".to_vec(), BencodeValue::Bytes(b"q".to_vec()));
     BencodeValue::Dict(root).encode()
@@ -617,5 +726,159 @@ mod tests {
 
         node_a_task.abort();
         node_b_task.abort();
+    }
+
+    #[tokio::test]
+    async fn announce_peer_encoding_and_token_capture() {
+        let node_id = [0x11; 20];
+        let target_hash = InfoHash::new([0x22; 20]);
+        let token = b"opaque-token-42";
+        let raw = encode_announce_peer(b"ap", &node_id, target_hash.as_bytes(), 51413, token);
+        let decoded = bt_core::bencode::decode(&raw).unwrap();
+        let root = decoded.as_dict().unwrap();
+        assert_eq!(
+            root.get(b"y".as_slice()).and_then(BencodeValue::as_str),
+            Some("q")
+        );
+        assert_eq!(
+            root.get(b"q".as_slice()).and_then(BencodeValue::as_str),
+            Some("announce_peer")
+        );
+        assert_eq!(
+            root.get(b"t".as_slice()).and_then(BencodeValue::as_bytes),
+            Some(b"ap".as_slice())
+        );
+        let a = root
+            .get(b"a".as_slice())
+            .and_then(BencodeValue::as_dict)
+            .unwrap();
+        assert_eq!(
+            a.get(b"id".as_slice()).and_then(BencodeValue::as_bytes),
+            Some(node_id.as_slice())
+        );
+        assert_eq!(
+            a.get(b"info_hash".as_slice())
+                .and_then(BencodeValue::as_bytes),
+            Some(target_hash.as_bytes().as_slice())
+        );
+        assert_eq!(
+            a.get(b"port".as_slice()).and_then(BencodeValue::as_int),
+            Some(51413)
+        );
+        assert_eq!(
+            a.get(b"implied_port".as_slice())
+                .and_then(BencodeValue::as_int),
+            Some(0)
+        );
+        assert_eq!(
+            a.get(b"token".as_slice()).and_then(BencodeValue::as_bytes),
+            Some(token.as_slice())
+        );
+
+        // End-to-end token capture from get_peers -> announce_peer over loopback UDP.
+        let mock_node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_node.local_addr().unwrap();
+        let (ann_tx, mut ann_rx) = mpsc::unbounded_channel::<(Vec<u8>, u16, Vec<u8>)>();
+
+        let mock_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, src)) = mock_node.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(val) = bt_core::bencode::decode(&buf[..n]) else {
+                    continue;
+                };
+                let Some(dict) = val.as_dict() else {
+                    continue;
+                };
+                let q = dict
+                    .get(b"q".as_slice())
+                    .and_then(BencodeValue::as_str)
+                    .unwrap_or("");
+                let t = dict
+                    .get(b"t".as_slice())
+                    .and_then(BencodeValue::as_bytes)
+                    .unwrap_or(b"t0")
+                    .to_vec();
+                match q {
+                    "find_node" => {
+                        let mut r = BTreeMap::new();
+                        r.insert(b"id".to_vec(), BencodeValue::Bytes(vec![0x23; 20]));
+                        r.insert(b"nodes".to_vec(), BencodeValue::Bytes(Vec::new()));
+                        let mut resp = BTreeMap::new();
+                        resp.insert(b"r".to_vec(), BencodeValue::Dict(r));
+                        resp.insert(b"t".to_vec(), BencodeValue::Bytes(t));
+                        resp.insert(b"y".to_vec(), BencodeValue::Bytes(b"r".to_vec()));
+                        let _ = mock_node
+                            .send_to(&BencodeValue::Dict(resp).encode(), src)
+                            .await;
+                    }
+                    "get_peers" => {
+                        let mut r = BTreeMap::new();
+                        r.insert(b"id".to_vec(), BencodeValue::Bytes(vec![0x23; 20]));
+                        r.insert(b"token".to_vec(), BencodeValue::Bytes(token.to_vec()));
+                        r.insert(b"nodes".to_vec(), BencodeValue::Bytes(Vec::new()));
+                        let mut resp = BTreeMap::new();
+                        resp.insert(b"r".to_vec(), BencodeValue::Dict(r));
+                        resp.insert(b"t".to_vec(), BencodeValue::Bytes(t));
+                        resp.insert(b"y".to_vec(), BencodeValue::Bytes(b"r".to_vec()));
+                        let _ = mock_node
+                            .send_to(&BencodeValue::Dict(resp).encode(), src)
+                            .await;
+                    }
+                    "announce_peer" => {
+                        if let Some(a) = dict.get(b"a".as_slice()).and_then(BencodeValue::as_dict) {
+                            let ih = a
+                                .get(b"info_hash".as_slice())
+                                .and_then(BencodeValue::as_bytes)
+                                .unwrap_or(&[])
+                                .to_vec();
+                            let port = a
+                                .get(b"port".as_slice())
+                                .and_then(BencodeValue::as_int)
+                                .unwrap_or(0) as u16;
+                            let tok = a
+                                .get(b"token".as_slice())
+                                .and_then(BencodeValue::as_bytes)
+                                .unwrap_or(&[])
+                                .to_vec();
+                            let _ = ann_tx.send((ih, port, tok));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let dht = DhtClient::spawn_with_bootstrap("127.0.0.1:0", vec![mock_addr.to_string()])
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if dht.node_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dht.node_count() >= 1);
+
+        let res = dht.get_peers_with_tokens(target_hash).await;
+        assert_eq!(res.token_nodes.len(), 1);
+        assert_eq!(res.token_nodes[0].token, token);
+
+        let sent = dht
+            .announce_peer(target_hash, 51413, &res.token_nodes)
+            .await;
+        assert_eq!(sent, 1);
+
+        let (got_ih, got_port, got_tok) = timeout(Duration::from_secs(2), ann_rx.recv())
+            .await
+            .expect("mock DHT node should receive announce_peer")
+            .unwrap();
+        assert_eq!(got_ih, target_hash.as_bytes());
+        assert_eq!(got_port, 51413);
+        assert_eq!(got_tok, token);
+
+        mock_task.abort();
     }
 }

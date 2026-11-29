@@ -15,6 +15,8 @@ pub struct Metainfo {
     pub creation_date: Option<i64>,
     pub info: Info,
     pub info_hash: InfoHash,
+    /// Exact raw bencoded `info` dictionary bytes (used for SHA-1 `info_hash` and BEP 9 `ut_metadata` serving).
+    pub raw_info: Vec<u8>,
 }
 
 /// The `info` dictionary inside a `.torrent` file.
@@ -221,6 +223,7 @@ impl Metainfo {
                 mode,
             },
             info_hash,
+            raw_info: raw_info.to_vec(),
         })
     }
 
@@ -307,6 +310,83 @@ impl Info {
     }
 }
 
+/// Builds a BEP 53 magnet URI from raw 20-byte `info_hash`, optional display `name`,
+/// and deduplicated `trackers` list.
+pub fn build_magnet_uri(info_hash: &[u8; 20], name: &str, trackers: &[String]) -> String {
+    let hex = InfoHash::new(*info_hash).to_hex();
+    let mut uri = format!("magnet:?xt=urn:btih:{hex}");
+    let trimmed_name = name.trim();
+    if !trimmed_name.is_empty() {
+        uri.push_str("&dn=");
+        uri.push_str(&percent_encode_uri_component(trimmed_name.as_bytes()));
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for tr in trackers {
+        let trimmed = tr.trim();
+        if !trimmed.is_empty() && !seen.contains(&trimmed) {
+            seen.push(trimmed);
+            uri.push_str("&tr=");
+            uri.push_str(&percent_encode_uri_component(trimmed.as_bytes()));
+        }
+    }
+    uri
+}
+
+/// Exports a canonical bencoded `.torrent` file by splicing `raw_info` directly under
+/// the `"info"` key (preserving its exact SHA-1 `info_hash`) alongside sorted `"announce"`
+/// and `"announce-list"` keys when `trackers` is non-empty.
+pub fn export_torrent_bytes(
+    raw_info: &[u8],
+    trackers: &[String],
+) -> Result<Vec<u8>, MetainfoError> {
+    if raw_info.is_empty() {
+        return Err(MetainfoError::MissingField("info"));
+    }
+    let mut dedup: Vec<&str> = Vec::new();
+    for tr in trackers {
+        let trimmed = tr.trim();
+        if !trimmed.is_empty() && !dedup.contains(&trimmed) {
+            dedup.push(trimmed);
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_info.len() + 128);
+    out.push(b'd');
+    if let Some(first) = dedup.first() {
+        // Lexicographical key order: "announce" < "announce-list" < "info"
+        out.extend_from_slice(b"8:announce");
+        out.extend_from_slice(&BencodeValue::Bytes(first.as_bytes().to_vec()).encode());
+
+        let tiers = BencodeValue::List(
+            dedup
+                .iter()
+                .map(|url| BencodeValue::List(vec![BencodeValue::Bytes(url.as_bytes().to_vec())]))
+                .collect(),
+        );
+        out.extend_from_slice(b"13:announce-list");
+        out.extend_from_slice(&tiers.encode());
+    }
+    out.extend_from_slice(b"4:info");
+    out.extend_from_slice(raw_info);
+    out.push(b'e');
+    Ok(out)
+}
+
+fn percent_encode_uri_component(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
 fn validate_path_segment(seg: &str) -> Result<(), MetainfoError> {
     if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
         return Err(MetainfoError::UnsafePathSegment(seg.to_owned()));
@@ -390,5 +470,72 @@ mod tests {
             Metainfo::from_bytes(&raw),
             Err(MetainfoError::UnsafePathSegment(_))
         ));
+    }
+
+    #[test]
+    fn builds_magnet_uri_with_encoded_name_and_deduped_trackers() {
+        let hash = [
+            0xed, 0x0f, 0x01, 0x34, 0x75, 0x53, 0x5f, 0x19, 0xb5, 0x41, 0x0d, 0x68, 0xfd, 0x20,
+            0xf6, 0x27, 0xe4, 0x95, 0x0b, 0x1f,
+        ];
+        let trackers = vec![
+            "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+            "https://tracker.example.com/announce?k=1".to_owned(),
+            "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+        ];
+        let uri = build_magnet_uri(&hash, "Arch Linux [2026].iso", &trackers);
+        assert_eq!(
+            uri,
+            "magnet:?xt=urn:btih:ed0f013475535f19b5410d68fd20f627e4950b1f\
+             &dn=Arch%20Linux%20%5B2026%5D.iso\
+             &tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce\
+             &tr=https%3A%2F%2Ftracker.example.com%2Fannounce%3Fk%3D1"
+        );
+        // Empty name omits &dn=
+        let bare = build_magnet_uri(&hash, "", &[]);
+        assert_eq!(
+            bare,
+            "magnet:?xt=urn:btih:ed0f013475535f19b5410d68fd20f627e4950b1f"
+        );
+    }
+
+    #[test]
+    fn export_torrent_bytes_preserves_info_hash_and_rejects_empty_raw_info() {
+        assert!(matches!(
+            export_torrent_bytes(&[], &[]),
+            Err(MetainfoError::MissingField("info"))
+        ));
+
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(4096));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"sample.iso".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAB; 20]));
+        let raw_info = BencodeValue::Dict(info).encode();
+        let expected_hash = InfoHash::from_info_bytes(&raw_info);
+
+        let trackers = vec![
+            "http://t1.example/announce".to_owned(),
+            "udp://t2.example:6969/announce".to_owned(),
+        ];
+        let exported = export_torrent_bytes(&raw_info, &trackers).unwrap();
+        let parsed = Metainfo::from_bytes(&exported).unwrap();
+
+        assert_eq!(parsed.info_hash, expected_hash);
+        assert_eq!(parsed.raw_info, raw_info);
+        assert_eq!(
+            parsed.announce.as_deref(),
+            Some("http://t1.example/announce")
+        );
+        assert_eq!(
+            parsed.announce_list,
+            vec![
+                vec!["http://t1.example/announce".to_owned()],
+                vec!["udp://t2.example:6969/announce".to_owned()],
+            ]
+        );
     }
 }

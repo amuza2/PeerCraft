@@ -1,13 +1,15 @@
 //! Native OS popup viewports for BitTorrent Classic Preferences and Torrent Properties,
 //! plus the hierarchical collapsible Files tab with per-file and per-folder checkboxes.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
-    EncryptionMode, EngineCommand, EngineSettings, InfoHash, ProxyType, TorrentProperties,
-    TorrentSnapshot,
+    CreateTorrentOptions, EncryptionMode, EngineCommand, EngineSettings, InfoHash, ProxyType,
+    TorrentProperties, TorrentSnapshot, PIECE_SIZE_CHOICES,
 };
 use egui::{
     Align, Color32, CursorIcon, Frame, Id, Layout, RichText, Sense, Stroke, Vec2, ViewportBuilder,
@@ -24,6 +26,7 @@ pub enum PrefsTab {
     Connection,
     Bandwidth,
     BitTorrent,
+    Queueing,
 }
 
 impl PrefsTab {
@@ -32,6 +35,7 @@ impl PrefsTab {
             Self::Connection => "Connection",
             Self::Bandwidth => "Bandwidth",
             Self::BitTorrent => "BitTorrent",
+            Self::Queueing => "Queueing",
         }
     }
 }
@@ -103,6 +107,7 @@ pub fn render_preferences_modal(
                     PrefsTab::Connection,
                     PrefsTab::Bandwidth,
                     PrefsTab::BitTorrent,
+                    PrefsTab::Queueing,
                 ] {
                     let selected = *active_tab == tab;
                     let fill = if selected {
@@ -153,6 +158,7 @@ pub fn render_preferences_modal(
                     PrefsTab::Connection => render_connection_page(ui, settings, download_dir),
                     PrefsTab::Bandwidth => render_bandwidth_page(ui, settings),
                     PrefsTab::BitTorrent => render_bittorrent_page(ui, settings),
+                    PrefsTab::Queueing => render_queueing_page(ui, settings),
                 });
         });
     });
@@ -294,6 +300,35 @@ fn aligned_usize_row(ui: &mut egui::Ui, label: &str, value: &mut usize, min: usi
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add(egui::DragValue::new(value).range(min..=max));
         });
+    });
+}
+
+fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
+    Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Queue Settings").strong());
+        ui.add_space(4.0);
+        aligned_usize_row(
+            ui,
+            "Maximum number of active torrents (upload or download): [0: unlimited]",
+            &mut settings.max_active_torrents,
+            0,
+            1000,
+        );
+        aligned_usize_row(
+            ui,
+            "Maximum number of active downloads: [0: unlimited]",
+            &mut settings.max_active_downloads,
+            0,
+            1000,
+        );
+        aligned_usize_row(
+            ui,
+            "Maximum number of active seeds: [0: unlimited]",
+            &mut settings.max_active_seeds,
+            0,
+            1000,
+        );
     });
 }
 
@@ -1054,5 +1089,571 @@ pub fn render_files_tree_tab(
         ))
     } else {
         None
+    }
+}
+
+/// Inspects resolved destination paths for all checked/selected files (and the top-level
+/// `<save_dir>/<torrent_name>` folder for multi-file torrents) and returns any paths that
+/// already exist on disk. Unchecked files are ignored.
+pub fn find_existing_target_paths(
+    save_dir: &Path,
+    torrent_name: &str,
+    is_multi_file: bool,
+    files: &[(&str, bool)],
+) -> Vec<PathBuf> {
+    let mut existing = Vec::new();
+    let mut seen = HashSet::new();
+    let trimmed_name = torrent_name.trim();
+
+    if is_multi_file {
+        let any_selected = files.is_empty() || files.iter().any(|(_, sel)| *sel);
+        let root_dir = if trimmed_name.is_empty() {
+            save_dir.to_path_buf()
+        } else {
+            save_dir.join(trimmed_name)
+        };
+        if any_selected
+            && !trimmed_name.is_empty()
+            && root_dir.exists()
+            && seen.insert(root_dir.clone())
+        {
+            existing.push(root_dir.clone());
+        }
+        for (rel_path, selected) in files {
+            if !selected {
+                continue;
+            }
+            let rel = rel_path.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let full = root_dir.join(rel);
+            if full.exists() && seen.insert(full.clone()) {
+                existing.push(full);
+            }
+        }
+    } else if files.is_empty() {
+        if !trimmed_name.is_empty() {
+            let full = save_dir.join(trimmed_name);
+            if full.exists() {
+                existing.push(full);
+            }
+        }
+    } else {
+        for (rel_path, selected) in files {
+            if !selected {
+                continue;
+            }
+            let rel = rel_path.trim_start_matches('/');
+            let full = if rel.is_empty() {
+                save_dir.join(trimmed_name)
+            } else {
+                save_dir.join(rel)
+            };
+            if full.exists() && seen.insert(full.clone()) {
+                existing.push(full);
+            }
+        }
+    }
+
+    existing
+}
+
+/// User action from the "Existing Files" confirmation modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingFilesAction {
+    Continue,
+    GoBack,
+}
+
+/// Active background `.torrent` creation job tracked by [`CreateTorrentDialog`].
+pub struct CreateTorrentJob {
+    pub bytes_done: Arc<AtomicU64>,
+    pub bytes_total: Arc<AtomicU64>,
+    pub cancel: Arc<AtomicBool>,
+    pub output_path: PathBuf,
+    pub source_parent: PathBuf,
+    pub start_seeding: bool,
+    pub rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+}
+
+/// State for the `File -> Create Torrent...` modal viewport.
+pub struct CreateTorrentDialog {
+    pub source_path: String,
+    pub ignore_patterns: String,
+    pub trackers_text: String,
+    pub web_seeds_text: String,
+    pub comment: String,
+    /// `None` = Auto detect; `Some(bytes)` = manual power-of-two piece length.
+    pub piece_length: Option<u32>,
+    pub is_private: bool,
+    pub source_tag: String,
+    pub start_seeding: bool,
+    pub error_message: Option<String>,
+    pub active_job: Option<CreateTorrentJob>,
+}
+
+impl Default for CreateTorrentDialog {
+    fn default() -> Self {
+        Self {
+            source_path: String::new(),
+            ignore_patterns: ".DS_Store, Thumbs.db".to_owned(),
+            trackers_text: String::new(),
+            web_seeds_text: String::new(),
+            comment: String::new(),
+            piece_length: None,
+            is_private: false,
+            source_tag: String::new(),
+            start_seeding: true,
+            error_message: None,
+            active_job: None,
+        }
+    }
+}
+
+/// Action emitted by [`render_create_torrent_modal`].
+pub enum CreateTorrentAction {
+    StartCreate {
+        options: Box<CreateTorrentOptions>,
+        output_path: PathBuf,
+        source_parent: PathBuf,
+        start_seeding: bool,
+    },
+    CancelJob,
+    Close,
+}
+
+fn format_piece_size_label(piece_len: Option<u32>) -> String {
+    match piece_len {
+        None => "Auto detect".to_owned(),
+        Some(n) if n >= 1024 * 1024 => format!("{} MiB", n / (1024 * 1024)),
+        Some(n) => format!("{} KiB", n / 1024),
+    }
+}
+
+/// Renders the `Create New Torrent` modal viewport.
+pub fn render_create_torrent_modal(
+    ctx: &egui::Context,
+    dialog: &mut CreateTorrentDialog,
+) -> Option<CreateTorrentAction> {
+    let mut action: Option<CreateTorrentAction> = None;
+    let is_running = dialog.active_job.is_some();
+
+    let vp_id = ViewportId::from_hash_of("peercraft_create_torrent_viewport");
+    let builder = ViewportBuilder::default()
+        .with_title("Create New Torrent")
+        .with_inner_size([560.0, 520.0])
+        .with_min_inner_size([460.0, 440.0]);
+
+    ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+        if vp_ctx.input(|i| i.viewport().close_requested()) {
+            action = Some(if is_running {
+                CreateTorrentAction::CancelJob
+            } else {
+                CreateTorrentAction::Close
+            });
+        }
+
+        egui::TopBottomPanel::bottom("create_torrent_footer")
+            .exact_height(46.0)
+            .show(vp_ctx, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if let Some(ref job) = dialog.active_job {
+                        let done = job.bytes_done.load(Ordering::Relaxed);
+                        let total = job.bytes_total.load(Ordering::Relaxed);
+                        let frac = if total == 0 {
+                            0.0
+                        } else {
+                            (done as f32 / total as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width((ui.available_width() - 170.0).max(120.0))
+                                .text(format!("Hashing... {:.1}%", frac * 100.0)),
+                        );
+                    } else if let Some(ref err) = dialog.error_message {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(200, 35, 35)));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_create = !is_running && !dialog.source_path.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                can_create,
+                                egui::Button::new("Create").min_size(Vec2::new(76.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            let src = PathBuf::from(dialog.source_path.trim());
+                            let default_name = src
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or("new");
+                            if let Some(output_path) = rfd::FileDialog::new()
+                                .set_title("Save .torrent file")
+                                .set_file_name(format!("{default_name}.torrent"))
+                                .add_filter("BitTorrent files", &["torrent"])
+                                .save_file()
+                            {
+                                let source_parent = src
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| PathBuf::from("."));
+                                let tracker_tiers =
+                                    TorrentProperties::parse_trackers_text(&dialog.trackers_text);
+                                let web_seeds: Vec<String> = dialog
+                                    .web_seeds_text
+                                    .lines()
+                                    .map(|l| l.trim().to_owned())
+                                    .filter(|l| !l.is_empty())
+                                    .collect();
+                                let exclude_patterns: Vec<String> = dialog
+                                    .ignore_patterns
+                                    .split([',', '\n'])
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                let comment = {
+                                    let c = dialog.comment.trim();
+                                    (!c.is_empty()).then(|| c.to_owned())
+                                };
+                                let source_tag = {
+                                    let s = dialog.source_tag.trim();
+                                    (!s.is_empty()).then(|| s.to_owned())
+                                };
+                                dialog.error_message = None;
+                                action = Some(CreateTorrentAction::StartCreate {
+                                    options: Box::new(CreateTorrentOptions {
+                                        source_path: src,
+                                        tracker_tiers,
+                                        web_seeds,
+                                        comment,
+                                        piece_length: dialog.piece_length,
+                                        is_private: dialog.is_private,
+                                        source_tag,
+                                        exclude_patterns,
+                                    }),
+                                    output_path,
+                                    source_parent,
+                                    start_seeding: dialog.start_seeding,
+                                });
+                            }
+                        }
+                        if ui
+                            .add(egui::Button::new("Cancel").min_size(Vec2::new(76.0, 24.0)))
+                            .clicked()
+                        {
+                            action = Some(if is_running {
+                                CreateTorrentAction::CancelJob
+                            } else {
+                                CreateTorrentAction::Close
+                            });
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default().show(vp_ctx, |ui| {
+            ui.add_enabled_ui(!is_running, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("create_torrent_body_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Select Source
+                        Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("Select Source").strong());
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dialog.source_path)
+                                        .hint_text("Choose a file or directory...")
+                                        .desired_width((ui.available_width() - 180.0).max(160.0)),
+                                );
+                                if ui.button("Add File").clicked() {
+                                    if let Some(file) = rfd::FileDialog::new()
+                                        .set_title("Select File to Share")
+                                        .pick_file()
+                                    {
+                                        dialog.source_path = file.to_string_lossy().into_owned();
+                                        dialog.error_message = None;
+                                    }
+                                }
+                                if ui.button("Add Directory").clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new()
+                                        .set_title("Select Directory to Share")
+                                        .pick_folder()
+                                    {
+                                        dialog.source_path = dir.to_string_lossy().into_owned();
+                                        dialog.error_message = None;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Ignore files:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dialog.ignore_patterns)
+                                        .hint_text(".DS_Store, Thumbs.db")
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Torrent Properties
+                        Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("Torrent Properties").strong());
+                            ui.add_space(4.0);
+
+                            ui.label("Trackers (one per line; blank line separates tiers):");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut dialog.trackers_text)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+
+                            ui.label("Web Seeds (optional, one URL per line):");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut dialog.web_seeds_text)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+
+                            egui::Grid::new("create_torrent_props_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Comment:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut dialog.comment)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Piece size:");
+                                    egui::ComboBox::from_id_salt("create_torrent_piece_size")
+                                        .selected_text(format_piece_size_label(dialog.piece_length))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut dialog.piece_length,
+                                                None,
+                                                "Auto detect",
+                                            );
+                                            for &sz in PIECE_SIZE_CHOICES {
+                                                ui.selectable_value(
+                                                    &mut dialog.piece_length,
+                                                    Some(sz),
+                                                    format_piece_size_label(Some(sz)),
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Options
+                        Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("Options").strong());
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut dialog.is_private,
+                                "Private torrent (disable DHT & PEX)",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Source:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dialog.source_tag)
+                                        .hint_text("Optional private tracker source tag")
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                            ui.checkbox(&mut dialog.start_seeding, "Start seeding");
+                        });
+                    });
+            });
+        });
+    });
+
+    action
+}
+
+/// Renders the "Existing Files" confirmation modal inside the Add New Torrent viewport,
+/// with a semi-transparent backdrop at `Order::Middle` and the dialog at `Order::Foreground`.
+pub fn render_existing_files_modal(
+    ctx: &egui::Context,
+    existing_paths: &[PathBuf],
+) -> Option<ExistingFilesAction> {
+    let mut action = None;
+
+    let screen_rect = ctx.screen_rect();
+    egui::Area::new(Id::new("existing_files_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (_id, rect) = ui.allocate_space(screen_rect.size());
+            ui.interact(
+                rect,
+                Id::new("existing_files_backdrop_sense"),
+                Sense::click(),
+            );
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+        });
+
+    let screen_rect = ctx.screen_rect();
+    egui::Area::new(Id::new("existing_files_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (_id, rect) = ui.allocate_space(screen_rect.size());
+            ui.interact(
+                rect,
+                Id::new("existing_files_backdrop_sense"),
+                Sense::click(),
+            );
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+        });
+
+    egui::Window::new("Existing Files")
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size([460.0, 260.0])
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("⚠")
+                        .size(22.0)
+                        .color(Color32::from_rgb(217, 145, 0)),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Local Files Already Exist")
+                        .strong()
+                        .size(15.0),
+                );
+            });
+            ui.add_space(6.0);
+            ui.label(
+                "The following destination path(s) already exist on disk. \
+                 Continuing will hash-check existing pieces to resume or seed.",
+            );
+            ui.add_space(8.0);
+
+            Frame::group(ui.style()).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("existing_files_scroll")
+                    .max_height(150.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for path in existing_paths {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(path.display().to_string()).monospace(),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Continue").clicked() {
+                    action = Some(ExistingFilesAction::Continue);
+                }
+                if ui.button("Go Back").clicked() {
+                    action = Some(ExistingFilesAction::GoBack);
+                }
+            });
+        });
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "peercraft-modals-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn find_existing_target_paths_handles_single_multi_unchecked_and_clean() {
+        let tmp = make_temp_dir("existing");
+
+        // 1. Clean destination returns empty.
+        assert!(
+            find_existing_target_paths(&tmp, "missing.iso", false, &[("missing.iso", true)],)
+                .is_empty()
+        );
+
+        // 2. Single-file collision is detected when selected, ignored when unchecked.
+        let single_file = tmp.join("distro.iso");
+        fs::write(&single_file, b"abc").unwrap();
+        assert_eq!(
+            find_existing_target_paths(&tmp, "distro.iso", false, &[("distro.iso", true)]),
+            vec![single_file.clone()]
+        );
+        assert!(
+            find_existing_target_paths(&tmp, "distro.iso", false, &[("distro.iso", false)],)
+                .is_empty()
+        );
+
+        // 3. Multi-file torrent detects existing root folder and selected files, ignores unchecked files.
+        let album_dir = tmp.join("MyAlbum");
+        let sub_dir = album_dir.join("cd1");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let track1 = sub_dir.join("01.flac");
+        let track2 = sub_dir.join("02.flac");
+        fs::write(&track1, b"111").unwrap();
+        fs::write(&track2, b"222").unwrap();
+
+        let hits = find_existing_target_paths(
+            &tmp,
+            "MyAlbum",
+            true,
+            &[
+                ("cd1/01.flac", true),
+                ("cd1/02.flac", false),
+                ("cd1/03.flac", true),
+            ],
+        );
+        assert_eq!(hits, vec![album_dir.clone(), track1]);
+
+        // Unchecking all files in a multi-file torrent ignores the folder and files.
+        assert!(find_existing_target_paths(
+            &tmp,
+            "MyAlbum",
+            true,
+            &[("cd1/01.flac", false), ("cd1/02.flac", false)],
+        )
+        .is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

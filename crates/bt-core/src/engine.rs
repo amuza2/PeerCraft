@@ -58,6 +58,8 @@ pub struct AddTorrentOptions {
     pub priority: TorrentPriority,
     /// Optional per-file selection mask (empty means all files selected).
     pub selected_files: Vec<bool>,
+    /// Download pieces sequentially from lowest index to highest.
+    pub sequential_download: bool,
 }
 
 impl Default for AddTorrentOptions {
@@ -70,6 +72,7 @@ impl Default for AddTorrentOptions {
             label: None,
             priority: TorrentPriority::Normal,
             selected_files: Vec::new(),
+            sequential_download: false,
         }
     }
 }
@@ -154,6 +157,11 @@ pub enum EngineCommand {
         info_hash: InfoHash,
         url: String,
     },
+    /// Adds a tracker URL to the torrent and immediately announces to it.
+    AddTracker {
+        info_hash: InfoHash,
+        url: String,
+    },
     /// Removes a tracker URL from the torrent.
     RemoveTracker {
         info_hash: InfoHash,
@@ -164,6 +172,16 @@ pub enum EngineCommand {
         info_hash: InfoHash,
         url: String,
         move_up: bool,
+    },
+    /// Toggles sequential piece selection for a torrent.
+    SetSequentialDownload {
+        info_hash: InfoHash,
+        enabled: bool,
+    },
+    /// Moves a torrent up (`delta < 0`) or down (`delta > 0`) in the queue and re-evaluates queue limits.
+    MoveQueue {
+        info_hash: InfoHash,
+        delta: i32,
     },
     Remove {
         info_hash: InfoHash,
@@ -177,6 +195,7 @@ pub enum EngineCommand {
 pub enum TorrentStatus {
     FetchingMetadata,
     Checking,
+    Queued,
     Downloading,
     Seeding,
     Paused,
@@ -243,6 +262,8 @@ pub struct TorrentSnapshot {
     pub peers: Vec<PeerSnapshot>,
     pub files: Vec<FileSnapshot>,
     pub properties: TorrentProperties,
+    pub sequential_download: bool,
+    pub queue_position: usize,
 }
 
 /// Read-only snapshot of the entire engine state.
