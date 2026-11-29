@@ -331,6 +331,7 @@ async fn characterize_pex_discovers_and_dials_leecher() {
     let pex = PexMessage {
         added: vec![SocketAddrV4::new(*leecher_b_v4.ip(), leecher_b_v4.port())],
         added_flags: vec![0x00], // leecher (not a seeder)
+        added6: Vec::new(),
         dropped: Vec::new(),
     };
     peer_a
@@ -468,6 +469,7 @@ async fn characterize_private_torrent_disables_pex() {
     let pex = PexMessage {
         added: vec![SocketAddrV4::new(*decoy_v4.ip(), decoy_v4.port())],
         added_flags: vec![0x00],
+        added6: Vec::new(),
         dropped: Vec::new(),
     };
     peer.send(&PeerMessage::Extended {
@@ -1153,5 +1155,292 @@ async fn characterize_live_choker_enforces_upload_slots_and_signals_choke() {
     .expect("peer 1 must receive PeerMessage::Choke immediately when slots drop to 0");
     assert!(got_choke);
 
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+}
+
+/// Characterization test verifying that:
+/// (a) An active Downloading non-private torrent triggers DHT `get_peers` immediately at startup
+///     (without waiting 45s),
+/// (b) Receiving a BEP 11 `ut_pex` message from a connected peer on that Downloading torrent
+///     injects the PEX peer into `peer_pool` and dials it,
+/// (c) A `private = 1` Downloading torrent suppresses both DHT `get_peers` and `ut_pex`.
+#[tokio::test]
+async fn characterize_download_immediate_dht_and_pex_with_private_suppression() {
+    use bt_core::extension::{
+        ExtendedHandshake, PexMessage, EXTENDED_HANDSHAKE_ID, LOCAL_UT_PEX_ID,
+    };
+    use std::net::{SocketAddr, SocketAddrV4};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    // 1. Local mock UDP DHT node recording all `get_peers` queries.
+    let mock_dht = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mock_dht_addr = mock_dht.local_addr().unwrap();
+    let seen_get_peers: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_get_peers);
+
+    let dht_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, src)) = mock_dht.recv_from(&mut buf).await else {
+                break;
+            };
+            let Ok(val) = bt_core::bencode::decode(&buf[..n]) else {
+                continue;
+            };
+            let Some(dict) = val.as_dict() else {
+                continue;
+            };
+            let q = dict
+                .get(b"q".as_slice())
+                .and_then(BencodeValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let t = dict
+                .get(b"t".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                .unwrap_or(b"t0")
+                .to_vec();
+            if q == "get_peers" {
+                if let Some(ih) = dict
+                    .get(b"a".as_slice())
+                    .and_then(BencodeValue::as_dict)
+                    .and_then(|a| a.get(b"info_hash".as_slice()))
+                    .and_then(BencodeValue::as_bytes)
+                {
+                    seen_bg.lock().unwrap().push(ih.to_vec());
+                }
+            }
+            let mut r = BTreeMap::new();
+            r.insert(b"id".to_vec(), BencodeValue::Bytes(vec![0x55; 20]));
+            if q == "get_peers" {
+                r.insert(b"token".to_vec(), BencodeValue::Bytes(b"tok2".to_vec()));
+            }
+            r.insert(b"nodes".to_vec(), BencodeValue::Bytes(Vec::new()));
+            let mut resp = BTreeMap::new();
+            resp.insert(b"r".to_vec(), BencodeValue::Dict(r));
+            resp.insert(b"t".to_vec(), BencodeValue::Bytes(t));
+            resp.insert(b"y".to_vec(), BencodeValue::Bytes(b"r".to_vec()));
+            let _ = mock_dht
+                .send_to(&BencodeValue::Dict(resp).encode(), src)
+                .await;
+        }
+    });
+
+    let dht_client =
+        bt_net::DhtClient::spawn_with_bootstrap("127.0.0.1:0", vec![mock_dht_addr.to_string()])
+            .await
+            .unwrap();
+    for _ in 0..40 {
+        if dht_client.node_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        dht_client.node_count() >= 1,
+        "DHT client must warm against local mock node"
+    );
+
+    let tmp_pub = TempDirGuard::new("dl-dht-pex-pub");
+    let tmp_priv = TempDirGuard::new("dl-dht-pex-priv");
+
+    // Neither torrent has data on disk -> both start in active Downloading state.
+    let pub_bytes = build_torrent("pub_dl.bin", &vec![0x33u8; 32 * 1024], 16 * 1024);
+    let pub_meta = Metainfo::from_bytes(&pub_bytes).unwrap();
+
+    let priv_payload = vec![0x44u8; 32 * 1024];
+    let mut priv_pieces = Vec::new();
+    for chunk in priv_payload.chunks(16 * 1024) {
+        priv_pieces.extend_from_slice(&sha1(chunk));
+    }
+    let mut priv_info = BTreeMap::new();
+    priv_info.insert(
+        b"length".to_vec(),
+        BencodeValue::Int(priv_payload.len() as i64),
+    );
+    priv_info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"priv_dl.bin".to_vec()),
+    );
+    priv_info.insert(b"piece length".to_vec(), BencodeValue::Int(16 * 1024));
+    priv_info.insert(b"pieces".to_vec(), BencodeValue::Bytes(priv_pieces));
+    priv_info.insert(b"private".to_vec(), BencodeValue::Int(1));
+    let mut priv_root = BTreeMap::new();
+    priv_root.insert(b"info".to_vec(), BencodeValue::Dict(priv_info));
+    let priv_bytes = BencodeValue::Dict(priv_root).encode();
+    let priv_meta = Metainfo::from_bytes(&priv_bytes).unwrap();
+
+    let engine = TorrentEngine::spawn(0);
+    engine.set_dht_client(Some(dht_client));
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: pub_bytes,
+            download_dir: tmp_pub.0.clone(),
+        })
+        .await
+        .unwrap();
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: priv_bytes,
+            download_dir: tmp_priv.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    // (a) Public Downloading torrent must trigger DHT `get_peers` immediately (< 3s, not 45s).
+    let got_public_dht = timeout(Duration::from_secs(3), async {
+        loop {
+            let found = seen_get_peers
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ih| ih.as_slice() == pub_meta.info_hash.as_bytes());
+            if found {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("active Downloading public torrent must trigger immediate DHT get_peers");
+    assert!(got_public_dht);
+
+    // (b) Connect an inbound peer to the public Downloading torrent, verify `ut_pex` is advertised,
+    //     send a `ut_pex` payload with a target peer, and assert Peercraft dials that target peer!
+    let pex_target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(pex_target_v4) = pex_target_listener.local_addr().unwrap() else {
+        panic!("expected IPv4 listener");
+    };
+    let pub_ih = pub_meta.info_hash;
+    let pex_target_task = tokio::spawn(async move {
+        let (stream, _) = timeout(Duration::from_secs(3), pex_target_listener.accept())
+            .await
+            .expect("Peercraft Downloading torrent must dial peer injected via ut_pex")
+            .unwrap();
+        let _conn = PeerConnection::accept(stream, pub_ih, *b"-PC0001-PEXTARGET001")
+            .await
+            .expect("handshake with PEX-discovered peer must succeed");
+    });
+
+    let listen_addr = engine.listen_addr().expect("engine TCP listener");
+    let mut pub_peer =
+        PeerConnection::connect(listen_addr, pub_meta.info_hash, *b"-PC0001-PEXSENDER001")
+            .await
+            .unwrap();
+    let ext_msg = timeout(Duration::from_secs(2), async {
+        loop {
+            let m = pub_peer.recv().await.unwrap();
+            if matches!(
+                m,
+                PeerMessage::Extended {
+                    id: EXTENDED_HANDSHAKE_ID,
+                    ..
+                }
+            ) {
+                break m;
+            }
+        }
+    })
+    .await
+    .expect("public Downloading torrent must send BEP 10 extended handshake");
+    let PeerMessage::Extended {
+        id: EXTENDED_HANDSHAKE_ID,
+        payload: pub_ext_payload,
+    } = ext_msg
+    else {
+        unreachable!();
+    };
+    let pub_hs = ExtendedHandshake::decode(&pub_ext_payload).unwrap();
+    let peercraft_pex_id = pub_hs
+        .ut_pex
+        .expect("public Downloading torrent must advertise ut_pex");
+    assert_eq!(peercraft_pex_id, LOCAL_UT_PEX_ID);
+
+    let pex_msg = PexMessage {
+        added: vec![SocketAddrV4::new(*pex_target_v4.ip(), pex_target_v4.port())],
+        added_flags: vec![0x00],
+        added6: Vec::new(),
+        dropped: Vec::new(),
+    };
+    pub_peer
+        .send(&PeerMessage::Extended {
+            id: peercraft_pex_id,
+            payload: pex_msg.encode(),
+        })
+        .await
+        .unwrap();
+    pex_target_task.await.unwrap();
+
+    // (c) Private Downloading torrent must NEVER advertise `ut_pex`, must ignore unsolicited `ut_pex`,
+    //     and must NEVER send DHT `get_peers`.
+    let priv_decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(priv_decoy_v4) = priv_decoy_listener.local_addr().unwrap() else {
+        panic!("expected IPv4 listener");
+    };
+    let mut priv_peer =
+        PeerConnection::connect(listen_addr, priv_meta.info_hash, *b"-PC0001-PRIVPEER0001")
+            .await
+            .unwrap();
+    let priv_ext_msg = timeout(Duration::from_secs(2), async {
+        loop {
+            let m = priv_peer.recv().await.unwrap();
+            if matches!(
+                m,
+                PeerMessage::Extended {
+                    id: EXTENDED_HANDSHAKE_ID,
+                    ..
+                }
+            ) {
+                break m;
+            }
+        }
+    })
+    .await
+    .expect("private torrent should still send BEP 10 extended handshake (without ut_pex)");
+    let PeerMessage::Extended {
+        id: EXTENDED_HANDSHAKE_ID,
+        payload: priv_ext_payload,
+    } = priv_ext_msg
+    else {
+        unreachable!();
+    };
+    let priv_hs = ExtendedHandshake::decode(&priv_ext_payload).unwrap();
+    assert_eq!(
+        priv_hs.ut_pex, None,
+        "private=1 Downloading torrent must NOT advertise ut_pex"
+    );
+
+    let unsolicited_pex = PexMessage {
+        added: vec![SocketAddrV4::new(*priv_decoy_v4.ip(), priv_decoy_v4.port())],
+        added_flags: vec![0x00],
+        added6: Vec::new(),
+        dropped: Vec::new(),
+    };
+    priv_peer
+        .send(&PeerMessage::Extended {
+            id: LOCAL_UT_PEX_ID,
+            payload: unsolicited_pex.encode(),
+        })
+        .await
+        .unwrap();
+    let priv_dialed = timeout(Duration::from_millis(250), priv_decoy_listener.accept()).await;
+    assert!(
+        priv_dialed.is_err(),
+        "private=1 Downloading torrent must ignore incoming ut_pex peers"
+    );
+
+    let priv_dht_seen = seen_get_peers
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|ih| ih.as_slice() == priv_meta.info_hash.as_bytes());
+    assert!(
+        !priv_dht_seen,
+        "private=1 Downloading torrent must NEVER send DHT get_peers"
+    );
+
+    dht_task.abort();
     engine.send(EngineCommand::Shutdown).await.unwrap();
 }

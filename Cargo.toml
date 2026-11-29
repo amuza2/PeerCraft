@@ -19,7 +19,7 @@ bt-core = { path = "crates/bt-core" }
 bt-net = { path = "crates/bt-net" }
 bt-storage = { path = "crates/bt-storage" }
 bt-engine = { path = "crates/bt-engine" }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 eframe = "0.31"
 egui = "0.31"
 egui_extras = "0.31"

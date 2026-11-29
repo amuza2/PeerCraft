@@ -8,8 +8,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
-    CreateTorrentOptions, EncryptionMode, EngineCommand, EngineSettings, InfoHash, ProxyType,
-    TorrentProperties, TorrentSnapshot, PIECE_SIZE_CHOICES,
+    CreateTorrentOptions, EncryptionMode, EngineCommand, EngineSettings, FilePriority, InfoHash,
+    ProxyType, TorrentProperties, TorrentSnapshot, PIECE_SIZE_CHOICES,
 };
 use egui::{
     Align, Color32, CursorIcon, Frame, Id, Layout, RichText, Sense, Stroke, Vec2, ViewportBuilder,
@@ -882,8 +882,8 @@ pub fn render_files_tree_tab(
         return None;
     }
 
-    let mut mask: Vec<bool> = t.files.iter().map(|f| f.selected).collect();
-    let mut changed = false;
+    let mut priorities: Vec<FilePriority> = t.files.iter().map(|f| f.priority).collect();
+    let mut updates: Vec<(usize, FilePriority)> = Vec::new();
     let mut open_file_path: Option<PathBuf> = None;
     let mut open_folder_path: Option<PathBuf> = None;
 
@@ -897,12 +897,20 @@ pub fn render_files_tree_tab(
 
     ui.horizontal(|ui| {
         if ui.small_button("Select All").clicked() {
-            mask.fill(true);
-            changed = true;
+            for (idx, slot) in priorities.iter_mut().enumerate() {
+                if *slot == FilePriority::Skip {
+                    *slot = FilePriority::Normal;
+                    updates.push((idx, FilePriority::Normal));
+                }
+            }
         }
-        if ui.small_button("Select None").clicked() {
-            mask.fill(false);
-            changed = true;
+        if ui.small_button("Unselect All").clicked() {
+            for (idx, slot) in priorities.iter_mut().enumerate() {
+                if *slot != FilePriority::Skip {
+                    *slot = FilePriority::Skip;
+                    updates.push((idx, FilePriority::Skip));
+                }
+            }
         }
     });
     ui.separator();
@@ -910,6 +918,7 @@ pub fn render_files_tree_tab(
     let mut flat_rows = Vec::new();
     flatten_folder_rows(ui, t, &root, 0, "root", &mut flat_rows);
     let mut toggle_folder: Option<(String, bool)> = None;
+    let dim_color = ui.visuals().weak_text_color();
 
     ui.scope(|ui| {
         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
@@ -919,9 +928,10 @@ pub fn render_files_tree_tab(
             .vscroll(false)
             .cell_layout(Layout::left_to_right(Align::Center))
             .sense(Sense::click())
-            .column(Column::initial(400.0).at_least(180.0))
-            .column(Column::initial(92.0).at_least(65.0))
-            .column(Column::initial(72.0).at_least(55.0))
+            .column(Column::initial(360.0).at_least(160.0))
+            .column(Column::initial(88.0).at_least(65.0))
+            .column(Column::initial(110.0).at_least(85.0))
+            .column(Column::initial(96.0).at_least(80.0))
             .header(20.0, |mut header| {
                 header.col(|ui| {
                     ui.add(egui::Label::new(RichText::new("Name").strong()).selectable(false));
@@ -932,9 +942,10 @@ pub fn render_files_tree_tab(
                     });
                 });
                 header.col(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new("Done").strong()).selectable(false));
-                    });
+                    ui.add(egui::Label::new(RichText::new("Progress").strong()).selectable(false));
+                });
+                header.col(|ui| {
+                    ui.add(egui::Label::new(RichText::new("Priority").strong()).selectable(false));
                 });
             })
             .body(|mut body| {
@@ -949,20 +960,34 @@ pub fn render_files_tree_tab(
                             expanded,
                         } => {
                             let all_checked = !child_indices.is_empty()
-                                && child_indices
-                                    .iter()
-                                    .all(|&i| mask.get(i).copied().unwrap_or(true));
+                                && child_indices.iter().all(|&i| {
+                                    priorities
+                                        .get(i)
+                                        .copied()
+                                        .unwrap_or(FilePriority::Normal)
+                                        .is_wanted()
+                                });
                             let mut folder_checked = all_checked;
-                            body.row(20.0, |mut row| {
+                            body.row(22.0, |mut row| {
                                 row.col(|ui| {
                                     ui.add_space((*depth as f32) * 16.0);
                                     if ui.checkbox(&mut folder_checked, "").changed() {
+                                        let next = if folder_checked {
+                                            FilePriority::Normal
+                                        } else {
+                                            FilePriority::Skip
+                                        };
                                         for &idx in child_indices {
-                                            if let Some(slot) = mask.get_mut(idx) {
-                                                *slot = folder_checked;
+                                            if let Some(slot) = priorities.get_mut(idx) {
+                                                if (folder_checked && *slot == FilePriority::Skip)
+                                                    || (!folder_checked
+                                                        && *slot != FilePriority::Skip)
+                                                {
+                                                    *slot = next;
+                                                    updates.push((idx, next));
+                                                }
                                             }
                                         }
-                                        changed = true;
                                     }
                                     let arrow = if *expanded { "▾" } else { "▸" };
                                     let btn = ui
@@ -986,6 +1011,7 @@ pub fn render_files_tree_tab(
                                     });
                                 });
                                 row.col(|_ui| {});
+                                row.col(|_ui| {});
                             });
                         }
                         FlatFileRow::File {
@@ -996,24 +1022,37 @@ pub fn render_files_tree_tab(
                             size,
                             done_pct,
                         } => {
-                            let mut checked = mask.get(*idx).copied().unwrap_or(true);
+                            let mut prio = priorities
+                                .get(*idx)
+                                .copied()
+                                .unwrap_or(FilePriority::Normal);
+                            let is_skipped = prio == FilePriority::Skip;
+                            let mut checked = !is_skipped;
                             let full_path = resolve_file_path(t, rel_path);
-                            body.row(20.0, |mut row| {
+                            body.row(22.0, |mut row| {
                                 row.col(|ui| {
                                     ui.add_space((*depth as f32) * 16.0);
                                     if ui.checkbox(&mut checked, "").changed() {
-                                        if let Some(slot) = mask.get_mut(*idx) {
-                                            *slot = checked;
+                                        let next = if checked {
+                                            FilePriority::Normal
+                                        } else {
+                                            FilePriority::Skip
+                                        };
+                                        prio = next;
+                                        if let Some(slot) = priorities.get_mut(*idx) {
+                                            *slot = next;
                                         }
-                                        changed = true;
+                                        updates.push((*idx, next));
                                     }
                                     let is_hovered =
                                         ui.rect_contains_pointer(ui.available_rect_before_wrap());
-                                    let rt = if is_hovered {
-                                        RichText::new(name).underline()
-                                    } else {
-                                        RichText::new(name)
-                                    };
+                                    let mut rt = RichText::new(name);
+                                    if is_skipped {
+                                        rt = rt.color(dim_color);
+                                    }
+                                    if is_hovered {
+                                        rt = rt.underline();
+                                    }
                                     let lbl = ui
                                         .add(
                                             egui::Label::new(rt)
@@ -1027,42 +1066,70 @@ pub fn render_files_tree_tab(
                                         open_file_path = Some(full_path.clone());
                                     }
                                     lbl.context_menu(|ui| {
-                                        if ui.button("Open").clicked() {
-                                            open_file_path = Some(full_path.clone());
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Open Containing Folder").clicked() {
-                                            open_folder_path = Some(full_path.clone());
-                                            ui.close_menu();
-                                        }
-                                    });
-                                });
-                                row.col(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add(
-                                            egui::Label::new(format_bytes(*size)).selectable(false),
+                                        render_file_row_context_menu(
+                                            ui,
+                                            *idx,
+                                            &full_path,
+                                            &mut priorities,
+                                            &mut updates,
+                                            &mut open_file_path,
+                                            &mut open_folder_path,
                                         );
                                     });
                                 });
                                 row.col(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add(
-                                            egui::Label::new(format!("{done_pct:.1}%"))
-                                                .selectable(false),
-                                        );
+                                        let mut rt = RichText::new(format_bytes(*size));
+                                        if is_skipped {
+                                            rt = rt.color(dim_color);
+                                        }
+                                        ui.add(egui::Label::new(rt).selectable(false));
                                     });
+                                });
+                                row.col(|ui| {
+                                    let bar =
+                                        egui::ProgressBar::new((*done_pct / 100.0).clamp(0.0, 1.0))
+                                            .text(format!("{done_pct:.1}%"))
+                                            .desired_height(14.0);
+                                    ui.add_enabled(!is_skipped, bar);
+                                });
+                                row.col(|ui| {
+                                    let prev_prio = prio;
+                                    egui::ComboBox::from_id_salt((
+                                        "file_prio_combo",
+                                        t.info_hash,
+                                        *idx,
+                                    ))
+                                    .width(78.0)
+                                    .selected_text(prio.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for opt in [
+                                            FilePriority::Skip,
+                                            FilePriority::Normal,
+                                            FilePriority::High,
+                                        ] {
+                                            ui.selectable_value(&mut prio, opt, opt.as_str());
+                                        }
+                                    });
+                                    if prio != prev_prio {
+                                        if let Some(slot) = priorities.get_mut(*idx) {
+                                            *slot = prio;
+                                        }
+                                        updates.push((*idx, prio));
+                                    }
                                 });
 
                                 let resp = row.response();
                                 resp.context_menu(|ui| {
-                                    if ui.button("Open").clicked() {
-                                        open_file_path = Some(full_path.clone());
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Open Containing Folder").clicked() {
-                                        open_folder_path = Some(full_path.clone());
-                                        ui.close_menu();
-                                    }
+                                    render_file_row_context_menu(
+                                        ui,
+                                        *idx,
+                                        &full_path,
+                                        &mut priorities,
+                                        &mut updates,
+                                        &mut open_file_path,
+                                        &mut open_folder_path,
+                                    );
                                 });
                             });
                         }
@@ -1080,15 +1147,68 @@ pub fn render_files_tree_tab(
         Some(FilesTabAction::OpenFile(p))
     } else if let Some(p) = open_folder_path {
         Some(FilesTabAction::OpenContainingFolder(p))
-    } else if changed {
+    } else if !updates.is_empty() {
         Some(FilesTabAction::UpdateSelection(
-            EngineCommand::SetSelectedFiles {
+            EngineCommand::SetFilePriorities {
                 info_hash: t.info_hash,
-                selected_files: mask,
+                updates,
             },
         ))
     } else {
         None
+    }
+}
+
+fn render_file_row_context_menu(
+    ui: &mut egui::Ui,
+    idx: usize,
+    full_path: &Path,
+    priorities: &mut [FilePriority],
+    updates: &mut Vec<(usize, FilePriority)>,
+    open_file_path: &mut Option<PathBuf>,
+    open_folder_path: &mut Option<PathBuf>,
+) {
+    if ui.button("Open").clicked() {
+        *open_file_path = Some(full_path.to_path_buf());
+        ui.close_menu();
+    }
+    if ui.button("Open Containing Folder").clicked() {
+        *open_folder_path = Some(full_path.to_path_buf());
+        ui.close_menu();
+    }
+    ui.separator();
+    let current = priorities.get(idx).copied().unwrap_or(FilePriority::Normal);
+    for (label, target) in [
+        ("High", FilePriority::High),
+        ("Normal", FilePriority::Normal),
+        ("Do Not Download (Skip)", FilePriority::Skip),
+    ] {
+        if ui.selectable_label(current == target, label).clicked() {
+            if let Some(slot) = priorities.get_mut(idx) {
+                *slot = target;
+            }
+            updates.push((idx, target));
+            ui.close_menu();
+        }
+    }
+    ui.separator();
+    if ui.button("Select All").clicked() {
+        for (i, slot) in priorities.iter_mut().enumerate() {
+            if *slot == FilePriority::Skip {
+                *slot = FilePriority::Normal;
+                updates.push((i, FilePriority::Normal));
+            }
+        }
+        ui.close_menu();
+    }
+    if ui.button("Unselect All").clicked() {
+        for (i, slot) in priorities.iter_mut().enumerate() {
+            if *slot != FilePriority::Skip {
+                *slot = FilePriority::Skip;
+                updates.push((i, FilePriority::Skip));
+            }
+        }
+        ui.close_menu();
     }
 }
 
@@ -1576,6 +1696,137 @@ pub fn render_existing_files_modal(
                 }
                 if ui.button("Go Back").clicked() {
                     action = Some(ExistingFilesAction::GoBack);
+                }
+            });
+        });
+
+    action
+}
+
+/// State for the Safe Remove Confirmation modal dialog.
+pub struct RemoveConfirmDialog {
+    pub items: Vec<(InfoHash, String)>,
+    pub delete_files: bool,
+}
+
+impl RemoveConfirmDialog {
+    /// Creates a new confirmation dialog with `delete_files` always defaulting to `false`.
+    pub const fn new(items: Vec<(InfoHash, String)>) -> Self {
+        Self {
+            items,
+            delete_files: false,
+        }
+    }
+}
+
+/// Action returned by [`render_remove_confirm_modal`].
+pub enum RemoveConfirmAction {
+    Cancel,
+    Confirm {
+        items: Vec<InfoHash>,
+        delete_files: bool,
+    },
+}
+
+/// Renders the modal "Remove Torrent" / "Remove N Torrents" confirmation dialog with a
+/// semi-transparent backdrop and a checkbox to optionally delete downloaded files on disk.
+pub fn render_remove_confirm_modal(
+    ctx: &egui::Context,
+    dialog: &mut RemoveConfirmDialog,
+) -> Option<RemoveConfirmAction> {
+    if dialog.items.is_empty() {
+        return Some(RemoveConfirmAction::Cancel);
+    }
+
+    let mut action = None;
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return Some(RemoveConfirmAction::Cancel);
+    }
+
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new("remove_confirm_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+        });
+
+    let count = dialog.items.len();
+    let title = if count == 1 {
+        "Remove Torrent".to_owned()
+    } else {
+        format!("Remove {count} Torrents")
+    };
+
+    egui::Window::new(title)
+        .id(Id::new("remove_confirm_window"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(Vec2::new(400.0, 0.0))
+        .show(ctx, |ui| {
+            if count == 1 {
+                let name = &dialog.items[0].1;
+                ui.label("Are you sure you want to remove this torrent?");
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(name).strong()).wrap());
+            } else {
+                ui.label(format!(
+                    "Are you sure you want to remove {count} selected torrents?"
+                ));
+                ui.add_space(6.0);
+                Frame::group(ui.style()).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("remove_confirm_list")
+                        .max_height(120.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (_, name) in &dialog.items {
+                                ui.add(egui::Label::new(name).wrap());
+                            }
+                        });
+                });
+            }
+
+            ui.add_space(10.0);
+            ui.checkbox(
+                &mut dialog.delete_files,
+                "Also delete downloaded files on disk",
+            );
+            if dialog.delete_files {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "Downloaded files for the selected torrent(s) will be permanently deleted.",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(200, 70, 70)),
+                );
+            }
+
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let remove_btn = if dialog.delete_files {
+                    egui::Button::new(RichText::new("Remove").color(Color32::WHITE))
+                        .fill(Color32::from_rgb(195, 55, 55))
+                } else {
+                    egui::Button::new("Remove")
+                };
+                if ui.add(remove_btn.min_size(Vec2::new(76.0, 24.0))).clicked() {
+                    action = Some(RemoveConfirmAction::Confirm {
+                        items: dialog.items.iter().map(|(h, _)| *h).collect(),
+                        delete_files: dialog.delete_files,
+                    });
+                }
+                if ui
+                    .add(egui::Button::new("Cancel").min_size(Vec2::new(76.0, 24.0)))
+                    .clicked()
+                {
+                    action = Some(RemoveConfirmAction::Cancel);
                 }
             });
         });

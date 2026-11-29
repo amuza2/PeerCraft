@@ -25,8 +25,8 @@ pub use creator::{
     PIECE_SIZE_CHOICES,
 };
 pub use engine::{
-    AddTorrentOptions, EngineCommand, EngineEvent, EngineSnapshot, FileSnapshot, PeerSnapshot,
-    TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+    AddTorrentOptions, EngineCommand, EngineEvent, EngineSnapshot, FilePriority, FileSnapshot,
+    PeerSnapshot, TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
 pub use geoip::lookup_country;
 pub use magnet::{MagnetError, MagnetLink};
@@ -35,7 +35,10 @@ pub use metainfo::{
 };
 pub use peer::{Handshake, PeerId, PeerMessage, PeerState, PeerWireError};
 pub use peer_client::{decode_peer_id, sanitize_client_version};
-pub use piece::{blocks_for_piece, verify_piece, BlockSpec, PiecePicker, DEFAULT_BLOCK_SIZE};
+pub use piece::{
+    blocks_for_piece, compute_piece_priorities, verify_piece, BlockSpec, PiecePicker,
+    DEFAULT_BLOCK_SIZE,
+};
 pub use settings::{EncryptionMode, EngineSettings, ProxyType, TorrentProperties};
 pub use sha1::{sha1, InfoHash, InfoHashError, Sha1};
 pub use speed::SpeedWindow;

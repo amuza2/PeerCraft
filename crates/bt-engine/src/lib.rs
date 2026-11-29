@@ -23,11 +23,12 @@ use bt_core::extension::{
     LOCAL_UT_PEX_ID, PEX_FLAG_SEED,
 };
 use bt_core::{
-    blocks_for_piece, decode_peer_id, lookup_country, sanitize_client_version, AddTorrentOptions,
-    BencodeValue, Bitfield, BlockSpec, EngineCommand, EngineEvent, EngineSettings, EngineSnapshot,
-    FileMode, FileSnapshot, InfoHash, MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot,
-    PeerState, PiecePicker, SpeedWindow, TorrentPriority, TorrentProperties, TorrentSnapshot,
-    TorrentStatus, TrackerSnapshot, DEFAULT_BLOCK_SIZE,
+    blocks_for_piece, compute_piece_priorities, decode_peer_id, lookup_country,
+    sanitize_client_version, AddTorrentOptions, BencodeValue, Bitfield, BlockSpec, EngineCommand,
+    EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority, FileSnapshot, InfoHash,
+    MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState, PiecePicker, SpeedWindow,
+    TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+    DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
     announce, map_inbound_port, scrape, AnnounceEvent, AnnounceRequest, DhtClient, PeerConnError,
@@ -35,17 +36,21 @@ use bt_net::{
 };
 use bt_storage::{FilePieceStore, PieceStore};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, timeout};
 
 use crate::choker::{Choker, RECHOKE_INTERVAL};
 use crate::magnet::{log_event, spawn_metadata_fetcher, MetadataOutcome};
 use crate::rate_limit::TokenBucketLimiter;
-use crate::session::{load_session, load_settings, save_session, save_settings, SavedTorrent};
+use crate::session::{
+    load_session_state, load_settings, save_session_state, save_settings, SavedTorrent,
+    SessionState,
+};
 
 const PIECE_BLOCK_TIMEOUT: Duration = Duration::from_secs(12);
 const CHOKE_ROTATE_TIMEOUT: Duration = Duration::from_secs(15);
+const FAST_CHOKE_ROTATE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const SEEDING_REANNOUNCE_INTERVAL: Duration = Duration::from_secs(300);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(75);
@@ -53,9 +58,23 @@ const PEX_INTERVAL: Duration = Duration::from_secs(60);
 const DHT_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const SCRAPE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_PEX_PEERS_PER_MSG: usize = 50;
+const DHT_FAST_QUERY_INTERVAL: Duration = Duration::from_secs(15);
 const DHT_QUERY_INTERVAL: Duration = Duration::from_secs(45);
 const DHT_SEEDING_QUERY_INTERVAL: Duration = Duration::from_secs(3 * 60);
+const DHT_WARM_NODE_THRESHOLD: usize = 16;
 const KNOWN_SEEDER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const BAD_PEER_COOLDOWNS: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+];
+const DEAD_TRACKER_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const DEAD_TRACKER_PERSIST_SECS: u64 = 30 * 60;
+const TRANSIENT_TRACKER_RETRY_SECS: u64 = 60;
+const TRACKER_ANNOUNCE_HARD_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_CONCURRENT_TRACKER_ANNOUNCES: usize = 24;
+const MAX_CONCURRENT_DIALS_PER_TORRENT: usize = 16;
+const SESSION_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 const SPEED_WINDOW_MS: u64 = 3_000;
 const PIPELINE_DEPTH: usize = 24;
 const MAX_UPLOAD_BLOCK_LEN: usize = 128 * 1024;
@@ -65,11 +84,15 @@ type BannedIps = Arc<Mutex<HashSet<IpAddr>>>;
 type SharedSettings = Arc<Mutex<EngineSettings>>;
 type SharedDht = Arc<Mutex<Option<DhtClient>>>;
 type SharedGlobalConns = Arc<AtomicUsize>;
+type SharedDeadTrackers = Arc<Mutex<HashMap<String, u64>>>;
 
-/// Engine-wide shared connection counter and global token-bucket bandwidth limiters.
+/// Engine-wide shared connection counter, tracker semaphore, dead-tracker backoff table,
+/// and global token-bucket bandwidth limiters.
 #[derive(Clone)]
 struct EngineResources {
     global_conns: SharedGlobalConns,
+    tracker_sem: Arc<Semaphore>,
+    dead_trackers: SharedDeadTrackers,
     down_limiter: TokenBucketLimiter,
     up_limiter: TokenBucketLimiter,
 }
@@ -146,6 +169,19 @@ impl EngineHandle {
         cmd: EngineCommand,
     ) -> Result<(), mpsc::error::TrySendError<EngineCommand>> {
         self.cmd_tx.try_send(cmd)
+    }
+
+    /// Removes a torrent from the engine, optionally deleting its downloaded files from disk.
+    pub async fn remove_torrent_with_files(
+        &self,
+        info_hash: InfoHash,
+        delete_files: bool,
+    ) -> Result<(), mpsc::error::SendError<EngineCommand>> {
+        self.send(EngineCommand::Remove {
+            info_hash,
+            delete_files,
+        })
+        .await
     }
 
     /// Returns a `watch` receiver for the latest [`EngineSnapshot`].
@@ -244,6 +280,7 @@ struct ManagedTorrent {
     download_dir: PathBuf,
     magnet_trackers: Vec<String>,
     selected_files: Vec<bool>,
+    file_priorities: Vec<FilePriority>,
     shared: Option<Arc<Mutex<SharedDownloadState>>>,
     task: Option<JoinHandle<()>>,
 }
@@ -253,6 +290,7 @@ struct SharedDownloadState {
     store: FilePieceStore,
     our_bitfield: Bitfield,
     wanted_pieces: Bitfield,
+    piece_priorities: Vec<FilePriority>,
     in_flight: Bitfield,
     availability: Vec<u32>,
     downloaded_bytes: u64,
@@ -274,10 +312,18 @@ struct SharedDownloadState {
     disconnected_peers: HashSet<SocketAddr>,
     have_tx: broadcast::Sender<u32>,
     peer_feed_tx: broadcast::Sender<SocketAddr>,
+    priority_tx: watch::Sender<u64>,
     last_dht_query: Option<Instant>,
     last_dht_announce: Option<Instant>,
     seeder_cooldowns: HashMap<SocketAddr, Instant>,
+    /// Per-IP escalating bad-peer cooldown: `(offense_count, cooldown_until)`.
+    bad_peer_cooldowns: HashMap<IpAddr, (u32, Instant)>,
+    /// Per-torrent tracker failure state: `(consecutive_failures, backoff_until, last_error)`.
+    tracker_failures: HashMap<String, (u32, Option<Instant>, Option<String>)>,
+    has_waiting_peers: bool,
     global_conns: SharedGlobalConns,
+    tracker_sem: Arc<Semaphore>,
+    dead_trackers: SharedDeadTrackers,
     global_down_limiter: TokenBucketLimiter,
     global_up_limiter: TokenBucketLimiter,
     torrent_down_limiter: TokenBucketLimiter,
@@ -320,21 +366,138 @@ impl SharedDownloadState {
             .is_some_and(|t| t.elapsed() < KNOWN_SEEDER_COOLDOWN)
     }
 
+    fn mark_bad_peer_cooldown(&mut self, addr: SocketAddr) -> Duration {
+        let ip = addr.ip();
+        let offenses = self
+            .bad_peer_cooldowns
+            .get(&ip)
+            .map_or(1, |(count, _)| count.saturating_add(1));
+        let idx = (offenses.saturating_sub(1) as usize).min(BAD_PEER_COOLDOWNS.len() - 1);
+        let duration = BAD_PEER_COOLDOWNS[idx];
+        self.bad_peer_cooldowns
+            .insert(ip, (offenses, Instant::now() + duration));
+        duration
+    }
+
+    fn is_on_bad_peer_cooldown(&self, addr: &SocketAddr) -> bool {
+        self.bad_peer_cooldowns
+            .get(&addr.ip())
+            .is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    fn is_tracker_backed_off(&self, url: &str) -> bool {
+        let now_secs = now_unix_secs();
+        if lock_dead_trackers(&self.dead_trackers)
+            .get(url)
+            .is_some_and(|&until| now_secs < until)
+        {
+            return true;
+        }
+        self.tracker_failures
+            .get(url)
+            .and_then(|(_, until, _)| *until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn remaining_tracker_backoff_secs(&self, url: &str) -> u64 {
+        let mut rem = 0u64;
+        let now_secs = now_unix_secs();
+        if let Some(&until_secs) = lock_dead_trackers(&self.dead_trackers).get(url) {
+            rem = rem.max(until_secs.saturating_sub(now_secs));
+        }
+        if let Some((_, Some(until), _)) = self.tracker_failures.get(url) {
+            rem = rem.max(until.saturating_duration_since(Instant::now()).as_secs());
+        }
+        rem
+    }
+
+    fn last_tracker_error(&self, url: &str) -> Option<String> {
+        self.tracker_failures
+            .get(url)
+            .and_then(|(_, _, err)| err.clone())
+    }
+
+    fn clear_tracker_backoff(&mut self, url: &str) {
+        self.tracker_failures.remove(url);
+        lock_dead_trackers(&self.dead_trackers).remove(url);
+    }
+
+    fn clear_tracker_backoffs(&mut self) {
+        self.tracker_failures.clear();
+        let mut dead = lock_dead_trackers(&self.dead_trackers);
+        for tr in &self.trackers {
+            dead.remove(&tr.url);
+        }
+    }
+
+    fn record_tracker_success(&mut self, url: &str) {
+        self.tracker_failures.remove(url);
+        lock_dead_trackers(&self.dead_trackers).remove(url);
+    }
+
+    /// Records a tracker failure and returns `(should_log, entered_long_backoff)`.
+    /// Transient failures are scoped per `(info_hash, tracker_url)`.
+    /// Only multi-strike (>= 3) DNS/NXDOMAIN failures are persisted into the shared
+    /// `dead_trackers` table; other errors back off locally per torrent after 2 failures.
+    fn record_tracker_failure(&mut self, url: &str, err_msg: &str) -> (bool, bool) {
+        let now = Instant::now();
+        let is_dns_err = err_msg.contains("Name or service not known")
+            || err_msg.contains("No address associated with hostname")
+            || err_msg.contains("no resolved address")
+            || err_msg.contains("failed to lookup address");
+        let entry = self
+            .tracker_failures
+            .entry(url.to_owned())
+            .or_insert((0, None, None));
+        entry.0 = entry.0.saturating_add(1);
+        entry.2 = Some(err_msg.to_owned());
+        let threshold = if is_dns_err { 3 } else { 2 };
+        if entry.0 >= threshold {
+            let was_active = entry.1.is_some_and(|u| now < u);
+            if was_active {
+                (false, false)
+            } else {
+                entry.1 = Some(now + DEAD_TRACKER_BACKOFF);
+                if is_dns_err {
+                    let persist_until = now_unix_secs().saturating_add(DEAD_TRACKER_PERSIST_SECS);
+                    lock_dead_trackers(&self.dead_trackers).insert(url.to_owned(), persist_until);
+                }
+                (true, true)
+            }
+        } else {
+            entry.1 = Some(now + Duration::from_secs(TRANSIENT_TRACKER_RETRY_SECS));
+            (true, false)
+        }
+    }
+
     /// Returns `true` when every wanted piece has been downloaded & verified.
     fn is_wanted_complete(&self) -> bool {
         (0..self.our_bitfield.num_pieces())
             .all(|i| !self.wanted_pieces.has_piece(i) || self.our_bitfield.has_piece(i))
     }
 
-    /// Bitfield treating unwanted pieces as already satisfied for `PiecePicker`.
-    fn effective_have_bitfield(&self) -> Bitfield {
-        let mut bf = self.our_bitfield.clone();
-        for i in 0..bf.num_pieces() {
-            if !self.wanted_pieces.has_piece(i) {
-                bf.set_piece(i);
+    /// Computes wanted-only completion progress in `[0.0, 1.0]`.
+    fn wanted_progress(&self) -> f32 {
+        let num_pieces = self.our_bitfield.num_pieces();
+        if num_pieces == 0 || self.meta.total_length() == 0 {
+            return 1.0;
+        }
+        let mut wanted_total = 0u64;
+        let mut wanted_done = 0u64;
+        for i in 0..num_pieces {
+            if self.wanted_pieces.has_piece(i) {
+                let sz = self.meta.piece_size(i).unwrap_or(0);
+                wanted_total = wanted_total.saturating_add(sz);
+                if self.our_bitfield.has_piece(i) {
+                    wanted_done = wanted_done.saturating_add(sz);
+                }
             }
         }
-        bf
+        if wanted_total == 0 {
+            0.0
+        } else {
+            (wanted_done as f32 / wanted_total as f32).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -376,6 +539,8 @@ impl TorrentEngine {
             .unwrap_or_default();
         let engine_res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TRACKER_ANNOUNCES)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
             down_limiter: TokenBucketLimiter::new(
                 initial_settings.max_download_kbps.saturating_mul(1024),
             ),
@@ -428,14 +593,29 @@ impl TorrentEngine {
         let enable_dht_on_start =
             session_path.is_some() && lock_settings(&shared_settings).enable_dht;
         tokio::spawn(async move {
+            let initial_session = session_path
+                .as_ref()
+                .map(|sp| load_session_state(sp))
+                .unwrap_or_default();
+            {
+                let now_secs = now_unix_secs();
+                let mut dead_map = lock_dead_trackers(&res_coord.dead_trackers);
+                for (url, until) in initial_session.dead_trackers {
+                    if until > now_secs {
+                        dead_map.insert(url, until);
+                    }
+                }
+            }
+
             if enable_dht_on_start {
-                match DhtClient::spawn_public().await {
+                let seed_count = initial_session.dht_nodes.len();
+                match DhtClient::spawn_public_with_seeds(initial_session.dht_nodes).await {
                     Ok(client) => {
                         *lock_dht(&dht_coord) = Some(client);
                         let _ = event_tx_bg.send(EngineEvent::Log {
                             info_hash: None,
                             message: format!(
-                                "[{}] [dht] started BEP 5 DHT and bootstrapping against public routers",
+                                "[{}] [dht] started BEP 5 DHT (seeded with {seed_count} persisted node(s))",
                                 magnet::timestamp_hms()
                             ),
                         });
@@ -456,11 +636,23 @@ impl TorrentEngine {
             let mut tracker_tasks: HashMap<(InfoHash, String), JoinHandle<()>> = HashMap::new();
             let (meta_tx, mut meta_rx) = mpsc::channel::<MetadataOutcome>(32);
             let mut speed_tick = interval(Duration::from_secs(1));
+            let mut autosave_tick = interval(SESSION_AUTOSAVE_INTERVAL);
+            autosave_tick.tick().await; // consume immediate first tick
             let mut last_dht_nodes = 0usize;
 
+            // Hook Ctrl+C (SIGINT) to flush session.bencode cleanly when persistence is enabled.
+            let (sigint_tx, mut sigint_rx) = mpsc::channel::<()>(1);
+            if session_path.is_some() {
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        let _ = sigint_tx.send(()).await;
+                    }
+                });
+            }
+
             // Reload persisted session on startup — always start restored torrents in Checking at 0.0%
-            if let Some(ref sp) = session_path {
-                for saved in load_session(sp) {
+            if session_path.is_some() {
+                for saved in initial_session.torrents {
                     let desired_after_check = match saved.status {
                         TorrentStatus::Paused => TorrentStatus::Paused,
                         TorrentStatus::Stopped => TorrentStatus::Stopped,
@@ -486,6 +678,7 @@ impl TorrentEngine {
                             fingerprints: saved.file_fingerprints,
                             downloaded_bytes: saved.downloaded_bytes,
                             custom_trackers: saved.custom_trackers,
+                            file_priorities: saved.file_priorities,
                         });
                         add_torrent_bytes_with_desired(
                             &bytes,
@@ -545,6 +738,18 @@ impl TorrentEngine {
 
             loop {
                 tokio::select! {
+                    Some(()) = sigint_rx.recv() => {
+                        if let Some(ref sp) = session_path {
+                            persist_torrents(sp, &torrents, &dht_coord);
+                        }
+                    }
+                    _ = autosave_tick.tick() => {
+                        if let Some(ref sp) = session_path {
+                            if !torrents.is_empty() || current_dht_nodes(&dht_coord) > 0 {
+                                persist_torrents(sp, &torrents, &dht_coord);
+                            }
+                        }
+                    }
                     _ = speed_tick.tick() => {
                         let mut changed = false;
                         for entry in torrents.values_mut() {
@@ -826,17 +1031,63 @@ impl TorrentEngine {
                                 selected_files,
                             } => {
                                 if let Some(entry) = torrents.get_mut(&info_hash) {
-                                    entry.selected_files = selected_files.clone();
-                                    for (i, f) in entry.snapshot.files.iter_mut().enumerate() {
-                                        f.selected = selected_files.get(i).copied().unwrap_or(true);
-                                    }
-                                    if let Some(ref shared) = entry.shared {
-                                        let mut st = lock_state(shared);
-                                        st.wanted_pieces =
-                                            compute_wanted_pieces(&st.meta.info, &selected_files);
-                                    }
+                                    let num_files = entry.snapshot.files.len().max(selected_files.len());
+                                    let updates: Vec<(usize, FilePriority)> = (0..num_files)
+                                        .map(|i| {
+                                            let wanted = selected_files.get(i).copied().unwrap_or(true);
+                                            let cur = entry
+                                                .file_priorities
+                                                .get(i)
+                                                .copied()
+                                                .unwrap_or(FilePriority::Normal);
+                                            let next = if !wanted {
+                                                FilePriority::Skip
+                                            } else if cur == FilePriority::Skip {
+                                                FilePriority::Normal
+                                            } else {
+                                                cur
+                                            };
+                                            (i, next)
+                                        })
+                                        .collect();
+                                    let eval = apply_file_priorities_update(
+                                        entry,
+                                        info_hash,
+                                        &updates,
+                                        peer_id,
+                                        effective_port,
+                                        &banned_coord,
+                                        &settings_coord,
+                                        &dht_coord,
+                                        &internal_tx,
+                                        &event_tx_bg,
+                                    );
                                     publish_snapshot(&torrents, &snapshot_tx);
                                     should_persist = true;
+                                    if eval {
+                                        should_eval_queue = true;
+                                    }
+                                }
+                            }
+                            EngineCommand::SetFilePriorities { info_hash, updates } => {
+                                if let Some(entry) = torrents.get_mut(&info_hash) {
+                                    let eval = apply_file_priorities_update(
+                                        entry,
+                                        info_hash,
+                                        &updates,
+                                        peer_id,
+                                        effective_port,
+                                        &banned_coord,
+                                        &settings_coord,
+                                        &dht_coord,
+                                        &internal_tx,
+                                        &event_tx_bg,
+                                    );
+                                    publish_snapshot(&torrents, &snapshot_tx);
+                                    should_persist = true;
+                                    if eval {
+                                        should_eval_queue = true;
+                                    }
                                 }
                             }
                             EngineCommand::UpdateTorrentProperties {
@@ -1027,7 +1278,7 @@ impl TorrentEngine {
                                         tr.status = "Announcing...".to_owned();
                                     }
                                     if let Some(ref shared) = entry.shared {
-                                        let (downloaded, uploaded, left) = {
+                                        let (downloaded, uploaded, left, tracker_sem) = {
                                             let mut st = lock_state(shared);
                                             if let Some(tr) =
                                                 st.trackers.iter_mut().find(|t| t.url == url)
@@ -1042,12 +1293,22 @@ impl TorrentEngine {
                                             } else {
                                                 total.saturating_sub(st.downloaded_bytes)
                                             };
-                                            (st.downloaded_bytes, st.uploaded_bytes, left)
+                                            st.clear_tracker_backoff(&url);
+                                            (
+                                                st.downloaded_bytes,
+                                                st.uploaded_bytes,
+                                                left,
+                                                Arc::clone(&st.tracker_sem),
+                                            )
                                         };
                                         let req = AnnounceRequest {
                                             info_hash,
                                             peer_id,
-                                            port: effective_port,
+                                            port: if effective_port == 0 {
+                                                6881
+                                            } else {
+                                                effective_port
+                                            },
                                             uploaded,
                                             downloaded,
                                             left,
@@ -1065,7 +1326,11 @@ impl TorrentEngine {
                                                 info_hash,
                                                 format!("[tracker] manual announce to {url_task}"),
                                             );
-                                            match announce(&url_task, &req).await {
+                                            let _permit = tracker_sem.acquire_owned().await;
+                                            let ann_res = timeout(TRACKER_ANNOUNCE_HARD_TIMEOUT, announce(&url_task, &req))
+                                                .await
+                                                .unwrap_or(Err(bt_net::TrackerError::Timeout));
+                                            match ann_res {
                                                 Ok(resp) => {
                                                     let seeds = resp.complete.unwrap_or(0) as usize;
                                                     let peers = resp.peers.len();
@@ -1192,8 +1457,9 @@ impl TorrentEngine {
                                         }
                                     }
                                     if let Some(ref shared) = entry.shared {
-                                        let (downloaded, uploaded, left) = {
+                                        let (downloaded, uploaded, left, tracker_sem) = {
                                             let mut st = lock_state(shared);
+                                            st.clear_tracker_backoffs();
                                             for tr in &mut st.trackers {
                                                 if is_udp_tracker_url(&tr.url) && !udp_ok {
                                                     tr.announcing = false;
@@ -1213,7 +1479,12 @@ impl TorrentEngine {
                                             } else {
                                                 total.saturating_sub(st.downloaded_bytes)
                                             };
-                                            (st.downloaded_bytes, st.uploaded_bytes, left)
+                                            (
+                                                st.downloaded_bytes,
+                                                st.uploaded_bytes,
+                                                left,
+                                                Arc::clone(&st.tracker_sem),
+                                            )
                                         };
                                         for url in urls {
                                             if let Some(old) =
@@ -1227,7 +1498,11 @@ impl TorrentEngine {
                                             let req = AnnounceRequest {
                                                 info_hash,
                                                 peer_id,
-                                                port: effective_port,
+                                                port: if effective_port == 0 {
+                                                    6881
+                                                } else {
+                                                    effective_port
+                                                },
                                                 uploaded,
                                                 downloaded,
                                                 left,
@@ -1238,6 +1513,7 @@ impl TorrentEngine {
                                             let internal_tr = internal_tx.clone();
                                             let event_tr = event_tx_bg.clone();
                                             let url_task = url.clone();
+                                            let sem_tr = Arc::clone(&tracker_sem);
                                             let handle = tokio::spawn(async move {
                                                 log_event(
                                                     &event_tr,
@@ -1246,7 +1522,14 @@ impl TorrentEngine {
                                                         "[tracker] manual announce to {url_task}"
                                                     ),
                                                 );
-                                                match announce(&url_task, &req).await {
+                                                let _permit = sem_tr.acquire_owned().await;
+                                                let ann_res = timeout(
+                                                    TRACKER_ANNOUNCE_HARD_TIMEOUT,
+                                                    announce(&url_task, &req),
+                                                )
+                                                .await
+                                                .unwrap_or(Err(bt_net::TrackerError::Timeout));
+                                                match ann_res {
                                                     Ok(resp) => {
                                                         let seeds =
                                                             resp.complete.unwrap_or(0) as usize;
@@ -1354,9 +1637,20 @@ impl TorrentEngine {
                             }
                             EngineCommand::ForceRecheck(info_hash) => {
                                 if let Some(entry) = torrents.get_mut(&info_hash) {
+                                    let Some(ref shared) = entry.shared else {
+                                        continue;
+                                    };
                                     if let Some(task) = entry.task.take() {
                                         task.abort();
                                     }
+                                    tracker_tasks.retain(|(h, _), handle| {
+                                        if *h == info_hash {
+                                            handle.abort();
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
                                     let prev_desired = match entry.snapshot.status {
                                         TorrentStatus::Paused => TorrentStatus::Paused,
                                         TorrentStatus::Stopped => TorrentStatus::Stopped,
@@ -1364,23 +1658,163 @@ impl TorrentEngine {
                                         _ => TorrentStatus::Downloading,
                                     };
                                     entry.desired_status = prev_desired;
+                                    let num_pieces = {
+                                        let mut st = lock_state(shared);
+                                        st.cancel_current_run();
+                                        st.begin_new_run();
+                                        let n = st.meta.num_pieces();
+                                        st.our_bitfield = Bitfield::new(n);
+                                        st.in_flight = Bitfield::new(n);
+                                        st.downloaded_bytes = 0;
+                                        st.down_speed.reset();
+                                        st.up_speed.reset();
+                                        st.peers.clear();
+                                        st.peer_up_speeds.clear();
+                                        st.choker.clear();
+                                        st.checked_on_disk = false;
+                                        st.desired_status = prev_desired;
+                                        st.status = TorrentStatus::Checking;
+                                        n
+                                    };
+                                    entry.snapshot.status = TorrentStatus::Checking;
+                                    entry.snapshot.downloaded_bytes = 0;
+                                    entry.snapshot.download_rate_bps = 0;
+                                    entry.snapshot.upload_rate_bps = 0;
+                                    entry.snapshot.connected_peers = 0;
+                                    entry.snapshot.progress = 0.0;
+                                    entry.snapshot.completed_pieces = 0;
+                                    entry.snapshot.pieces = Bitfield::new(num_pieces);
+                                    entry.snapshot.peers.clear();
+
+                                    log_event(
+                                        &event_tx_bg,
+                                        info_hash,
+                                        "[check] force re-check started".to_owned(),
+                                    );
+                                    entry.task = Some(spawn_torrent_worker(
+                                        Arc::clone(shared),
+                                        false,
+                                        peer_id,
+                                        effective_port,
+                                        Arc::clone(&banned_coord),
+                                        Arc::clone(&settings_coord),
+                                        Arc::clone(&dht_coord),
+                                        internal_tx.clone(),
+                                        event_tx_bg.clone(),
+                                    ));
+                                    let _ = event_tx_bg.send(EngineEvent::StatusChanged {
+                                        info_hash,
+                                        status: TorrentStatus::Checking,
+                                    });
+                                    publish_snapshot(&torrents, &snapshot_tx);
+                                    should_persist = true;
+                                }
+                            }
+                            EngineCommand::SetLocation {
+                                info_hash,
+                                new_save_dir,
+                            } => {
+                                if let Some(entry) = torrents.get_mut(&info_hash) {
+                                    let canonical_dir = canonicalize_dir(&new_save_dir);
+                                    if canonical_dir == entry.download_dir {
+                                        continue;
+                                    }
+
                                     if let Some(ref shared) = entry.shared {
-                                        let num_pieces = {
+                                        if let Some(task) = entry.task.take() {
+                                            task.abort();
+                                        }
+                                        tracker_tasks.retain(|(h, _), handle| {
+                                            if *h == info_hash {
+                                                handle.abort();
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
+                                        let prev_desired = match entry.snapshot.status {
+                                            TorrentStatus::Paused => TorrentStatus::Paused,
+                                            TorrentStatus::Stopped => TorrentStatus::Stopped,
+                                            TorrentStatus::Checking => entry.desired_status,
+                                            _ => TorrentStatus::Downloading,
+                                        };
+                                        let torrent_name = {
                                             let mut st = lock_state(shared);
+                                            st.cancel_current_run();
+                                            st.peers.clear();
+                                            st.peer_up_speeds.clear();
+                                            st.choker.clear();
+                                            st.meta.info.name.clone()
+                                        };
+                                        let old_target = entry.download_dir.join(&torrent_name);
+                                        let new_target = canonical_dir.join(&torrent_name);
+                                        if old_target.exists() && new_target.exists() {
+                                            log_event(
+                                                &event_tx_bg,
+                                                info_hash,
+                                                format!(
+                                                    "[location] '{}' already exists; re-checking existing files without overwriting",
+                                                    new_target.display()
+                                                ),
+                                            );
+                                        } else if old_target.exists() {
+                                            if let Err(err) =
+                                                move_torrent_data_on_disk(&old_target, &new_target)
+                                            {
+                                                log_event(
+                                                    &event_tx_bg,
+                                                    info_hash,
+                                                    format!(
+                                                        "[location] failed to move '{}' -> '{}': {err}",
+                                                        old_target.display(),
+                                                        new_target.display()
+                                                    ),
+                                                );
+                                                let _ = event_tx_bg.send(EngineEvent::Error {
+                                                    info_hash: Some(info_hash),
+                                                    message: format!(
+                                                        "failed to move torrent files to {}: {err}",
+                                                        canonical_dir.display()
+                                                    ),
+                                                });
+                                                continue;
+                                            }
+                                            log_event(
+                                                &event_tx_bg,
+                                                info_hash,
+                                                format!(
+                                                    "[location] moved '{}' -> '{}'",
+                                                    old_target.display(),
+                                                    new_target.display()
+                                                ),
+                                            );
+                                        }
+
+                                        entry.download_dir = canonical_dir.clone();
+                                        entry.snapshot.save_dir = canonical_dir.clone();
+                                        entry.desired_status = prev_desired;
+                                        let (num_pieces, new_save_path) = {
+                                            let mut st = lock_state(shared);
+                                            st.begin_new_run();
+                                            st.store = FilePieceStore::new(
+                                                st.meta.info.clone(),
+                                                &canonical_dir,
+                                            );
+                                            st.store.set_file_priorities(
+                                                entry.file_priorities.clone(),
+                                            );
                                             let n = st.meta.num_pieces();
                                             st.our_bitfield = Bitfield::new(n);
                                             st.in_flight = Bitfield::new(n);
                                             st.downloaded_bytes = 0;
                                             st.down_speed.reset();
                                             st.up_speed.reset();
-                                            st.peers.clear();
-                                            st.peer_up_speeds.clear();
-                                            st.choker.clear();
                                             st.checked_on_disk = false;
                                             st.desired_status = prev_desired;
                                             st.status = TorrentStatus::Checking;
-                                            n
+                                            (n, canonical_dir.join(&st.meta.info.name))
                                         };
+                                        entry.snapshot.save_path = new_save_path;
                                         entry.snapshot.status = TorrentStatus::Checking;
                                         entry.snapshot.downloaded_bytes = 0;
                                         entry.snapshot.download_rate_bps = 0;
@@ -1394,7 +1828,10 @@ impl TorrentEngine {
                                         log_event(
                                             &event_tx_bg,
                                             info_hash,
-                                            "[check] force re-check started".to_owned(),
+                                            format!(
+                                                "[location] save directory set to '{}'; starting re-check",
+                                                canonical_dir.display()
+                                            ),
                                         );
                                         entry.task = Some(spawn_torrent_worker(
                                             Arc::clone(shared),
@@ -1411,8 +1848,21 @@ impl TorrentEngine {
                                             info_hash,
                                             status: TorrentStatus::Checking,
                                         });
-                                        publish_snapshot(&torrents, &snapshot_tx);
+                                    } else {
+                                        entry.download_dir = canonical_dir.clone();
+                                        entry.snapshot.save_dir = canonical_dir.clone();
+                                        entry.snapshot.save_path = canonical_dir.clone();
+                                        log_event(
+                                            &event_tx_bg,
+                                            info_hash,
+                                            format!(
+                                                "[location] set save directory to '{}'",
+                                                canonical_dir.display()
+                                            ),
+                                        );
                                     }
+                                    publish_snapshot(&torrents, &snapshot_tx);
+                                    should_persist = true;
                                 }
                             }
                             EngineCommand::CancelTrackerAnnounce { info_hash, url } => {
@@ -1715,6 +2165,8 @@ impl TorrentEngine {
                                                     left,
                                                     Some(AnnounceEvent::Stopped),
                                                     &settings_bg,
+                                                    None,
+                                                    None,
                                                     &event_bg,
                                                 )
                                                 .await;
@@ -1769,7 +2221,8 @@ impl TorrentEngine {
                                         if let Some(ref shared) = entry.shared {
                                             let next_status = {
                                                 let mut st = lock_state(shared);
-                                                let target = if st.our_bitfield.is_complete() {
+                                                st.clear_tracker_backoffs();
+                                                let target = if st.is_wanted_complete() {
                                                     TorrentStatus::Seeding
                                                 } else {
                                                     TorrentStatus::Downloading
@@ -1845,12 +2298,47 @@ impl TorrentEngine {
                                     if let Some(task) = entry.task.take() {
                                         task.abort();
                                     }
+                                    tracker_tasks.retain(|(h, _), handle| {
+                                        if *h == info_hash {
+                                            handle.abort();
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
+                                    let delete_target = if let Some(ref shared) = entry.shared {
+                                        let mut st = lock_state(shared);
+                                        st.cancel_current_run();
+                                        st.status = TorrentStatus::Stopped;
+                                        st.desired_status = TorrentStatus::Stopped;
+                                        st.peers.clear();
+                                        st.peer_up_speeds.clear();
+                                        st.choker.clear();
+                                        let is_multi_file =
+                                            matches!(st.meta.info.mode, FileMode::MultiFile { .. });
+                                        Some((st.meta.info.name.clone(), is_multi_file))
+                                    } else {
+                                        None
+                                    };
+                                    lock_registry(&reg_coord).remove(&info_hash);
+                                    drop(entry.shared.take());
                                     if delete_files {
-                                        if let Some(ref shared) = entry.shared {
-                                            let _ = lock_state(shared).store.delete_files_on_disk();
+                                        if let Some((target_name, is_multi_file)) = delete_target {
+                                            if let Err(err) = remove_torrent_data_on_disk(
+                                                &entry.download_dir,
+                                                &target_name,
+                                                is_multi_file,
+                                            ) {
+                                                log_event(
+                                                    &event_tx_bg,
+                                                    info_hash,
+                                                    format!(
+                                                        "[remove] failed to delete local data for '{target_name}': {err}"
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
-                                    lock_registry(&reg_coord).remove(&info_hash);
                                     normalize_queue_positions(&mut torrents);
                                     let _ = event_tx_bg.send(EngineEvent::TorrentRemoved(info_hash));
                                     publish_snapshot(&torrents, &snapshot_tx);
@@ -1860,7 +2348,7 @@ impl TorrentEngine {
                             }
                             EngineCommand::Shutdown => {
                                 if let Some(ref sp) = session_path {
-                                    persist_torrents(sp, &torrents);
+                                    persist_torrents(sp, &torrents, &dht_coord);
                                 }
                                 for (_, mut entry) in torrents.drain() {
                                     if let Some(task) = entry.task.take() {
@@ -1889,7 +2377,7 @@ impl TorrentEngine {
                         }
                         if should_persist {
                             if let Some(ref sp) = session_path {
-                                persist_torrents(sp, &torrents);
+                                persist_torrents(sp, &torrents, &dht_coord);
                             }
                         }
                     }
@@ -1905,6 +2393,18 @@ impl TorrentEngine {
                                     }
                                     let meta = *meta;
                                     let num_pieces = meta.num_pieces();
+                                    let num_files = meta_file_count(&meta);
+                                    let file_prios = if entry.file_priorities.len() == num_files {
+                                        entry.file_priorities.clone()
+                                    } else {
+                                        file_priorities_from_selected(
+                                            num_files,
+                                            &entry.selected_files,
+                                        )
+                                    };
+                                    entry.file_priorities = file_prios.clone();
+                                    entry.selected_files =
+                                        file_prios.iter().map(|p| p.is_wanted()).collect();
                                     let canonical_dir = canonicalize_dir(&entry.download_dir);
                                     let shared = build_shared_state(
                                         meta.clone(),
@@ -1913,7 +2413,7 @@ impl TorrentEngine {
                                         entry.snapshot.sequential_download,
                                         TorrentStatus::Downloading,
                                         TorrentStatus::Downloading,
-                                        &entry.selected_files,
+                                        &file_prios,
                                         res_coord.clone(),
                                     );
                                     lock_registry(&reg_coord).insert(info_hash, Arc::clone(&shared));
@@ -1925,12 +2425,13 @@ impl TorrentEngine {
                                     entry.snapshot.num_pieces = num_pieces;
                                     entry.snapshot.pieces = Bitfield::new(num_pieces);
                                     entry.snapshot.completed_pieces = 0;
-                                    entry.snapshot.files = build_file_snapshots(&meta, &entry.selected_files);
+                                    entry.snapshot.files = build_file_snapshots(&meta, &file_prios);
                                     entry.snapshot.trackers = build_initial_trackers(&meta);
                                     entry.snapshot.properties = TorrentProperties {
                                         tracker_tiers: meta.tracker_tiers(),
                                         ..TorrentProperties::default()
                                     };
+                                    entry.snapshot.save_dir = canonical_dir.clone();
                                     entry.snapshot.save_path = canonical_dir.join(&meta.info.name);
                                     entry.snapshot.status = TorrentStatus::Downloading;
                                     entry.shared = Some(Arc::clone(&shared));
@@ -1972,7 +2473,7 @@ impl TorrentEngine {
                                         &snapshot_tx,
                                     );
                                     if let Some(ref sp) = session_path {
-                                        persist_torrents(sp, &torrents);
+                                        persist_torrents(sp, &torrents, &dht_coord);
                                     }
                                 }
                             }
@@ -2043,12 +2544,7 @@ impl TorrentEngine {
                             entry.snapshot.elapsed_secs = update.elapsed_secs;
                             entry.snapshot.trackers = update.trackers;
                             entry.snapshot.peers = update.peers;
-                            entry.snapshot.progress = if entry.snapshot.total_bytes == 0 {
-                                1.0
-                            } else {
-                                (update.downloaded_bytes as f32 / entry.snapshot.total_bytes as f32)
-                                    .clamp(0.0, 1.0)
-                            };
+                            entry.snapshot.progress = update.progress;
                             publish_snapshot(&torrents, &snapshot_tx);
                             if status_changed {
                                 evaluate_queue(
@@ -2067,7 +2563,7 @@ impl TorrentEngine {
                             }
                             if status_changed || pieces_changed {
                                 if let Some(ref sp) = session_path {
-                                    persist_torrents(sp, &torrents);
+                                    persist_torrents(sp, &torrents, &dht_coord);
                                 }
                             }
                         }
@@ -2137,7 +2633,7 @@ fn spawn_port_mapping(
     });
 }
 
-fn persist_torrents(path: &Path, torrents: &HashMap<InfoHash, ManagedTorrent>) {
+fn persist_torrents(path: &Path, torrents: &HashMap<InfoHash, ManagedTorrent>, dht: &SharedDht) {
     let entries: Vec<SavedTorrent> = torrents
         .values()
         .map(|m| {
@@ -2171,6 +2667,7 @@ fn persist_torrents(path: &Path, torrents: &HashMap<InfoHash, ManagedTorrent>) {
                 priority: m.snapshot.priority,
                 label: m.snapshot.label.clone(),
                 selected_files: m.selected_files.clone(),
+                file_priorities: m.file_priorities.clone(),
                 verified_bitfield,
                 file_fingerprints,
                 downloaded_bytes,
@@ -2180,7 +2677,31 @@ fn persist_torrents(path: &Path, torrents: &HashMap<InfoHash, ManagedTorrent>) {
             }
         })
         .collect();
-    let _ = save_session(path, &entries);
+    let dht_nodes = lock_dht(dht)
+        .as_ref()
+        .map(|client| client.sample_nodes(64))
+        .unwrap_or_default();
+    let now_secs = now_unix_secs();
+    let dead_trackers: Vec<(String, u64)> = torrents
+        .values()
+        .find_map(|m| m.shared.as_ref())
+        .map(|s| {
+            let st = lock_state(s);
+            let dead = lock_dead_trackers(&st.dead_trackers);
+            dead.iter()
+                .filter(|(_, &until)| until > now_secs)
+                .map(|(u, &until)| (u.clone(), until))
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = save_session_state(
+        path,
+        &SessionState {
+            torrents: entries,
+            dht_nodes,
+            dead_trackers,
+        },
+    );
 }
 
 fn canonicalize_dir(dir: &Path) -> PathBuf {
@@ -2195,6 +2716,96 @@ fn canonicalize_dir(dir: &Path) -> PathBuf {
         .unwrap_or_else(|_| dir.to_path_buf())
 }
 
+/// Moves a torrent's file or directory on disk from `old_target` to `new_target`.
+///
+/// Uses an atomic `fs::rename` when on the same filesystem, falling back to a recursive
+/// copy + remove when moving across mount points/filesystems.
+fn move_torrent_data_on_disk(old_target: &Path, new_target: &Path) -> std::io::Result<()> {
+    if let Some(parent) = new_target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(old_target, new_target) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            if old_target.is_dir() {
+                copy_dir_recursive(old_target, new_target)?;
+                fs::remove_dir_all(old_target)
+            } else if old_target.is_file() {
+                fs::copy(old_target, new_target)?;
+                fs::remove_file(old_target)
+            } else {
+                Err(rename_err)
+            }
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Safely removes a single torrent's target file or directory inside `save_dir`.
+///
+/// Guards against empty, `.`, `..`, or path-traversing names so `save_dir` itself
+/// and sibling files are never deleted. Ignores `ErrorKind::NotFound`.
+fn remove_torrent_data_on_disk(
+    save_dir: &Path,
+    torrent_name: &str,
+    is_multi_file: bool,
+) -> std::io::Result<()> {
+    let trimmed = torrent_name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to delete unsafe target name '{torrent_name}'"),
+        ));
+    }
+    let rel = Path::new(trimmed);
+    let mut comps = rel.components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to delete non-normal target path '{torrent_name}'"),
+            ));
+        }
+    }
+    let target = save_dir.join(rel);
+    if target == save_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to delete save_dir itself",
+        ));
+    }
+    let res = if is_multi_file {
+        fs::remove_dir_all(&target)
+    } else {
+        fs::remove_file(&target)
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_shared_state(
     meta: Metainfo,
@@ -2203,24 +2814,29 @@ fn build_shared_state(
     sequential_download: bool,
     status: TorrentStatus,
     desired_status: TorrentStatus,
-    selected_files: &[bool],
+    file_priorities: &[FilePriority],
     res: EngineResources,
 ) -> Arc<Mutex<SharedDownloadState>> {
     let num_pieces = meta.num_pieces();
     let initial_trackers = build_initial_trackers(&meta);
-    let wanted_pieces = compute_wanted_pieces(&meta.info, selected_files);
+    let piece_priorities = compute_piece_priorities(&meta.info, file_priorities);
+    let wanted_pieces = wanted_bitfield_from_priorities(&piece_priorities);
     let properties = TorrentProperties {
         tracker_tiers: meta.tracker_tiers(),
         ..TorrentProperties::default()
     };
     let (have_tx, _) = broadcast::channel(256);
     let (peer_feed_tx, _) = broadcast::channel(256);
+    let (priority_tx, _) = watch::channel(0u64);
     let (cancel_tx, _) = watch::channel(false);
+    let mut store = FilePieceStore::new(meta.info.clone(), download_dir);
+    store.set_file_priorities(file_priorities.to_vec());
     Arc::new(Mutex::new(SharedDownloadState {
-        store: FilePieceStore::new(meta.info.clone(), download_dir),
+        store,
         meta,
         our_bitfield: Bitfield::new(num_pieces),
         wanted_pieces,
+        piece_priorities,
         in_flight: Bitfield::new(num_pieces),
         availability: vec![0u32; num_pieces],
         downloaded_bytes: 0,
@@ -2242,10 +2858,16 @@ fn build_shared_state(
         disconnected_peers: HashSet::new(),
         have_tx,
         peer_feed_tx,
+        priority_tx,
         last_dht_query: None,
         last_dht_announce: None,
         seeder_cooldowns: HashMap::new(),
+        bad_peer_cooldowns: HashMap::new(),
+        tracker_failures: HashMap::new(),
+        has_waiting_peers: false,
         global_conns: res.global_conns,
+        tracker_sem: res.tracker_sem,
+        dead_trackers: res.dead_trackers,
         global_down_limiter: res.down_limiter,
         global_up_limiter: res.up_limiter,
         torrent_down_limiter: TokenBucketLimiter::new(0),
@@ -2255,41 +2877,156 @@ fn build_shared_state(
     }))
 }
 
-fn compute_wanted_pieces(info: &bt_core::Info, selected_files: &[bool]) -> Bitfield {
-    let num_pieces = info.pieces.len();
-    let mut wanted = Bitfield::new(num_pieces);
-    if selected_files.is_empty() || selected_files.iter().all(|&b| b) {
-        for i in 0..num_pieces {
-            wanted.set_piece(i);
-        }
-        return wanted;
+fn meta_file_count(meta: &Metainfo) -> usize {
+    match &meta.info.mode {
+        FileMode::SingleFile { .. } => 1,
+        FileMode::MultiFile { files } => files.len(),
     }
+}
 
-    let piece_len = info.piece_length.max(1);
-    match &info.mode {
-        FileMode::SingleFile { .. } => {
-            if selected_files.first().copied().unwrap_or(true) {
-                for i in 0..num_pieces {
-                    wanted.set_piece(i);
-                }
+fn file_priorities_from_selected(num_files: usize, selected_files: &[bool]) -> Vec<FilePriority> {
+    (0..num_files)
+        .map(|i| {
+            if selected_files.get(i).copied().unwrap_or(true) {
+                FilePriority::Normal
+            } else {
+                FilePriority::Skip
             }
-        }
-        FileMode::MultiFile { files } => {
-            let mut offset = 0u64;
-            for (idx, f) in files.iter().enumerate() {
-                let end = offset.saturating_add(f.length);
-                if selected_files.get(idx).copied().unwrap_or(true) && f.length > 0 {
-                    let first_piece = (offset / piece_len) as usize;
-                    let last_piece = ((end - 1) / piece_len) as usize;
-                    for p in first_piece..=last_piece.min(num_pieces.saturating_sub(1)) {
-                        wanted.set_piece(p);
-                    }
-                }
-                offset = end;
-            }
+        })
+        .collect()
+}
+
+fn wanted_bitfield_from_priorities(piece_priorities: &[FilePriority]) -> Bitfield {
+    let mut wanted = Bitfield::new(piece_priorities.len());
+    for (i, &prio) in piece_priorities.iter().enumerate() {
+        if prio.is_wanted() {
+            wanted.set_piece(i);
         }
     }
     wanted
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_file_priorities_update(
+    entry: &mut ManagedTorrent,
+    info_hash: InfoHash,
+    updates: &[(usize, FilePriority)],
+    peer_id: PeerId,
+    effective_port: u16,
+    banned_coord: &BannedIps,
+    settings_coord: &SharedSettings,
+    dht_coord: &SharedDht,
+    internal_tx: &mpsc::Sender<InternalUpdate>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+) -> bool {
+    let num_files = entry.snapshot.files.len().max(entry.file_priorities.len());
+    if entry.file_priorities.len() < num_files {
+        entry
+            .file_priorities
+            .resize(num_files, FilePriority::Normal);
+    }
+    for &(idx, prio) in updates {
+        if let Some(slot) = entry.file_priorities.get_mut(idx) {
+            *slot = prio;
+        }
+    }
+    entry.selected_files = entry
+        .file_priorities
+        .iter()
+        .map(|p| p.is_wanted())
+        .collect();
+    for (i, f) in entry.snapshot.files.iter_mut().enumerate() {
+        let prio = entry
+            .file_priorities
+            .get(i)
+            .copied()
+            .unwrap_or(FilePriority::Normal);
+        f.priority = prio;
+        f.selected = prio.is_wanted();
+    }
+
+    let Some(ref shared) = entry.shared else {
+        return false;
+    };
+
+    let (is_wanted_complete, has_any_wanted, new_progress) = {
+        let mut st = lock_state(shared);
+        st.store.set_file_priorities(entry.file_priorities.clone());
+        st.piece_priorities = compute_piece_priorities(&st.meta.info, &entry.file_priorities);
+        st.wanted_pieces = wanted_bitfield_from_priorities(&st.piece_priorities);
+        let next_rev = st.priority_tx.borrow().wrapping_add(1);
+        let _ = st.priority_tx.send(next_rev);
+        (
+            st.is_wanted_complete(),
+            st.wanted_pieces.count_ones() > 0,
+            st.wanted_progress(),
+        )
+    };
+    entry.snapshot.progress = new_progress;
+
+    let mut should_eval_queue = false;
+    if entry.snapshot.status == TorrentStatus::Downloading && is_wanted_complete && has_any_wanted {
+        {
+            let mut st = lock_state(shared);
+            st.status = TorrentStatus::Seeding;
+            st.desired_status = TorrentStatus::Seeding;
+            st.down_speed.reset();
+        }
+        entry.desired_status = TorrentStatus::Seeding;
+        entry.snapshot.status = TorrentStatus::Seeding;
+        entry.snapshot.download_rate_bps = 0;
+        let _ = event_tx.send(EngineEvent::StatusChanged {
+            info_hash,
+            status: TorrentStatus::Seeding,
+        });
+        log_event(
+            event_tx,
+            info_hash,
+            "[files] all wanted pieces complete; transitioning to Seeding (partial seed)"
+                .to_owned(),
+        );
+        should_eval_queue = true;
+    } else if entry.snapshot.status == TorrentStatus::Seeding && !is_wanted_complete {
+        if entry.task.as_ref().is_some_and(JoinHandle::is_finished) {
+            entry.task = None;
+        }
+        {
+            let mut st = lock_state(shared);
+            st.seeder_cooldowns.clear();
+            st.status = TorrentStatus::Downloading;
+            st.desired_status = TorrentStatus::Downloading;
+            if entry.task.is_none() {
+                st.begin_new_run();
+            }
+        }
+        entry.desired_status = TorrentStatus::Downloading;
+        entry.snapshot.status = TorrentStatus::Downloading;
+        if entry.task.is_none() {
+            entry.task = Some(spawn_torrent_worker(
+                Arc::clone(shared),
+                true,
+                peer_id,
+                effective_port,
+                Arc::clone(banned_coord),
+                Arc::clone(settings_coord),
+                Arc::clone(dht_coord),
+                internal_tx.clone(),
+                event_tx.clone(),
+            ));
+        }
+        let _ = event_tx.send(EngineEvent::StatusChanged {
+            info_hash,
+            status: TorrentStatus::Downloading,
+        });
+        log_event(
+            event_tx,
+            info_hash,
+            "[files] newly wanted pieces detected; transitioning Seeding -> Downloading".to_owned(),
+        );
+        should_eval_queue = true;
+    }
+
+    should_eval_queue
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2391,6 +3128,7 @@ fn handle_add_magnet(
                 connected_peers: 0,
                 seeds: 0,
                 progress: 0.0,
+                save_dir: canonical_dir.clone(),
                 save_path: canonical_dir.clone(),
                 piece_length: 0,
                 num_pieces: 0,
@@ -2428,6 +3166,17 @@ fn handle_add_magnet(
             } else {
                 None
             };
+            let file_priorities = options
+                .selected_files
+                .iter()
+                .map(|&sel| {
+                    if sel {
+                        FilePriority::Normal
+                    } else {
+                        FilePriority::Skip
+                    }
+                })
+                .collect();
             torrents.insert(
                 info_hash,
                 ManagedTorrent {
@@ -2438,6 +3187,7 @@ fn handle_add_magnet(
                     download_dir: canonical_dir,
                     magnet_trackers,
                     selected_files: options.selected_files,
+                    file_priorities,
                     shared: None,
                     task,
                 },
@@ -2461,6 +3211,7 @@ struct FastResumeData {
     fingerprints: Vec<(u64, u64)>,
     downloaded_bytes: u64,
     custom_trackers: Vec<String>,
+    file_priorities: Vec<FilePriority>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2536,7 +3287,20 @@ fn add_torrent_bytes_with_desired(
             }
             let total_bytes = meta.total_length();
             let num_pieces = meta.num_pieces();
-            let files = build_file_snapshots(&meta, &options.selected_files);
+            let num_files = meta_file_count(&meta);
+            let file_priorities = fast_resume
+                .as_ref()
+                .filter(|fr| !fr.file_priorities.is_empty())
+                .map(|fr| {
+                    let mut p = fr.file_priorities.clone();
+                    p.resize(num_files, FilePriority::Normal);
+                    p
+                })
+                .unwrap_or_else(|| {
+                    file_priorities_from_selected(num_files, &options.selected_files)
+                });
+            let selected_files: Vec<bool> = file_priorities.iter().map(|p| p.is_wanted()).collect();
+            let files = build_file_snapshots(&meta, &file_priorities);
             let trackers = build_initial_trackers(&meta);
             let properties = TorrentProperties {
                 tracker_tiers: meta.tracker_tiers(),
@@ -2551,7 +3315,7 @@ fn add_torrent_bytes_with_desired(
                 options.sequential_download,
                 TorrentStatus::Checking,
                 desired_after_check,
-                &options.selected_files,
+                &file_priorities,
                 res.clone(),
             );
 
@@ -2577,7 +3341,11 @@ fn add_torrent_bytes_with_desired(
                         let mut st = lock_state(&shared);
                         match st.store.check_fingerprints(&fr.fingerprints) {
                             Ok(()) => {
-                                let is_complete = bf.is_complete();
+                                let have_count = bf.count_ones();
+                                st.our_bitfield = bf.clone();
+                                st.downloaded_bytes = fr.downloaded_bytes.min(total_bytes);
+                                st.checked_on_disk = true;
+                                let is_complete = st.is_wanted_complete();
                                 let next_status = if matches!(
                                     desired_after_check,
                                     TorrentStatus::Paused | TorrentStatus::Stopped
@@ -2588,10 +3356,6 @@ fn add_torrent_bytes_with_desired(
                                 } else {
                                     TorrentStatus::Downloading
                                 };
-                                let have_count = bf.count_ones();
-                                st.our_bitfield = bf.clone();
-                                st.downloaded_bytes = fr.downloaded_bytes.min(total_bytes);
-                                st.checked_on_disk = true;
                                 st.status = next_status;
                                 initial_bf = bf;
                                 initial_downloaded = st.downloaded_bytes;
@@ -2631,11 +3395,7 @@ fn add_torrent_bytes_with_desired(
             };
             lock_registry(registry).insert(info_hash, Arc::clone(&shared));
 
-            let progress = if total_bytes == 0 {
-                1.0
-            } else {
-                (initial_downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
-            };
+            let progress = lock_state(&shared).wanted_progress();
             let queue_position = assign_queue_position(torrents, options.add_to_top);
             let snapshot = TorrentSnapshot {
                 info_hash,
@@ -2651,6 +3411,7 @@ fn add_torrent_bytes_with_desired(
                 connected_peers: 0,
                 seeds: 0,
                 progress,
+                save_dir: canonical_dir.clone(),
                 save_path: canonical_dir.join(&meta.info.name),
                 piece_length: meta.info.piece_length,
                 num_pieces,
@@ -2695,7 +3456,8 @@ fn add_torrent_bytes_with_desired(
                     magnet_uri: None,
                     download_dir: canonical_dir,
                     magnet_trackers: Vec::new(),
-                    selected_files: options.selected_files,
+                    selected_files,
+                    file_priorities,
                     shared: Some(shared),
                     task,
                 },
@@ -2714,32 +3476,73 @@ fn add_torrent_bytes_with_desired(
     }
 }
 
-fn build_file_snapshots(meta: &Metainfo, selected_files: &[bool]) -> Vec<FileSnapshot> {
+fn build_file_snapshots(meta: &Metainfo, file_priorities: &[FilePriority]) -> Vec<FileSnapshot> {
     match &meta.info.mode {
-        FileMode::SingleFile { length } => vec![FileSnapshot {
-            path: meta.info.name.clone(),
-            size: *length,
-            selected: selected_files.first().copied().unwrap_or(true),
-        }],
+        FileMode::SingleFile { length } => {
+            let priority = file_priorities
+                .first()
+                .copied()
+                .unwrap_or(FilePriority::Normal);
+            vec![FileSnapshot {
+                path: meta.info.name.clone(),
+                size: *length,
+                selected: priority.is_wanted(),
+                priority,
+            }]
+        }
         FileMode::MultiFile { files } => files
             .iter()
             .enumerate()
-            .map(|(i, f)| FileSnapshot {
-                path: f.path.join("/"),
-                size: f.length,
-                selected: selected_files.get(i).copied().unwrap_or(true),
+            .map(|(i, f)| {
+                let priority = file_priorities
+                    .get(i)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                FileSnapshot {
+                    path: f.path.join("/"),
+                    size: f.length,
+                    selected: priority.is_wanted(),
+                    priority,
+                }
             })
             .collect(),
     }
 }
 
+fn normalize_tracker_url(url: &str) -> String {
+    url.trim().to_owned()
+}
+
+fn dedup_tracker_tiers(tiers: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tier in tiers {
+        let mut clean_tier = Vec::new();
+        for raw in tier {
+            let norm = normalize_tracker_url(&raw);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                clean_tier.push(norm);
+            }
+        }
+        if !clean_tier.is_empty() {
+            out.push(clean_tier);
+        }
+    }
+    out
+}
+
 fn trackers_from_tiers(tiers: &[Vec<String>]) -> Vec<TrackerSnapshot> {
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (tier_idx, tier) in tiers.iter().enumerate() {
-        for url in tier {
+        for raw_url in tier {
+            let url = normalize_tracker_url(raw_url);
+            if url.is_empty() || !seen.insert(url.clone()) {
+                continue;
+            }
             out.push(TrackerSnapshot {
                 tier: tier_idx,
-                url: url.clone(),
+                url,
                 status: "updating...".to_owned(),
                 update_in_secs: 0,
                 seeds: 0,
@@ -2771,6 +3574,7 @@ struct InternalUpdate {
     connected_peers: usize,
     seeds: usize,
     status: TorrentStatus,
+    progress: f32,
     pieces: Bitfield,
     elapsed_secs: u64,
     trackers: Vec<TrackerSnapshot>,
@@ -2847,6 +3651,7 @@ fn build_internal_update_guarded(
         connected_peers: peers.len(),
         seeds: st.seeds,
         status: effective_status,
+        progress: st.wanted_progress(),
         pieces: st.our_bitfield.clone(),
         elapsed_secs,
         trackers: st.trackers.clone(),
@@ -3010,7 +3815,7 @@ fn evaluate_queue(
             let is_complete = m
                 .shared
                 .as_ref()
-                .is_some_and(|s| lock_state(s).our_bitfield.is_complete());
+                .is_some_and(|s| lock_state(s).is_wanted_complete());
             (
                 ih,
                 m.snapshot.queue_position,
@@ -3097,7 +3902,7 @@ fn evaluate_queue(
             if let Some(ref shared) = entry.shared {
                 let (target, already_checked) = {
                     let mut st = lock_state(shared);
-                    let target = if st.our_bitfield.is_complete() {
+                    let target = if st.is_wanted_complete() {
                         TorrentStatus::Seeding
                     } else {
                         TorrentStatus::Downloading
@@ -3478,12 +4283,29 @@ fn handle_pex_message(
             let _ = st.peer_feed_tx.send(sock);
             queued += 1;
         }
+        for v6 in &pex.added6 {
+            if queued >= MAX_PEX_PEERS_PER_MSG {
+                break;
+            }
+            if v6.port() == 0
+                || v6.ip().is_unspecified()
+                || (v6.ip().is_loopback() && !src_addr.ip().is_loopback())
+            {
+                continue;
+            }
+            let sock = SocketAddr::V6(*v6);
+            if sock == src_addr || banned_set.contains(&sock.ip()) || st.peers.contains_key(&sock) {
+                continue;
+            }
+            let _ = st.peer_feed_tx.send(sock);
+            queued += 1;
+        }
     }
     if queued > 0 {
         log_event(
             event_tx,
             info_hash,
-            format!("PEX: +{queued} peers from {}", src_addr.ip()),
+            format!("[pex] received {queued} peer(s) from {src_addr}"),
         );
     }
 }
@@ -3551,6 +4373,7 @@ async fn maybe_send_pex_update(
     let msg = PexMessage {
         added,
         added_flags,
+        added6: Vec::new(),
         dropped,
     };
     conn.send(&PeerMessage::Extended {
@@ -3844,7 +4667,7 @@ fn spawn_torrent_worker(
             (
                 st.meta.info_hash,
                 st.meta.total_length(),
-                st.meta.tracker_tiers(),
+                dedup_tracker_tiers(st.meta.tracker_tiers()),
                 st.priority.max_peer_slots().min(global_cap),
                 st.run_generation,
                 st.cancel_tx.subscribe(),
@@ -3896,6 +4719,11 @@ fn spawn_torrent_worker(
                         connected_peers: 0,
                         seeds: seeds_snap,
                         status: TorrentStatus::Checking,
+                        progress: if total_len == 0 {
+                            1.0
+                        } else {
+                            (verified_bytes as f32 / total_len as f32).clamp(0.0, 1.0)
+                        },
                         pieces: bf.clone(),
                         elapsed_secs: started_at.elapsed().as_secs(),
                         trackers: trackers_snap.clone(),
@@ -3910,12 +4738,15 @@ fn spawn_torrent_worker(
             }
             if let Ok((existing_bf, existing_bytes)) = checked {
                 let have_count = existing_bf.count_ones();
-                let is_complete = existing_bf.is_complete();
                 let next_status = {
                     let mut st = lock_state(&shared);
                     if st.run_generation != run_gen {
                         return;
                     }
+                    st.our_bitfield = existing_bf;
+                    st.downloaded_bytes = existing_bytes;
+                    st.checked_on_disk = true;
+                    let is_complete = st.is_wanted_complete();
                     let desired = st.desired_status;
                     let next = if matches!(desired, TorrentStatus::Paused | TorrentStatus::Stopped)
                     {
@@ -3925,9 +4756,6 @@ fn spawn_torrent_worker(
                     } else {
                         TorrentStatus::Downloading
                     };
-                    st.our_bitfield = existing_bf;
-                    st.downloaded_bytes = existing_bytes;
-                    st.checked_on_disk = true;
                     st.status = next;
                     next
                 };
@@ -3963,7 +4791,7 @@ fn spawn_torrent_worker(
         // 2. Unified concurrent tracker announce loop for BOTH Downloading and Seeding!
         let (downloaded_now, left_now, started_as_seeder) = {
             let st = lock_state(&shared);
-            let complete = st.our_bitfield.is_complete();
+            let complete = st.is_wanted_complete();
             let left = if complete {
                 0
             } else {
@@ -3982,7 +4810,7 @@ fn spawn_torrent_worker(
         let req = AnnounceRequest {
             info_hash,
             peer_id,
-            port: listen_port,
+            port: if listen_port == 0 { 6881 } else { listen_port },
             uploaded: 0,
             downloaded: downloaded_now,
             left: left_now,
@@ -3990,9 +4818,10 @@ fn spawn_torrent_worker(
             event: Some(AnnounceEvent::Started),
         };
 
+        let tracker_sem = Arc::clone(&lock_state(&shared).tracker_sem);
         let udp_ok = udp_trackers_enabled(&settings);
         let mut tracker_set = JoinSet::new();
-        let mut disabled_any_udp = false;
+        let mut updated_initial_tracker_rows = false;
         for tier in &tiers {
             for url in tier {
                 if is_udp_tracker_url(url) && !udp_ok {
@@ -4003,23 +4832,53 @@ fn spawn_torrent_worker(
                         tr.update_in_secs = 0;
                         tr.status = "disabled".to_owned();
                     }
-                    disabled_any_udp = true;
+                    updated_initial_tracker_rows = true;
+                    continue;
+                }
+                if lock_state(&shared).is_tracker_backed_off(url) {
+                    let mut st = lock_state(&shared);
+                    let rem_secs = st.remaining_tracker_backoff_secs(url).max(1);
+                    let last_err = st.last_tracker_error(url);
+                    if let Some(tr) = st.trackers.iter_mut().find(|t| &t.url == url) {
+                        tr.announcing = false;
+                        tr.is_error = true;
+                        tr.update_in_secs = rem_secs;
+                        if tr.status == "updating..." || tr.status.is_empty() {
+                            if let Some(err) = last_err {
+                                tr.status = err;
+                            } else {
+                                tr.status = "tracker unreachable".to_owned();
+                            }
+                        }
+                    }
+                    updated_initial_tracker_rows = true;
                     continue;
                 }
                 let url_owned = url.clone();
                 let req_clone = req.clone();
+                let sem_clone = Arc::clone(&tracker_sem);
+                let yield_for_downloads = started_as_seeder;
                 log_event(
                     &event_tx,
                     info_hash,
                     format!("[tracker] announcing to {url_owned}"),
                 );
                 tracker_set.spawn(async move {
-                    let res = announce(&url_owned, &req_clone).await;
+                    if yield_for_downloads && sem_clone.available_permits() <= 6 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    let _permit = sem_clone.acquire_owned().await;
+                    let res = timeout(
+                        TRACKER_ANNOUNCE_HARD_TIMEOUT,
+                        announce(&url_owned, &req_clone),
+                    )
+                    .await
+                    .unwrap_or(Err(bt_net::TrackerError::Timeout));
                     (url_owned, res)
                 });
             }
         }
-        if disabled_any_udp {
+        if updated_initial_tracker_rows {
             let st_now = lock_state(&shared).status;
             emit_state_update(&shared, info_hash, st_now, &internal_tx);
         }
@@ -4027,6 +4886,7 @@ fn spawn_torrent_worker(
         let mut seen_peers: HashSet<SocketAddr> = HashSet::new();
         let mut peer_pool: VecDeque<SocketAddr> = VecDeque::new();
         let mut active_set: JoinSet<()> = JoinSet::new();
+        let dial_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS_PER_TORRENT));
         let mut completed_announced = started_as_seeder;
         let (mut have_rx, mut peer_feed_rx, global_conns) = {
             let st = lock_state(&shared);
@@ -4038,14 +4898,61 @@ fn spawn_torrent_worker(
         };
         let mut reannounce_tick = interval(SEEDING_REANNOUNCE_INTERVAL);
         reannounce_tick.tick().await; // consume immediate first tick
+        let mut zero_peer_backoff_secs: u64 = 4;
+        let mut zero_peer_deadline: Option<tokio::time::Instant> = None;
         let mut scrape_tick = interval(SCRAPE_INTERVAL);
         scrape_tick.tick().await; // consume immediate first tick
         let mut rechoke_tick = interval(RECHOKE_INTERVAL);
         rechoke_tick.tick().await; // consume immediate first tick
-        let mut dht_tick = interval(DHT_QUERY_INTERVAL);
+        let mut dht_tick = interval(DHT_FAST_QUERY_INTERVAL);
         let dht_enabled_initially = lock_dht(&dht).is_some() && is_dht_enabled_for_torrent(&shared);
+        let has_initial_dht_nodes = dht_enabled_initially
+            && lock_dht(&dht)
+                .as_ref()
+                .is_some_and(|c| c.node_count() > 0 || c.seed_node_count() > 0);
+        // Keep `dht_warmed_queried` false until live DHT bootstrap reaches >= 16 nodes,
+        // so we fire a follow-up query once bootstrap completes even after a t=0 seeded query.
+        let mut dht_warmed_queried = !dht_enabled_initially
+            || lock_dht(&dht)
+                .as_ref()
+                .is_some_and(|c| c.node_count() >= DHT_WARM_NODE_THRESHOLD);
+        let mut dht_warm_tick = interval(Duration::from_millis(500));
+        dht_warm_tick.tick().await; // consume immediate first tick
         if !dht_enabled_initially {
             dht_tick.tick().await; // consume immediate tick when DHT is inactive or private
+        } else if has_initial_dht_nodes && !started_as_seeder {
+            // Fire an immediate t=0 DHT get_peers query in parallel with bootstrap using persisted/live nodes.
+            if let Some(client) = lock_dht(&dht).clone() {
+                let shared_dht = Arc::clone(&shared);
+                let event_dht = event_tx.clone();
+                tokio::spawn(async move {
+                    log_event(
+                        &event_dht,
+                        info_hash,
+                        "[dht] querying DHT for peers".to_owned(),
+                    );
+                    let res = client.get_peers_with_tokens(info_hash).await;
+                    let mut fed = 0usize;
+                    {
+                        let mut st = lock_state(&shared_dht);
+                        st.last_dht_query = Some(Instant::now());
+                        for p in res.peers {
+                            if !st.peers.contains_key(&p) && !st.is_on_bad_peer_cooldown(&p) {
+                                let _ = st.peer_feed_tx.send(p);
+                                fed += 1;
+                            }
+                        }
+                    }
+                    if fed > 0 {
+                        log_event(
+                            &event_dht,
+                            info_hash,
+                            format!("[dht] dialing {fed} peer(s) from DHT get_peers"),
+                        );
+                    }
+                });
+            }
+            dht_tick.tick().await; // next periodic query runs after 15s (or earlier when warm-up completes)
         }
 
         // 3. Stream peers from concurrent tracker announces into up to `max_peers` sessions.
@@ -4054,7 +4961,7 @@ fn spawn_torrent_worker(
             if *cancel_rx.borrow() {
                 break;
             }
-            let is_complete = lock_state(&shared).our_bitfield.is_complete();
+            let is_complete = lock_state(&shared).is_wanted_complete();
             if is_complete && !completed_announced {
                 completed_announced = true;
                 emit_state_update_for_gen(
@@ -4075,6 +4982,8 @@ fn spawn_torrent_worker(
                     0,
                     Some(AnnounceEvent::Completed),
                     &settings,
+                    None,
+                    None,
                     &event_tx,
                 )
                 .await;
@@ -4092,9 +5001,12 @@ fn spawn_torrent_worker(
                 let Some(addr) = peer_pool.front().copied() else {
                     break;
                 };
-                if lock_banned(&banned).contains(&addr.ip())
-                    || lock_state(&shared).is_on_seeder_cooldown(&addr)
-                {
+                let skip_peer = {
+                    let st = lock_state(&shared);
+                    st.is_on_bad_peer_cooldown(&addr)
+                        || (is_complete && st.is_on_seeder_cooldown(&addr))
+                };
+                if lock_banned(&banned).contains(&addr.ip()) || skip_peer {
                     peer_pool.pop_front();
                     continue;
                 }
@@ -4111,6 +5023,7 @@ fn spawn_torrent_worker(
                 let internal_peer = internal_tx.clone();
                 let event_peer = event_tx.clone();
                 let cancel_peer = cancel_rx.clone();
+                let dial_sem_peer = Arc::clone(&dial_sem);
                 active_set.spawn(async move {
                     let _conn_guard = conn_guard;
                     let _ = run_peer_session(
@@ -4119,6 +5032,7 @@ fn spawn_torrent_worker(
                         peer_id,
                         run_gen,
                         cancel_peer,
+                        dial_sem_peer,
                         shared_peer,
                         banned_peer,
                         settings_peer,
@@ -4127,6 +5041,16 @@ fn spawn_torrent_worker(
                     )
                     .await;
                 });
+            }
+            lock_state(&shared).has_waiting_peers = !peer_pool.is_empty();
+            if !active_set.is_empty() || !peer_pool.is_empty() || !tracker_set.is_empty() {
+                if !active_set.is_empty() {
+                    zero_peer_backoff_secs = 4;
+                }
+                zero_peer_deadline = None;
+            } else if !is_complete && zero_peer_deadline.is_none() {
+                zero_peer_deadline =
+                    Some(tokio::time::Instant::now() + Duration::from_secs(zero_peer_backoff_secs));
             }
 
             let dht_active = lock_dht(&dht).is_some() && is_dht_enabled_for_torrent(&shared);
@@ -4156,6 +5080,7 @@ fn spawn_torrent_worker(
                                 let seeds = resp.complete.unwrap_or(0);
                                 {
                                     let mut st = lock_state(&shared);
+                                    st.record_tracker_success(&url);
                                     st.seeds = st.seeds.max(seeds as usize);
                                     if let Some(tr) = st.trackers.iter_mut().find(|t| t.url == url) {
                                         tr.announcing = false;
@@ -4209,22 +5134,36 @@ fn spawn_torrent_worker(
                                 }
                             }
                             Err(err) => {
-                                {
+                                let err_str = err.to_string();
+                                let (should_log, entered_backoff) = {
                                     let mut st = lock_state(&shared);
+                                    let res = st.record_tracker_failure(&url, &err_str);
                                     if let Some(tr) = st.trackers.iter_mut().find(|t| t.url == url) {
                                         tr.announcing = false;
                                         tr.is_error = true;
-                                        tr.update_in_secs = 300;
-                                        tr.status = err.to_string();
+                                        tr.update_in_secs = if res.1 {
+                                            DEAD_TRACKER_PERSIST_SECS
+                                        } else {
+                                            TRANSIENT_TRACKER_RETRY_SECS
+                                        };
+                                        tr.status = err_str.clone();
                                     }
-                                }
+                                    res
+                                };
                                 let st_now = lock_state(&shared).status;
                                 emit_state_update(&shared, info_hash, st_now, &internal_tx);
-                                log_event(
-                                    &event_tx,
-                                    info_hash,
-                                    format!("[tracker] {url} failed: {err}"),
-                                );
+                                if should_log {
+                                    let suffix = if entered_backoff {
+                                        " (backing off 30m)"
+                                    } else {
+                                        ""
+                                    };
+                                    log_event(
+                                        &event_tx,
+                                        info_hash,
+                                        format!("[tracker] {url} failed: {err_str}{suffix}"),
+                                    );
+                                }
                             }
                         }
                     }
@@ -4248,32 +5187,52 @@ fn spawn_torrent_worker(
                         None
                     };
                     if let Some(client) = dht_client {
+                        if client.node_count() == 0 && client.seed_node_count() == 0 {
+                            continue;
+                        }
                         // Run DHT get_peers (+ throttled announce_peer) in the background so it NEVER blocks tracker streaming or peer dialing.
                         let shared_dht = Arc::clone(&shared);
                         let event_dht = event_tx.clone();
                         tokio::spawn(async move {
                             let (seeding_now, connected_count, should_query) = {
                                 let mut st = lock_state(&shared_dht);
-                                let seeding = st.our_bitfield.is_complete();
+                                let seeding = st.is_wanted_complete();
                                 let allowed = st.properties.enable_dht && !st.meta.info.private;
-                                let throttle_ok = !seeding
-                                    || st
-                                        .last_dht_query
-                                        .is_none_or(|t| t.elapsed() >= DHT_SEEDING_QUERY_INTERVAL);
+                                let now_ms = st.now_ms();
+                                let down_bps = st.down_speed.rate_bps(now_ms);
+                                let connected = st.peers.len();
+                                let min_interval = if seeding {
+                                    DHT_SEEDING_QUERY_INTERVAL
+                                } else if down_bps == 0 || connected < 4 {
+                                    DHT_FAST_QUERY_INTERVAL
+                                } else {
+                                    DHT_QUERY_INTERVAL
+                                };
+                                let throttle_ok = st
+                                    .last_dht_query
+                                    .is_none_or(|t| t.elapsed() >= min_interval);
                                 let run = allowed && throttle_ok;
                                 if run {
                                     st.last_dht_query = Some(Instant::now());
                                 }
-                                (seeding, st.peers.len(), run)
+                                (seeding, connected, run)
                             };
                             if !should_query {
                                 return;
                             }
-                            if seeding_now && connected_count < 4 {
+                            if seeding_now {
+                                if connected_count < 4 {
+                                    log_event(
+                                        &event_dht,
+                                        info_hash,
+                                        "[seed] querying DHT for active leechers".to_owned(),
+                                    );
+                                }
+                            } else {
                                 log_event(
                                     &event_dht,
                                     info_hash,
-                                    "[seed] querying DHT for active leechers".to_owned(),
+                                    "[dht] querying DHT for peers".to_owned(),
                                 );
                             }
                             let res = client.get_peers_with_tokens(info_hash).await;
@@ -4350,16 +5309,135 @@ fn spawn_torrent_worker(
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(200)), if global_cap_hit => {}
-                _ = reannounce_tick.tick(), if completed_announced => {
-                    let (uploaded, tiers_bg) = {
+                _ = dht_warm_tick.tick(), if !is_complete && !dht_warmed_queried => {
+                    let torrent_dht_ok = is_dht_enabled_for_torrent(&shared);
+                    let ready_client = if torrent_dht_ok {
+                        lock_dht(&dht)
+                            .clone()
+                            .filter(|c| c.node_count() >= DHT_WARM_NODE_THRESHOLD)
+                    } else {
+                        None
+                    };
+                    if let Some(client) = ready_client {
+                        dht_warmed_queried = true;
+                        let shared_dht = Arc::clone(&shared);
+                        let event_dht = event_tx.clone();
+                        tokio::spawn(async move {
+                            log_event(
+                                &event_dht,
+                                info_hash,
+                                "[dht] querying DHT for peers".to_owned(),
+                            );
+                            let res = client.get_peers_with_tokens(info_hash).await;
+                            let mut fed = 0usize;
+                            {
+                                let mut st = lock_state(&shared_dht);
+                                st.last_dht_query = Some(Instant::now());
+                                for p in res.peers {
+                                    if !st.peers.contains_key(&p) && !st.is_on_bad_peer_cooldown(&p) {
+                                        let _ = st.peer_feed_tx.send(p);
+                                        fed += 1;
+                                    }
+                                }
+                            }
+                            if fed > 0 {
+                                log_event(
+                                    &event_dht,
+                                    info_hash,
+                                    format!("[dht] dialing {fed} peer(s) from DHT get_peers"),
+                                );
+                            }
+                        });
+                    }
+                }
+                _ = async {
+                    if let Some(dl) = zero_peer_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    }
+                }, if !is_complete && zero_peer_deadline.is_some() => {
+                    zero_peer_deadline = None;
+                    zero_peer_backoff_secs = (zero_peer_backoff_secs * 2).min(30);
+                    let (downloaded, uploaded, tiers_bg, feed_tx_bg) = {
                         let st = lock_state(&shared);
-                        (st.uploaded_bytes, st.meta.tracker_tiers())
+                        (
+                            st.downloaded_bytes,
+                            st.uploaded_bytes,
+                            st.meta.tracker_tiers(),
+                            st.peer_feed_tx.clone(),
+                        )
+                    };
+                    if !tiers_bg.is_empty() {
+                        let left = total_len.saturating_sub(downloaded);
+                        let shared_bg = Arc::clone(&shared);
+                        let settings_bg = Arc::clone(&settings);
+                        let event_bg = event_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = announce_event_to_trackers(
+                                &tiers_bg,
+                                info_hash,
+                                peer_id,
+                                listen_port,
+                                uploaded,
+                                downloaded,
+                                left,
+                                None,
+                                &settings_bg,
+                                Some(&feed_tx_bg),
+                                Some(&shared_bg),
+                                &event_bg,
+                            )
+                            .await;
+                        });
+                    }
+                    if is_dht_enabled_for_torrent(&shared) {
+                        if let Some(client) = lock_dht(&dht).clone() {
+                            let shared_dht = Arc::clone(&shared);
+                            let event_dht = event_tx.clone();
+                            tokio::spawn(async move {
+                                log_event(
+                                    &event_dht,
+                                    info_hash,
+                                    "[dht] querying DHT for peers".to_owned(),
+                                );
+                                let res = client.get_peers_with_tokens(info_hash).await;
+                                let mut fed = 0usize;
+                                {
+                                    let mut st = lock_state(&shared_dht);
+                                    st.last_dht_query = Some(Instant::now());
+                                    for p in res.peers {
+                                        if !st.peers.contains_key(&p)
+                                            && !st.is_on_bad_peer_cooldown(&p)
+                                        {
+                                            let _ = st.peer_feed_tx.send(p);
+                                            fed += 1;
+                                        }
+                                    }
+                                }
+                                if fed > 0 {
+                                    log_event(
+                                        &event_dht,
+                                        info_hash,
+                                        format!("[dht] dialing {fed} peer(s) from DHT get_peers"),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                }
+                _ = reannounce_tick.tick(), if completed_announced => {
+                    let (uploaded, tiers_bg, feed_tx_bg) = {
+                        let st = lock_state(&shared);
+                        (
+                            st.uploaded_bytes,
+                            st.meta.tracker_tiers(),
+                            st.peer_feed_tx.clone(),
+                        )
                     };
                     let shared_bg = Arc::clone(&shared);
                     let settings_bg = Arc::clone(&settings);
                     let event_bg = event_tx.clone();
                     tokio::spawn(async move {
-                        let new_peers = announce_event_to_trackers(
+                        let _ = announce_event_to_trackers(
                             &tiers_bg,
                             info_hash,
                             peer_id,
@@ -4369,26 +5447,11 @@ fn spawn_torrent_worker(
                             0,
                             None,
                             &settings_bg,
+                            Some(&feed_tx_bg),
+                            Some(&shared_bg),
                             &event_bg,
                         )
                         .await;
-                        let mut fed = 0usize;
-                        {
-                            let st = lock_state(&shared_bg);
-                            for p in new_peers {
-                                if !st.peers.contains_key(&p) && !st.is_on_seeder_cooldown(&p) {
-                                    let _ = st.peer_feed_tx.send(p);
-                                    fed += 1;
-                                }
-                            }
-                        }
-                        if fed > 0 {
-                            log_event(
-                                &event_bg,
-                                info_hash,
-                                format!("[seed] queued {fed} new peer(s) from tracker"),
-                            );
-                        }
                     });
                 }
             }
@@ -4431,7 +5494,7 @@ fn spawn_single_tracker_announce(
     }
 
     let shared = entry.shared.as_ref()?.clone();
-    let (downloaded, uploaded, left) = {
+    let (downloaded, uploaded, left, tracker_sem) = {
         let mut st = lock_state(&shared);
         if let Some(tr) = st.trackers.iter_mut().find(|t| t.url == url) {
             tr.announcing = true;
@@ -4444,12 +5507,17 @@ fn spawn_single_tracker_announce(
         } else {
             total.saturating_sub(st.downloaded_bytes)
         };
-        (st.downloaded_bytes, st.uploaded_bytes, left)
+        (
+            st.downloaded_bytes,
+            st.uploaded_bytes,
+            left,
+            Arc::clone(&st.tracker_sem),
+        )
     };
     let req = AnnounceRequest {
         info_hash,
         peer_id,
-        port: listen_port,
+        port: if listen_port == 0 { 6881 } else { listen_port },
         uploaded,
         downloaded,
         left,
@@ -4465,7 +5533,11 @@ fn spawn_single_tracker_announce(
             info_hash,
             format!("[tracker] announcing to {url_task}"),
         );
-        match announce(&url_task, &req).await {
+        let _permit = tracker_sem.acquire_owned().await;
+        let ann_res = timeout(TRACKER_ANNOUNCE_HARD_TIMEOUT, announce(&url_task, &req))
+            .await
+            .unwrap_or(Err(bt_net::TrackerError::Timeout));
+        match ann_res {
             Ok(resp) => {
                 let seeds = resp.complete.unwrap_or(0) as usize;
                 let peers = resp.peers.len();
@@ -4564,13 +5636,15 @@ async fn announce_event_to_trackers(
     left: u64,
     event: Option<AnnounceEvent>,
     settings: &SharedSettings,
+    peer_feed_tx: Option<&broadcast::Sender<SocketAddr>>,
+    tracker_state: Option<&Arc<Mutex<SharedDownloadState>>>,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Vec<SocketAddr> {
     let udp_ok = udp_trackers_enabled(settings);
     let req = AnnounceRequest {
         info_hash,
         peer_id,
-        port,
+        port: if port == 0 { 6881 } else { port },
         uploaded,
         downloaded,
         left,
@@ -4578,16 +5652,36 @@ async fn announce_event_to_trackers(
         event,
     };
     let ev_label = event.map_or("periodic", |e| e.as_str());
+    let tracker_sem = tracker_state.map(|s| Arc::clone(&lock_state(s).tracker_sem));
     let mut join_set = JoinSet::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
     for tier in tiers {
-        for url in tier {
-            if is_udp_tracker_url(url) && !udp_ok {
+        for raw_url in tier {
+            let url_owned = normalize_tracker_url(raw_url);
+            if url_owned.is_empty() || !seen_urls.insert(url_owned.clone()) {
                 continue;
             }
-            let url_owned = url.clone();
+            if is_udp_tracker_url(&url_owned) && !udp_ok {
+                continue;
+            }
+            if event.is_none()
+                && tracker_state.is_some_and(|s| lock_state(s).is_tracker_backed_off(&url_owned))
+            {
+                continue;
+            }
             let req_clone = req.clone();
+            let sem_clone = tracker_sem.clone();
             join_set.spawn(async move {
-                let res = announce(&url_owned, &req_clone).await;
+                let _permit = match sem_clone {
+                    Some(sem) => sem.acquire_owned().await.ok(),
+                    None => None,
+                };
+                let res = timeout(
+                    TRACKER_ANNOUNCE_HARD_TIMEOUT,
+                    announce(&url_owned, &req_clone),
+                )
+                .await
+                .unwrap_or(Err(bt_net::TrackerError::Timeout));
                 (url_owned, res)
             });
         }
@@ -4601,6 +5695,9 @@ async fn announce_event_to_trackers(
         };
         match result {
             Ok(resp) => {
+                if let Some(s) = tracker_state {
+                    lock_state(s).record_tracker_success(&url);
+                }
                 log_event(
                     event_tx,
                     info_hash,
@@ -4613,15 +5710,30 @@ async fn announce_event_to_trackers(
                 for peer in resp.peers {
                     if seen.insert(peer) {
                         aggregated.push(peer);
+                        if let Some(tx) = peer_feed_tx {
+                            let _ = tx.send(peer);
+                        }
                     }
                 }
             }
             Err(err) => {
-                log_event(
-                    event_tx,
-                    info_hash,
-                    format!("[tracker] {url} ({ev_label}) failed: {err}"),
-                );
+                let err_str = err.to_string();
+                let (should_log, entered_backoff) = match tracker_state {
+                    Some(s) => lock_state(s).record_tracker_failure(&url, &err_str),
+                    None => (true, false),
+                };
+                if should_log {
+                    let suffix = if entered_backoff {
+                        " (backing off 30m)"
+                    } else {
+                        ""
+                    };
+                    log_event(
+                        event_tx,
+                        info_hash,
+                        format!("[tracker] {url} ({ev_label}) failed: {err_str}{suffix}"),
+                    );
+                }
             }
         }
     }
@@ -4635,6 +5747,7 @@ async fn run_peer_session(
     peer_id: PeerId,
     run_gen: u64,
     mut cancel_rx: watch::Receiver<bool>,
+    dial_sem: Arc<Semaphore>,
     shared: Arc<Mutex<SharedDownloadState>>,
     banned: BannedIps,
     settings: SharedSettings,
@@ -4644,9 +5757,18 @@ async fn run_peer_session(
     if *cancel_rx.borrow() || lock_banned(&banned).contains(&addr.ip()) {
         return Ok(());
     }
-    let mut conn = tokio::select! {
-        _ = cancel_rx.changed() => return Ok(()),
-        res = PeerConnection::connect(addr, info_hash, peer_id) => res?,
+    let mut conn = {
+        let _dial_permit = tokio::select! {
+            _ = cancel_rx.changed() => return Ok(()),
+            res = dial_sem.acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => return Ok(()),
+            },
+        };
+        tokio::select! {
+            _ = cancel_rx.changed() => return Ok(()),
+            res = PeerConnection::connect(addr, info_hash, peer_id) => res?,
+        }
     };
     if *cancel_rx.borrow() {
         return Ok(());
@@ -4662,7 +5784,7 @@ async fn run_peer_session(
         info_hash,
         format!("[peer] connected to {addr} ({country} / {client_name})"),
     );
-    let (num_pieces, our_bf_bytes, has_any, mut have_rx, cur_status, mut choke_rx) = {
+    let (num_pieces, our_bf_bytes, has_any, mut have_rx, mut priority_rx, cur_status, mut choke_rx) = {
         let mut st = lock_state(&shared);
         if st.run_generation != run_gen || st.is_stopped_or_paused() {
             return Ok(());
@@ -4684,6 +5806,7 @@ async fn run_peer_session(
             st.our_bitfield.as_bytes().to_vec(),
             st.our_bitfield.count_ones() > 0,
             st.have_tx.subscribe(),
+            st.priority_tx.subscribe(),
             st.status,
             choke_rx,
         )
@@ -4711,6 +5834,8 @@ async fn run_peer_session(
     let mut interested_sent = false;
     let mut interested_since: Option<Instant> = None;
     let mut logged_seeding_leecher = false;
+    let mut failed_pieces_on_peer: HashSet<usize> = HashSet::new();
+    let mut peer_hash_failures: u32 = 0;
     let mut last_sent = Instant::now();
     let mut remote_ut_pex_id: Option<u8> = None;
     let mut remote_ut_metadata_id: Option<u8> = None;
@@ -4732,6 +5857,21 @@ async fn run_peer_session(
             last_sent = Instant::now();
         }
 
+        // Periodically send BEP 11 ut_pex updates (at most once every 60s) during both Downloading and Seeding.
+        if maybe_send_pex_update(
+            &mut conn,
+            addr,
+            remote_ut_pex_id,
+            &mut last_pex_sent,
+            &mut known_pex_peers,
+            &shared,
+            &settings,
+        )
+        .await?
+        {
+            last_sent = Instant::now();
+        }
+
         let we_are_complete = lock_state(&shared).is_wanted_complete();
         if we_are_complete {
             // Transition this outgoing connection cleanly into persistent seeding mode!
@@ -4744,6 +5884,9 @@ async fn run_peer_session(
             let msg = tokio::select! {
                 _ = cancel_rx.changed() => {
                     break;
+                }
+                Ok(()) = priority_rx.changed() => {
+                    continue;
                 }
                 have_res = have_rx.recv() => {
                     if let Ok(done_piece) = have_res {
@@ -4911,22 +6054,39 @@ async fn run_peer_session(
         if !interested_sent {
             let interesting = {
                 let st = lock_state(&shared);
-                st.our_bitfield
-                    .has_interesting_pieces_in(&peer_state.bitfield)
-                    || peer_state.bitfield.count_ones() == 0
+                let has_wanted = (0..num_pieces).any(|i| {
+                    st.wanted_pieces.has_piece(i)
+                        && !st.our_bitfield.has_piece(i)
+                        && peer_state.bitfield.has_piece(i)
+                });
+                has_wanted || peer_state.bitfield.count_ones() == 0
             };
             if interesting {
                 peer_state.am_interested = true;
                 conn.send(&PeerMessage::Interested).await?;
+                last_sent = Instant::now();
                 interested_sent = true;
                 interested_since = Some(Instant::now());
             }
         }
 
-        // Rotate out peers that keep us choked while Downloading so slots stay open for seeders.
+        // Rotate out peers that keep us choked while Downloading only when other peers are
+        // waiting in peer_pool and we have enough connected peers (never drop the sole reachable
+        // seeder before its 10s BEP 3 rechoke tick can unchoke us).
         if peer_state.peer_choking {
             if let Some(since) = interested_since {
-                if since.elapsed() > CHOKE_ROTATE_TIMEOUT {
+                let rotate_after = {
+                    let mut st = lock_state(&shared);
+                    let now_ms = st.now_ms();
+                    if !st.has_waiting_peers || st.peers.len() < 4 {
+                        None
+                    } else if st.down_speed.rate_bps(now_ms) == 0 {
+                        Some(FAST_CHOKE_ROTATE_TIMEOUT)
+                    } else {
+                        Some(CHOKE_ROTATE_TIMEOUT)
+                    }
+                };
+                if rotate_after.is_some_and(|limit| since.elapsed() > limit) {
                     break;
                 }
             }
@@ -4937,18 +6097,33 @@ async fn run_peer_session(
         if peer_state.can_request() {
             let next_piece = {
                 let mut st = lock_state(&shared);
-                let eff_have = st.effective_have_bitfield();
+                let mut candidate_bf = peer_state.bitfield.clone();
+                for &bad_idx in &failed_pieces_on_peer {
+                    candidate_bf.clear_piece(bad_idx);
+                }
                 let picked = if st.sequential_download {
-                    PiecePicker::select_sequential(&eff_have, &peer_state.bitfield, &st.in_flight)
+                    PiecePicker::select_sequential_prioritized(
+                        &st.our_bitfield,
+                        &candidate_bf,
+                        &st.in_flight,
+                        &st.piece_priorities,
+                    )
                 } else {
-                    PiecePicker::select_rarest_first(
-                        &eff_have,
-                        &peer_state.bitfield,
+                    PiecePicker::select_rarest_first_prioritized(
+                        &st.our_bitfield,
+                        &candidate_bf,
                         &st.in_flight,
                         &st.availability,
+                        &st.piece_priorities,
                     )
                 }
-                .or_else(|| PiecePicker::select_endgame(&eff_have, &peer_state.bitfield));
+                .or_else(|| {
+                    PiecePicker::select_endgame_prioritized(
+                        &st.our_bitfield,
+                        &candidate_bf,
+                        &st.piece_priorities,
+                    )
+                });
                 if let Some(idx) = picked {
                     st.in_flight.set_piece(idx as usize);
                 }
@@ -5190,7 +6365,7 @@ async fn run_peer_session(
                                 st.our_bitfield.set_piece(piece_idx as usize);
                                 st.downloaded_bytes += piece_buf.len() as u64;
                                 let _ = st.have_tx.send(piece_idx);
-                                Some(if st.our_bitfield.is_complete() {
+                                Some(if st.is_wanted_complete() {
                                     st.down_speed.reset();
                                     TorrentStatus::Seeding
                                 } else {
@@ -5219,13 +6394,36 @@ async fn run_peer_session(
                                 piece_index: piece_idx,
                             });
                         } else if let Err(err) = res {
+                            let is_hash_mismatch =
+                                matches!(err, bt_storage::StorageError::HashMismatch { .. });
                             let _ = event_tx.send(EngineEvent::Error {
                                 info_hash: Some(info_hash),
-                                message: err.to_string(),
+                                message: format!("{err} (from {addr})"),
                             });
+                            if is_hash_mismatch {
+                                // Purge corrupt piece buffer so stale bytes cannot contaminate retries.
+                                piece_buf.clear();
+                                block_received.clear();
+                                failed_pieces_on_peer.insert(piece_idx as usize);
+                                peer_hash_failures += 1;
+                                if peer_hash_failures >= 3 {
+                                    let cooldown = lock_state(&shared).mark_bad_peer_cooldown(addr);
+                                    log_event(
+                                        &event_tx,
+                                        info_hash,
+                                        format!(
+                                            "[peer] disconnecting {addr} after {peer_hash_failures} corrupt pieces ({}s cooldown)",
+                                            cooldown.as_secs()
+                                        ),
+                                    );
+                                    break;
+                                }
+                            }
                         }
                     }
                 } else {
+                    piece_buf.clear();
+                    block_received.clear();
                     lock_state(&shared)
                         .in_flight
                         .clear_piece(piece_idx as usize);
@@ -5240,6 +6438,9 @@ async fn run_peer_session(
         let msg = tokio::select! {
             _ = cancel_rx.changed() => {
                 break;
+            }
+            Ok(()) = priority_rx.changed() => {
+                continue;
             }
             Ok(()) = choke_rx.changed() => {
                 if sync_choke_state(&mut conn, &mut peer_state, &mut choke_rx).await? {
@@ -5333,7 +6534,35 @@ async fn run_peer_session(
                     addr, info_hash, &payload, &shared, &banned, &settings, &event_tx,
                 );
             }
-            other => update_peer_and_availability(addr, &mut peer_state, &other, &shared),
+            other => {
+                update_peer_and_availability(addr, &mut peer_state, &other, &shared);
+                if matches!(other, PeerMessage::Bitfield(_)) {
+                    let drop_no_wanted = {
+                        let st = lock_state(&shared);
+                        let is_partial = st.piece_priorities.contains(&FilePriority::Skip);
+                        if is_partial {
+                            !(0..num_pieces).any(|i| {
+                                st.piece_priorities
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(FilePriority::Normal)
+                                    .is_wanted()
+                                    && peer_state.bitfield.has_piece(i)
+                            })
+                        } else {
+                            false
+                        }
+                    };
+                    if drop_no_wanted {
+                        log_event(
+                            &event_tx,
+                            info_hash,
+                            format!("[peer] dropping {addr} (no wanted pieces)"),
+                        );
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -5346,7 +6575,7 @@ async fn run_peer_session(
         st.choker.unregister_peer(addr, seeding, slots);
         if st.run_generation != run_gen || st.is_stopped_or_paused() {
             None
-        } else if st.our_bitfield.is_complete() {
+        } else if st.is_wanted_complete() {
             Some(TorrentStatus::Seeding)
         } else {
             Some(TorrentStatus::Downloading)
@@ -5378,6 +6607,18 @@ fn lock_banned(banned: &BannedIps) -> std::sync::MutexGuard<'_, HashSet<IpAddr>>
     banned
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_dead_trackers(
+    dead: &SharedDeadTrackers,
+) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+    dead.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn lock_settings(settings: &SharedSettings) -> std::sync::MutexGuard<'_, EngineSettings> {
@@ -5696,6 +6937,8 @@ mod tests {
             0,
             None,
             &settings,
+            None,
+            None,
             &event_tx,
         )
         .await;
@@ -5711,6 +6954,91 @@ mod tests {
         assert!(peers.contains(&SocketAddr::V4(p1)));
         assert!(peers.contains(&SocketAddr::V4(p_shared)));
         assert!(peers.contains(&SocketAddr::V4(p2)));
+    }
+
+    #[tokio::test]
+    async fn announce_streams_fast_tracker_peers_without_waiting_for_slow_tracker() {
+        use std::collections::BTreeMap;
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_delayed_tracker(
+            peers: Vec<SocketAddrV4>,
+            delay: Duration,
+        ) -> (String, JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut compact = Vec::with_capacity(peers.len() * 6);
+                for p in peers {
+                    compact.extend_from_slice(&p.ip().octets());
+                    compact.extend_from_slice(&p.port().to_be_bytes());
+                }
+                let mut d = BTreeMap::new();
+                d.insert(b"interval".to_vec(), BencodeValue::Int(600));
+                d.insert(b"complete".to_vec(), BencodeValue::Int(2));
+                d.insert(b"peers".to_vec(), BencodeValue::Bytes(compact));
+                let body = BencodeValue::Dict(d).encode();
+                let hdr = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+            (format!("http://{addr}/announce"), handle)
+        }
+
+        let fast_peer = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 1), 6881);
+        let slow_peer = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 2), 6882);
+
+        let (fast_url, t_fast) = spawn_delayed_tracker(vec![fast_peer], Duration::ZERO).await;
+        let (slow_url, t_slow) =
+            spawn_delayed_tracker(vec![slow_peer], Duration::from_secs(2)).await;
+
+        let settings: SharedSettings = Arc::new(Mutex::new(EngineSettings::default()));
+        let (event_tx, _) = broadcast::channel(16);
+        let (peer_feed_tx, mut peer_feed_rx) = broadcast::channel(16);
+        let tiers = vec![vec![fast_url, slow_url]];
+
+        let started = Instant::now();
+        let announce_task = tokio::spawn(async move {
+            announce_event_to_trackers(
+                &tiers,
+                InfoHash::new([0x44; 20]),
+                *b"-PC0100-TESTSTR00001",
+                6881,
+                0,
+                0,
+                0,
+                None,
+                &settings,
+                Some(&peer_feed_tx),
+                None,
+                &event_tx,
+            )
+            .await
+        });
+
+        let first_peer = timeout(Duration::from_millis(250), peer_feed_rx.recv())
+            .await
+            .expect("fast tracker peer must stream to peer_feed_tx within < 250ms")
+            .unwrap();
+        assert_eq!(first_peer, SocketAddr::V4(fast_peer));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "fast tracker peer arrived too late: {:?}",
+            started.elapsed()
+        );
+
+        announce_task.abort();
+        t_fast.abort();
+        t_slow.abort();
     }
 
     #[tokio::test]
@@ -5974,7 +7302,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Verify the manually added tracker was persisted in session.bencode.
-        let saved = load_session(&session_path);
+        let saved = crate::session::load_session(&session_path);
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].custom_trackers, vec![tracker_url]);
 
@@ -6333,6 +7661,1121 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn remove_torrent_with_files_false_keeps_files_on_disk() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("peercraft-rm-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let payload = vec![0x42u8; 2048];
+        let target_file = tmp_dir.join("keep_me.bin");
+        fs::write(&target_file, &payload).unwrap();
+
+        let piece_hash = bt_core::sha1(&payload);
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"keep_me.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(piece_hash.to_vec()));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: tmp_dir.clone(),
+                    start_torrent: false,
+                    skip_hash_check: true,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !engine
+            .current_snapshot()
+            .torrents
+            .iter()
+            .any(|t| t.info_hash == info_hash)
+        {
+            assert!(Instant::now() < deadline, "torrent was not added");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        engine
+            .remove_torrent_with_files(info_hash, false)
+            .await
+            .unwrap();
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while engine
+            .current_snapshot()
+            .torrents
+            .iter()
+            .any(|t| t.info_hash == info_hash)
+        {
+            assert!(Instant::now() < deadline2, "torrent was not removed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            target_file.exists(),
+            "delete_files: false must keep downloaded files on disk"
+        );
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn remove_torrent_with_files_true_deletes_only_target_and_preserves_siblings() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("peercraft-rm-delete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Sibling file in save_dir that must NEVER be touched.
+        let sibling_file = tmp_dir.join("unrelated_sibling.txt");
+        fs::write(&sibling_file, b"keep this").unwrap();
+
+        // 1. Single-file torrent target
+        let single_payload = vec![0x11u8; 1024];
+        let single_path = tmp_dir.join("single_target.bin");
+        fs::write(&single_path, &single_payload).unwrap();
+        let mut s_info = std::collections::BTreeMap::new();
+        s_info.insert(
+            b"length".to_vec(),
+            BencodeValue::Int(single_payload.len() as i64),
+        );
+        s_info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"single_target.bin".to_vec()),
+        );
+        s_info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        s_info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&single_payload).to_vec()),
+        );
+        let mut s_root = std::collections::BTreeMap::new();
+        s_root.insert(b"info".to_vec(), BencodeValue::Dict(s_info));
+        let s_meta = Metainfo::from_bytes(&BencodeValue::Dict(s_root).encode()).unwrap();
+        let s_hash = s_meta.info_hash;
+
+        // 2. Multi-file torrent target folder
+        let multi_dir = tmp_dir.join("multi_bundle");
+        fs::create_dir_all(multi_dir.join("sub")).unwrap();
+        let f1 = vec![0x22u8; 512];
+        let f2 = vec![0x33u8; 512];
+        fs::write(multi_dir.join("a.bin"), &f1).unwrap();
+        fs::write(multi_dir.join("sub").join("b.bin"), &f2).unwrap();
+        let mut combined = f1.clone();
+        combined.extend_from_slice(&f2);
+
+        let mut file_a = std::collections::BTreeMap::new();
+        file_a.insert(b"length".to_vec(), BencodeValue::Int(f1.len() as i64));
+        file_a.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"a.bin".to_vec())]),
+        );
+        let mut file_b = std::collections::BTreeMap::new();
+        file_b.insert(b"length".to_vec(), BencodeValue::Int(f2.len() as i64));
+        file_b.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Bytes(b"sub".to_vec()),
+                BencodeValue::Bytes(b"b.bin".to_vec()),
+            ]),
+        );
+        let mut m_info = std::collections::BTreeMap::new();
+        m_info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(file_a), BencodeValue::Dict(file_b)]),
+        );
+        m_info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"multi_bundle".to_vec()),
+        );
+        m_info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        m_info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&combined).to_vec()),
+        );
+        let mut m_root = std::collections::BTreeMap::new();
+        m_root.insert(b"info".to_vec(), BencodeValue::Dict(m_info));
+        let m_meta = Metainfo::from_bytes(&BencodeValue::Dict(m_root).encode()).unwrap();
+        let m_hash = m_meta.info_hash;
+
+        let engine = TorrentEngine::spawn(0);
+        for meta in [s_meta, m_meta] {
+            engine
+                .send(EngineCommand::AddResolvedTorrent {
+                    meta: Box::new(meta.clone()),
+                    info_bytes: meta.raw_info,
+                    options: AddTorrentOptions {
+                        download_dir: tmp_dir.clone(),
+                        start_torrent: false,
+                        skip_hash_check: true,
+                        ..AddTorrentOptions::default()
+                    },
+                })
+                .await
+                .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine.current_snapshot().torrents.len() < 2 {
+            assert!(Instant::now() < deadline, "torrents were not added");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        engine
+            .remove_torrent_with_files(s_hash, true)
+            .await
+            .unwrap();
+        engine
+            .remove_torrent_with_files(m_hash, true)
+            .await
+            .unwrap();
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while !engine.current_snapshot().torrents.is_empty() {
+            assert!(Instant::now() < deadline2, "torrents were not removed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            !single_path.exists(),
+            "single-file torrent target must be deleted"
+        );
+        assert!(
+            !multi_dir.exists(),
+            "multi-file torrent target folder must be deleted"
+        );
+        assert!(
+            sibling_file.exists(),
+            "unrelated sibling files in save_dir must remain untouched"
+        );
+        assert!(tmp_dir.exists(), "save_dir itself must never be deleted");
+
+        // Guard checks: unsafe names must be rejected and NotFound ignored.
+        assert!(remove_torrent_data_on_disk(&tmp_dir, "", true).is_err());
+        assert!(remove_torrent_data_on_disk(&tmp_dir, ".", true).is_err());
+        assert!(remove_torrent_data_on_disk(&tmp_dir, "..", true).is_err());
+        assert!(remove_torrent_data_on_disk(&tmp_dir, "nonexistent.bin", false).is_ok());
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn force_recheck_rehashes_disk_files_and_preserves_active_vs_stopped_state() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("peercraft-recheck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let payload = vec![0x5Au8; 32_768];
+        let mut pieces = Vec::new();
+        pieces.extend_from_slice(&bt_core::sha1(&payload[..16_384]));
+        pieces.extend_from_slice(&bt_core::sha1(&payload[16_384..]));
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"recheck_payload.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        // 1. Add torrent with skip_hash_check = true (0% verified) and Stop it.
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: tmp_dir.clone(),
+                    start_torrent: true,
+                    skip_hash_check: true,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !engine
+            .current_snapshot()
+            .torrents
+            .iter()
+            .any(|t| t.info_hash == info_hash)
+        {
+            assert!(Instant::now() < deadline, "torrent not added");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Write valid payload to disk after adding, then Stop the torrent.
+        fs::write(tmp_dir.join("recheck_payload.bin"), &payload).unwrap();
+        engine.send(EngineCommand::Stop(info_hash)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine
+            .current_snapshot()
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == info_hash)
+            .map(|t| t.status)
+            != Some(TorrentStatus::Stopped)
+        {
+            assert!(Instant::now() < deadline, "torrent did not stop");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. ForceRecheck while Stopped -> must re-hash to 100% AND remain Stopped!
+        engine
+            .send(EngineCommand::ForceRecheck(info_hash))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Stopped && t.completed_pieces == 2 {
+                    assert!((t.progress - 1.0).abs() < 1e-6);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ForceRecheck while Stopped did not verify 100% and return to Stopped"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 3. Resume (now Seeding), then ForceRecheck while active -> must re-hash to 100% and return to Seeding!
+        engine.send(EngineCommand::Resume(info_hash)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while engine
+            .current_snapshot()
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == info_hash)
+            .map(|t| t.status)
+            != Some(TorrentStatus::Seeding)
+        {
+            assert!(Instant::now() < deadline, "torrent did not enter Seeding");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        engine
+            .send(EngineCommand::ForceRecheck(info_hash))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Seeding && t.completed_pieces == 2 {
+                    assert!((t.progress - 1.0).abs() < 1e-6);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ForceRecheck while active did not verify 100% and return to Seeding"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn set_location_switches_save_dir_and_rechecks_to_100_percent() {
+        let base_dir =
+            std::env::temp_dir().join(format!("peercraft-setloc-{}", std::process::id()));
+        let dir_a = base_dir.join("dir_a");
+        let dir_b = base_dir.join("dir_b");
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let payload = vec![0x77u8; 20_000];
+        let mut pieces = Vec::new();
+        pieces.extend_from_slice(&bt_core::sha1(&payload[..16_384]));
+        pieces.extend_from_slice(&bt_core::sha1(&payload[16_384..]));
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"moved_file.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        // Place payload ONLY in dir_b; initially add torrent pointing at empty dir_a.
+        fs::write(dir_b.join("moved_file.bin"), &payload).unwrap();
+
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: dir_a.clone(),
+                    start_torrent: true,
+                    skip_hash_check: true,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !engine
+            .current_snapshot()
+            .torrents
+            .iter()
+            .any(|t| t.info_hash == info_hash)
+        {
+            assert!(Instant::now() < deadline, "torrent not added");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Switch location to dir_b -> must update save_dir and auto-recheck to 100% Seeding!
+        engine
+            .send(EngineCommand::SetLocation {
+                info_hash,
+                new_save_dir: dir_b.clone(),
+            })
+            .await
+            .unwrap();
+
+        let canonical_b = canonicalize_dir(&dir_b);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Seeding
+                    && t.completed_pieces == 2
+                    && t.save_dir == canonical_b
+                {
+                    assert!((t.progress - 1.0).abs() < 1e-6);
+                    assert_eq!(t.save_path, canonical_b.join("moved_file.bin"));
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "SetLocation did not update save_dir and recheck to 100% Seeding"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn set_location_moves_existing_seeding_files_to_new_folder() {
+        let base_dir =
+            std::env::temp_dir().join(format!("peercraft-moveloc-{}", std::process::id()));
+        let dir_a = base_dir.join("dir_a");
+        let dir_b = base_dir.join("dir_b");
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        // Multi-file torrent already 100% present in dir_a.
+        let bundle_a = dir_a.join("my_ebook");
+        fs::create_dir_all(&bundle_a).unwrap();
+        let f1 = vec![0x31u8; 8_192];
+        let f2 = vec![0x32u8; 8_192];
+        fs::write(bundle_a.join("book.pdf"), &f1).unwrap();
+        fs::write(bundle_a.join("notes.txt"), &f2).unwrap();
+        let mut combined = f1.clone();
+        combined.extend_from_slice(&f2);
+
+        let mut file_a = std::collections::BTreeMap::new();
+        file_a.insert(b"length".to_vec(), BencodeValue::Int(f1.len() as i64));
+        file_a.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"book.pdf".to_vec())]),
+        );
+        let mut file_b = std::collections::BTreeMap::new();
+        file_b.insert(b"length".to_vec(), BencodeValue::Int(f2.len() as i64));
+        file_b.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"notes.txt".to_vec())]),
+        );
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(file_a), BencodeValue::Dict(file_b)]),
+        );
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"my_ebook".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&combined).to_vec()),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: dir_a.clone(),
+                    start_torrent: true,
+                    skip_hash_check: false,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        // Wait until torrent reaches 100% Seeding in dir_a.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Seeding && t.completed_pieces == 1 {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "torrent did not reach Seeding in dir_a"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Move Location to dir_b -> must move my_ebook folder on disk and remain 100% Seeding!
+        engine
+            .send(EngineCommand::SetLocation {
+                info_hash,
+                new_save_dir: dir_b.clone(),
+            })
+            .await
+            .unwrap();
+
+        let canonical_b = canonicalize_dir(&dir_b);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Seeding
+                    && t.completed_pieces == 1
+                    && t.save_dir == canonical_b
+                {
+                    assert!((t.progress - 1.0).abs() < 1e-6);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Move Location did not move files and return to 100% Seeding"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(
+            !bundle_a.exists(),
+            "old folder in dir_a should have been moved away"
+        );
+        assert!(
+            dir_b.join("my_ebook").join("book.pdf").exists(),
+            "moved files should exist in dir_b"
+        );
+        assert!(
+            dir_b.join("my_ebook").join("notes.txt").exists(),
+            "moved files should exist in dir_b"
+        );
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn skipping_file_enters_partial_seeding_and_unskipping_resumes_downloading() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("peercraft-partial-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 2-file torrent, each file is exactly 1 piece (16 KiB):
+        // - file 0 (piece 0): present on disk
+        // - file 1 (piece 1): missing on disk
+        let bundle = tmp_dir.join("partial_bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let f0 = vec![0xAAu8; 16_384];
+        let f1 = vec![0xBBu8; 16_384];
+        fs::write(bundle.join("wanted.bin"), &f0).unwrap();
+
+        let mut pieces = Vec::new();
+        pieces.extend_from_slice(&bt_core::sha1(&f0));
+        pieces.extend_from_slice(&bt_core::sha1(&f1));
+
+        let mut file_0 = std::collections::BTreeMap::new();
+        file_0.insert(b"length".to_vec(), BencodeValue::Int(f0.len() as i64));
+        file_0.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"wanted.bin".to_vec())]),
+        );
+        let mut file_1 = std::collections::BTreeMap::new();
+        file_1.insert(b"length".to_vec(), BencodeValue::Int(f1.len() as i64));
+        file_1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"skipped.bin".to_vec())]),
+        );
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(file_0), BencodeValue::Dict(file_1)]),
+        );
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"partial_bundle".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: tmp_dir.clone(),
+                    start_torrent: true,
+                    skip_hash_check: false,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        // Initially both files are wanted -> piece 0 verified, piece 1 missing -> Downloading at 50%.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Downloading && t.completed_pieces == 1 {
+                    assert!((t.progress - 0.5).abs() < 1e-4);
+                    assert_eq!(t.files[0].priority, FilePriority::Normal);
+                    assert_eq!(t.files[1].priority, FilePriority::Normal);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected Downloading with 1/2 pieces verified"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Skip file 1 -> all wanted pieces (piece 0) are verified -> transitions to Seeding (100%)!
+        engine
+            .send(EngineCommand::SetFilePriorities {
+                info_hash,
+                updates: vec![(1, FilePriority::Skip)],
+            })
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Seeding {
+                    assert!((t.progress - 1.0).abs() < 1e-4);
+                    assert_eq!(t.files[1].priority, FilePriority::Skip);
+                    assert!(!t.files[1].selected);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "skipping missing file must transition torrent to Seeding (partial seed)"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Unskip file 1 (set to High) -> newly wanted piece 1 is missing -> transitions back to Downloading!
+        engine
+            .send(EngineCommand::SetFilePriorities {
+                info_hash,
+                updates: vec![(1, FilePriority::High)],
+            })
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.status == TorrentStatus::Downloading {
+                    assert!((t.progress - 0.5).abs() < 1e-4);
+                    assert_eq!(t.files[1].priority, FilePriority::High);
+                    assert!(t.files[1].selected);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unskipping missing file must transition Seeding -> Downloading"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn high_priority_on_unavailable_file_continues_downloading_normal_pieces_and_wakes_peers()
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let piece_len = 16_384usize;
+        let p0 = vec![0xA1u8; piece_len];
+        let p1 = vec![0xB2u8; piece_len];
+        let p2 = vec![0xC3u8; piece_len];
+        let mut pieces = Vec::new();
+        pieces.extend_from_slice(&bt_core::sha1(&p0));
+        pieces.extend_from_slice(&bt_core::sha1(&p1));
+        pieces.extend_from_slice(&bt_core::sha1(&p2));
+
+        // Mock peer that ONLY holds pieces 0 and 1 (File 0 = Normal), NOT piece 2 (File 1 = High).
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+
+        // Mock HTTP tracker returning `peer_addr`.
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+        let tracker_url = format!("http://{tracker_addr}/announce");
+        let tracker_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf).await;
+                let mut compact = Vec::with_capacity(6);
+                let SocketAddr::V4(v4) = peer_addr else {
+                    unreachable!();
+                };
+                compact.extend_from_slice(&v4.ip().octets());
+                compact.extend_from_slice(&v4.port().to_be_bytes());
+                let mut d = std::collections::BTreeMap::new();
+                d.insert(b"interval".to_vec(), BencodeValue::Int(60));
+                d.insert(b"peers".to_vec(), BencodeValue::Bytes(compact));
+                let body = BencodeValue::Dict(d).encode();
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let mut file_0 = std::collections::BTreeMap::new();
+        file_0.insert(
+            b"length".to_vec(),
+            BencodeValue::Int((piece_len * 2) as i64),
+        );
+        file_0.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"normal.bin".to_vec())]),
+        );
+        let mut file_1 = std::collections::BTreeMap::new();
+        file_1.insert(b"length".to_vec(), BencodeValue::Int(piece_len as i64));
+        file_1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"high_unavailable.bin".to_vec())]),
+        );
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(file_0), BencodeValue::Dict(file_1)]),
+        );
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"prio_fallback_bundle".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(tracker_url.into_bytes()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let p0_peer = p0.clone();
+        let p1_peer = p1.clone();
+        let peer_task = tokio::spawn(async move {
+            let (stream, _) = peer_listener.accept().await.unwrap();
+            let mut conn = PeerConnection::accept(stream, info_hash, *b"-PC0001-NORMALONLY01")
+                .await
+                .unwrap();
+            // Advertise ONLY pieces 0 and 1 (not piece 2!).
+            let mut bf = Bitfield::new(3);
+            bf.set_piece(0);
+            bf.set_piece(1);
+            conn.send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            conn.send(&PeerMessage::Unchoke).await.unwrap();
+
+            let mut served = 0usize;
+            while served < 2 {
+                let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(4), conn.recv()).await
+                else {
+                    break;
+                };
+                if let PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } = msg
+                {
+                    let src = match index {
+                        0 => &p0_peer,
+                        1 => &p1_peer,
+                        _ => continue,
+                    };
+                    let start = begin as usize;
+                    let end = (start + length as usize).min(src.len());
+                    conn.send(&PeerMessage::Piece {
+                        index,
+                        begin,
+                        block: src[start..end].to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                    served += 1;
+                }
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft_prio_fallback_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: tmp_dir.clone(),
+                    start_torrent: true,
+                    skip_hash_check: true,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        // Immediately switch File 1 (piece 2, unavailable on peer) to High while File 0 stays Normal.
+        engine
+            .send(EngineCommand::SetFilePriorities {
+                info_hash,
+                updates: vec![(1, FilePriority::High)],
+            })
+            .await
+            .unwrap();
+
+        // Both Normal pieces (0 and 1) must still download and verify without stalling!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.pieces.has_piece(0) && t.pieces.has_piece(1) {
+                    assert_eq!(t.files[1].priority, FilePriority::High);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "setting unavailable file to High must not stall downloading Normal pieces from peer"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = peer_task.await;
+        tracker_task.abort();
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn bad_peer_cooldown_escalates_per_ip_on_repeat_offenses() {
+        let payload = vec![0x5Au8; 16_384];
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"badpeer.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+
+        let res = EngineResources {
+            global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(4)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
+            down_limiter: TokenBucketLimiter::new(0),
+            up_limiter: TokenBucketLimiter::new(0),
+        };
+        let shared = build_shared_state(
+            meta,
+            Path::new("/tmp"),
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            res,
+        );
+        let mut st = lock_state(&shared);
+        let addr_p1: SocketAddr = "198.51.100.7:51413".parse().unwrap();
+        let addr_p2: SocketAddr = "198.51.100.7:60000".parse().unwrap();
+        let other_ip: SocketAddr = "198.51.100.8:51413".parse().unwrap();
+
+        assert!(!st.is_on_bad_peer_cooldown(&addr_p1));
+        assert_eq!(st.mark_bad_peer_cooldown(addr_p1), Duration::from_secs(60));
+        assert!(st.is_on_bad_peer_cooldown(&addr_p1));
+        // Cooldown is tracked per IP, so another port on the same IP is also blocked.
+        assert!(st.is_on_bad_peer_cooldown(&addr_p2));
+        assert!(!st.is_on_bad_peer_cooldown(&other_ip));
+
+        // 2nd offense escalates to 5 minutes (300s).
+        assert_eq!(st.mark_bad_peer_cooldown(addr_p2), Duration::from_secs(300));
+        // 3rd offense escalates to 30 minutes (1800s).
+        assert_eq!(
+            st.mark_bad_peer_cooldown(addr_p1),
+            Duration::from_secs(1800)
+        );
+        // 4th+ offense stays capped at 30 minutes (1800s).
+        assert_eq!(
+            st.mark_bad_peer_cooldown(addr_p1),
+            Duration::from_secs(1800)
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_reannounce_and_resume_clear_tracker_backoff_for_immediate_retry() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+        let tracker_url = format!("http://{tracker_addr}/announce");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let tracker_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let hit_num = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut req_buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf).await;
+                if hit_num == 1 {
+                    // First attempt fails with HTTP 503 so the tracker records a failure & backoff.
+                    let resp = "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    // Subsequent attempts succeed with a valid compact response.
+                    let mut d = std::collections::BTreeMap::new();
+                    d.insert(b"interval".to_vec(), BencodeValue::Int(120));
+                    d.insert(b"complete".to_vec(), BencodeValue::Int(5));
+                    d.insert(b"peers".to_vec(), BencodeValue::Bytes(Vec::new()));
+                    let body = BencodeValue::Dict(d).encode();
+                    let resp = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                }
+            }
+        });
+
+        let payload = vec![0x7Eu8; 16_384];
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"backoff_reset.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(tracker_url.as_bytes().to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft_backoff_reset_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: tmp_dir.clone(),
+                    start_torrent: true,
+                    skip_hash_check: true,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        // Wait for initial announce (hit #1) to fail with HTTP 503 and enter transient backoff.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.trackers
+                    .first()
+                    .is_some_and(|tr| tr.is_error && tr.status.contains("503"))
+                {
+                    // Must preserve the actual failure message (never overwritten with "backed off").
+                    assert_ne!(t.trackers[0].status, "backed off");
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected initial announce to fail with 503"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Stop then Resume the torrent -> must clear transient backoff and re-announce immediately!
+        engine.send(EngineCommand::Stop(info_hash)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if snap
+                .torrents
+                .iter()
+                .any(|t| t.info_hash == info_hash && t.status == TorrentStatus::Stopped)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected Stopped");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        engine.send(EngineCommand::Resume(info_hash)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.trackers
+                    .first()
+                    .is_some_and(|tr| !tr.is_error && tr.status == "working")
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Resume must clear tracker backoff and re-announce immediately"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let hits_after_resume = hits.load(Ordering::SeqCst);
+        assert!(hits_after_resume >= 2);
+
+        // Force Reannounce (`AnnounceAllTrackers`) must also clear backoff and announce immediately.
+        engine
+            .send(EngineCommand::AnnounceAllTrackers(info_hash))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if hits.load(Ordering::SeqCst) > hits_after_resume {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Force Reannounce must trigger an immediate tracker announce"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        tracker_task.abort();
         engine.send(EngineCommand::Shutdown).await.unwrap();
         let _ = fs::remove_dir_all(&tmp_dir);
     }

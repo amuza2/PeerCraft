@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,10 @@ const UDP_ACTION_SCRAPE: u32 = 2;
 const UDP_ACTION_ERROR: u32 = 3;
 
 const TRACKER_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(1500);
+const UDP_PER_ADDR_TIMEOUT: Duration = Duration::from_millis(3500);
+const MAX_UDP_ADDRS: usize = 3;
+const FALLBACK_LISTEN_PORT: u16 = 6881;
 const MAX_HTTP_REDIRECTS: usize = 3;
 
 /// Tracker announce event (BEP 3 / BEP 15).
@@ -468,7 +473,63 @@ pub fn decode_udp_scrape_response(
     })
 }
 
-/// Performs a BEP 15 UDP tracker connect + scrape (action = 2) handshake.
+/// DNS lookup timeout for UDP tracker hostnames.
+pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
+
+async fn resolve_udp_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, TrackerError> {
+    let resolved = timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| TrackerError::Timeout)??;
+    let mut v4: Vec<SocketAddr> = Vec::new();
+    let mut v6: Vec<SocketAddr> = Vec::new();
+    for addr in resolved {
+        if addr.is_ipv4() {
+            if !v4.contains(&addr) {
+                v4.push(addr);
+            }
+        } else if !v6.contains(&addr) {
+            v6.push(addr);
+        }
+    }
+    v4.extend(v6);
+    if v4.is_empty() {
+        return Err(TrackerError::Io(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no resolved address for {host}:{port}"),
+        )));
+    }
+    v4.truncate(MAX_UDP_ADDRS);
+    Ok(v4)
+}
+
+async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket, TrackerError> {
+    let bind_addr = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind_addr).await?;
+    socket.connect(target).await?;
+    Ok(socket)
+}
+
+async fn udp_send_recv_with_retransmit(
+    socket: &UdpSocket,
+    req: &[u8],
+    resp_buf: &mut [u8],
+) -> Result<usize, TrackerError> {
+    socket.send(req).await?;
+    match timeout(UDP_RETRANSMIT_INTERVAL, socket.recv(resp_buf)).await {
+        Ok(res) => Ok(res?),
+        Err(_) => {
+            socket.send(req).await?;
+            Ok(socket.recv(resp_buf).await?)
+        }
+    }
+}
+
+/// Performs a BEP 15 UDP tracker connect + scrape (action = 2) handshake,
+/// trying up to 3 resolved IPv4-first addresses with 1.5s retransmission.
 pub async fn udp_scrape(
     tracker_url: &str,
     info_hash: InfoHash,
@@ -479,21 +540,26 @@ pub async fn udp_scrape(
     let authority = rest.split('/').next().unwrap_or(rest);
     let (host, port) = split_host_port(authority, 80)?;
 
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
-    socket.connect((host, port)).await?;
-
-    let (connection_id, tx_connect) = udp_connect(&socket).await?;
-    let tx_scrape = tx_connect.wrapping_add(1);
-    let req = encode_udp_scrape_request(connection_id, tx_scrape, info_hash);
-    timeout(TRACKER_TIMEOUT, socket.send(&req))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-
-    let mut resp = [0u8; 256];
-    let n = timeout(TRACKER_TIMEOUT, socket.recv(&mut resp))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-    decode_udp_scrape_response(&resp[..n], tx_scrape)
+    let addrs = resolve_udp_addrs(host, port).await?;
+    let mut last_err = TrackerError::Timeout;
+    for target in addrs {
+        let attempt = timeout(UDP_PER_ADDR_TIMEOUT, async {
+            let socket = bind_udp_for_target(target).await?;
+            let (connection_id, _tx_connect) = udp_connect(&socket).await?;
+            let tx_scrape = next_transaction_id();
+            let req = encode_udp_scrape_request(connection_id, tx_scrape, info_hash);
+            let mut resp = [0u8; 256];
+            let n = udp_send_recv_with_retransmit(&socket, &req, &mut resp).await?;
+            decode_udp_scrape_response(&resp[..n], tx_scrape)
+        })
+        .await;
+        match attempt {
+            Ok(Ok(scraped)) => return Ok(scraped),
+            Ok(Err(err)) => last_err = err,
+            Err(_) => last_err = TrackerError::Timeout,
+        }
+    }
+    Err(last_err)
 }
 
 /// Announces to an `http://`, `https://`, or `udp://` tracker URL.
@@ -589,62 +655,125 @@ async fn fetch_http_body(initial_url: &str) -> Result<Vec<u8>, TrackerError> {
     Err(TrackerError::HttpStatus(310))
 }
 
-async fn udp_connect(socket: &UdpSocket) -> Result<(u64, u32), TrackerError> {
-    let tx_connect = next_transaction_id();
-    let mut connect_req = [0u8; 16];
-    connect_req[0..8].copy_from_slice(&UDP_PROTOCOL_ID.to_be_bytes());
-    connect_req[8..12].copy_from_slice(&UDP_ACTION_CONNECT.to_be_bytes());
-    connect_req[12..16].copy_from_slice(&tx_connect.to_be_bytes());
+/// Encodes a 16-byte BEP 15 UDP connect request (action = 0).
+pub fn encode_udp_connect_request(tx_id: u32) -> [u8; 16] {
+    let mut req = [0u8; 16];
+    req[0..8].copy_from_slice(&UDP_PROTOCOL_ID.to_be_bytes());
+    req[8..12].copy_from_slice(&UDP_ACTION_CONNECT.to_be_bytes());
+    req[12..16].copy_from_slice(&tx_id.to_be_bytes());
+    req
+}
 
-    timeout(TRACKER_TIMEOUT, socket.send(&connect_req))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-
-    let mut connect_resp = [0u8; 16];
-    let n = timeout(TRACKER_TIMEOUT, socket.recv(&mut connect_resp))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-    if n < 16 {
+/// Decodes a BEP 15 UDP connect response (16 bytes), validating `action == 0` and `transaction_id`.
+pub fn decode_udp_connect_response(buf: &[u8], expected_tx_id: u32) -> Result<u64, TrackerError> {
+    if buf.len() < 16 {
         return Err(TrackerError::InvalidUdpResponse(
             "connect response too short",
         ));
     }
-    let resp_action = u32::from_be_bytes([
-        connect_resp[0],
-        connect_resp[1],
-        connect_resp[2],
-        connect_resp[3],
-    ]);
-    let resp_tx = u32::from_be_bytes([
-        connect_resp[4],
-        connect_resp[5],
-        connect_resp[6],
-        connect_resp[7],
-    ]);
-    if resp_tx != tx_connect {
+    let resp_action = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let resp_tx = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if resp_tx != expected_tx_id {
         return Err(TrackerError::InvalidUdpResponse(
             "connect transaction id mismatch",
         ));
+    }
+    if resp_action == UDP_ACTION_ERROR {
+        let msg = String::from_utf8_lossy(&buf[8..]).into_owned();
+        return Err(TrackerError::FailureReason(msg));
     }
     if resp_action != UDP_ACTION_CONNECT {
         return Err(TrackerError::InvalidUdpResponse(
             "unexpected connect action",
         ));
     }
-    let connection_id = u64::from_be_bytes([
-        connect_resp[8],
-        connect_resp[9],
-        connect_resp[10],
-        connect_resp[11],
-        connect_resp[12],
-        connect_resp[13],
-        connect_resp[14],
-        connect_resp[15],
-    ]);
+    Ok(u64::from_be_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]))
+}
+
+/// Encodes a 98-byte BEP 15 UDP announce request (action = 1).
+/// Ensures `key` is non-zero and `port` falls back to `6881` if `req.port == 0`.
+pub fn encode_udp_announce_request(
+    connection_id: u64,
+    tx_id: u32,
+    key: u32,
+    req: &AnnounceRequest,
+) -> [u8; 98] {
+    let mut ann_req = [0u8; 98];
+    ann_req[0..8].copy_from_slice(&connection_id.to_be_bytes());
+    ann_req[8..12].copy_from_slice(&UDP_ACTION_ANNOUNCE.to_be_bytes());
+    ann_req[12..16].copy_from_slice(&tx_id.to_be_bytes());
+    ann_req[16..36].copy_from_slice(req.info_hash.as_bytes());
+    ann_req[36..56].copy_from_slice(&req.peer_id);
+    ann_req[56..64].copy_from_slice(&req.downloaded.to_be_bytes());
+    ann_req[64..72].copy_from_slice(&req.left.to_be_bytes());
+    ann_req[72..80].copy_from_slice(&req.uploaded.to_be_bytes());
+    ann_req[80..84].copy_from_slice(&AnnounceEvent::as_udp_code(req.event).to_be_bytes());
+    // ip = 0 (bytes 84..88)
+    let safe_key = if key == 0 { 0x5A5A_A5A5 } else { key };
+    ann_req[88..92].copy_from_slice(&safe_key.to_be_bytes());
+    ann_req[92..96].copy_from_slice(&50i32.to_be_bytes()); // num_want = 50
+    let safe_port = if req.port == 0 {
+        FALLBACK_LISTEN_PORT
+    } else {
+        req.port
+    };
+    ann_req[96..98].copy_from_slice(&safe_port.to_be_bytes());
+    ann_req
+}
+
+/// Decodes a BEP 15 UDP announce response (20-byte header + 6-byte compact IPv4 peers).
+pub fn decode_udp_announce_response(
+    buf: &[u8],
+    expected_tx_id: u32,
+) -> Result<AnnounceResponse, TrackerError> {
+    if buf.len() < 8 {
+        return Err(TrackerError::InvalidUdpResponse(
+            "announce response too short",
+        ));
+    }
+    let action = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let resp_tx = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if resp_tx != expected_tx_id {
+        return Err(TrackerError::InvalidUdpResponse(
+            "announce transaction id mismatch",
+        ));
+    }
+    if action == UDP_ACTION_ERROR {
+        let msg = String::from_utf8_lossy(&buf[8..]).into_owned();
+        return Err(TrackerError::FailureReason(msg));
+    }
+    if action != UDP_ACTION_ANNOUNCE || buf.len() < 20 {
+        return Err(TrackerError::InvalidUdpResponse(
+            "unexpected announce response",
+        ));
+    }
+
+    let interval = u64::from(u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]));
+    let leechers = u64::from(u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]));
+    let seeders = u64::from(u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]));
+    let peers = parse_compact_peers(&buf[20..])?;
+
+    Ok(AnnounceResponse {
+        interval,
+        complete: Some(seeders),
+        incomplete: Some(leechers),
+        peers,
+    })
+}
+
+async fn udp_connect(socket: &UdpSocket) -> Result<(u64, u32), TrackerError> {
+    let tx_connect = next_transaction_id();
+    let connect_req = encode_udp_connect_request(tx_connect);
+    let mut connect_resp = [0u8; 256];
+    let n = udp_send_recv_with_retransmit(socket, &connect_req, &mut connect_resp).await?;
+    let connection_id = decode_udp_connect_response(&connect_resp[..n], tx_connect)?;
     Ok((connection_id, tx_connect))
 }
 
-/// Performs a BEP 15 UDP tracker connect + announce handshake.
+/// Performs a BEP 15 UDP tracker connect + announce handshake,
+/// trying up to 3 resolved IPv4-first addresses with 1.5s retransmission.
 pub async fn udp_announce(
     tracker_url: &str,
     req: &AnnounceRequest,
@@ -655,85 +784,27 @@ pub async fn udp_announce(
     let authority = rest.split('/').next().unwrap_or(rest);
     let (host, port) = split_host_port(authority, 80)?;
 
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
-    socket.connect((host, port)).await?;
-
-    let (connection_id, tx_connect) = udp_connect(&socket).await?;
-
-    // Build 98-byte BEP 15 announce request
-    let tx_announce = tx_connect.wrapping_add(1);
-    let mut ann_req = [0u8; 98];
-    ann_req[0..8].copy_from_slice(&connection_id.to_be_bytes());
-    ann_req[8..12].copy_from_slice(&UDP_ACTION_ANNOUNCE.to_be_bytes());
-    ann_req[12..16].copy_from_slice(&tx_announce.to_be_bytes());
-    ann_req[16..36].copy_from_slice(req.info_hash.as_bytes());
-    ann_req[36..56].copy_from_slice(&req.peer_id);
-    ann_req[56..64].copy_from_slice(&req.downloaded.to_be_bytes());
-    ann_req[64..72].copy_from_slice(&req.left.to_be_bytes());
-    ann_req[72..80].copy_from_slice(&req.uploaded.to_be_bytes());
-    ann_req[80..84].copy_from_slice(&AnnounceEvent::as_udp_code(req.event).to_be_bytes());
-    // ip = 0 (bytes 84..88)
-    let key = tx_announce ^ 0x5A5A_A5A5;
-    ann_req[88..92].copy_from_slice(&key.to_be_bytes());
-    ann_req[92..96].copy_from_slice(&50i32.to_be_bytes()); // num_want = 50
-    ann_req[96..98].copy_from_slice(&req.port.to_be_bytes());
-
-    timeout(TRACKER_TIMEOUT, socket.send(&ann_req))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-
-    let mut ann_resp = vec![0u8; 4096];
-    let n = timeout(TRACKER_TIMEOUT, socket.recv(&mut ann_resp))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-    if n < 8 {
-        return Err(TrackerError::InvalidUdpResponse(
-            "announce response too short",
-        ));
+    let addrs = resolve_udp_addrs(host, port).await?;
+    let mut last_err = TrackerError::Timeout;
+    for target in addrs {
+        let attempt = timeout(UDP_PER_ADDR_TIMEOUT, async {
+            let socket = bind_udp_for_target(target).await?;
+            let (connection_id, _tx_connect) = udp_connect(&socket).await?;
+            let tx_announce = next_transaction_id();
+            let key = next_transaction_id();
+            let ann_req = encode_udp_announce_request(connection_id, tx_announce, key, req);
+            let mut ann_resp = vec![0u8; 4096];
+            let n = udp_send_recv_with_retransmit(&socket, &ann_req, &mut ann_resp).await?;
+            decode_udp_announce_response(&ann_resp[..n], tx_announce)
+        })
+        .await;
+        match attempt {
+            Ok(Ok(resp)) => return Ok(resp),
+            Ok(Err(err)) => last_err = err,
+            Err(_) => last_err = TrackerError::Timeout,
+        }
     }
-    let action = u32::from_be_bytes([ann_resp[0], ann_resp[1], ann_resp[2], ann_resp[3]]);
-    let resp_tx = u32::from_be_bytes([ann_resp[4], ann_resp[5], ann_resp[6], ann_resp[7]]);
-    if resp_tx != tx_announce {
-        return Err(TrackerError::InvalidUdpResponse(
-            "announce transaction id mismatch",
-        ));
-    }
-    if action == UDP_ACTION_ERROR {
-        let msg = String::from_utf8_lossy(&ann_resp[8..n]).into_owned();
-        return Err(TrackerError::FailureReason(msg));
-    }
-    if action != UDP_ACTION_ANNOUNCE || n < 20 {
-        return Err(TrackerError::InvalidUdpResponse(
-            "unexpected announce response",
-        ));
-    }
-
-    let interval = u64::from(u32::from_be_bytes([
-        ann_resp[8],
-        ann_resp[9],
-        ann_resp[10],
-        ann_resp[11],
-    ]));
-    let leechers = u64::from(u32::from_be_bytes([
-        ann_resp[12],
-        ann_resp[13],
-        ann_resp[14],
-        ann_resp[15],
-    ]));
-    let seeders = u64::from(u32::from_be_bytes([
-        ann_resp[16],
-        ann_resp[17],
-        ann_resp[18],
-        ann_resp[19],
-    ]));
-    let peers = parse_compact_peers(&ann_resp[20..n])?;
-
-    Ok(AnnounceResponse {
-        interval,
-        complete: Some(seeders),
-        incomplete: Some(leechers),
-        peers,
-    })
+    Err(last_err)
 }
 
 fn parse_compact_peers(bytes: &[u8]) -> Result<Vec<SocketAddr>, TrackerError> {
@@ -768,11 +839,18 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(&str, u16), Tr
 }
 
 fn next_transaction_id() -> u32 {
+    static COUNTER: AtomicU32 = AtomicU32::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0x1234_5678);
-    nanos ^ 0xA1B2_C3D4
+    let mixed = nanos ^ seq.wrapping_mul(0x9E37_79B1) ^ 0xA1B2_C3D4;
+    if mixed == 0 {
+        0x5A5A_A5A5
+    } else {
+        mixed
+    }
 }
 
 fn percent_encode_bytes(bytes: &[u8]) -> String {
@@ -1143,6 +1221,160 @@ mod tests {
                 downloaded: 500,
                 incomplete: 12,
             }
+        );
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn bep15_connect_and_announce_packet_framing_and_validation() {
+        let tx_c = 0x1234_5678u32;
+        let conn_req = encode_udp_connect_request(tx_c);
+        assert_eq!(conn_req.len(), 16);
+        assert_eq!(&conn_req[0..8], &0x417_2710_1980u64.to_be_bytes());
+        assert_eq!(&conn_req[8..12], &0u32.to_be_bytes());
+        assert_eq!(&conn_req[12..16], &tx_c.to_be_bytes());
+
+        // Connect response validation: length, action, transaction_id.
+        let mut conn_resp = [0u8; 16];
+        conn_resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+        conn_resp[4..8].copy_from_slice(&tx_c.to_be_bytes());
+        conn_resp[8..16].copy_from_slice(&0xCAFE_BABE_1122_3344u64.to_be_bytes());
+        assert_eq!(
+            decode_udp_connect_response(&conn_resp, tx_c).unwrap(),
+            0xCAFE_BABE_1122_3344
+        );
+        assert!(decode_udp_connect_response(&conn_resp[..15], tx_c).is_err());
+        assert!(decode_udp_connect_response(&conn_resp, 0x9999_9999).is_err());
+
+        // Announce request (98 bytes) with port=0 and key=0 -> enforces non-zero key and fallback port 6881.
+        let ih = InfoHash::new([0xAB; 20]);
+        let pid = *b"-PC0001-FRAMETEST001";
+        let req_zero_port = AnnounceRequest {
+            info_hash: ih,
+            peer_id: pid,
+            port: 0,
+            uploaded: 111,
+            downloaded: 222,
+            left: 333,
+            compact: true,
+            event: Some(AnnounceEvent::Started),
+        };
+        let tx_a = 0x8765_4321u32;
+        let ann_req = encode_udp_announce_request(0xCAFE_BABE_1122_3344, tx_a, 0, &req_zero_port);
+        assert_eq!(ann_req.len(), 98);
+        assert_eq!(&ann_req[0..8], &0xCAFE_BABE_1122_3344u64.to_be_bytes());
+        assert_eq!(&ann_req[8..12], &1u32.to_be_bytes());
+        assert_eq!(&ann_req[12..16], &tx_a.to_be_bytes());
+        assert_eq!(&ann_req[16..36], ih.as_bytes());
+        assert_eq!(&ann_req[36..56], &pid);
+        assert_eq!(&ann_req[56..64], &222u64.to_be_bytes());
+        assert_eq!(&ann_req[64..72], &333u64.to_be_bytes());
+        assert_eq!(&ann_req[72..80], &111u64.to_be_bytes());
+        assert_eq!(&ann_req[80..84], &2u32.to_be_bytes()); // Started == 2
+        assert_eq!(&ann_req[84..88], &0u32.to_be_bytes()); // ip == 0
+        assert_ne!(
+            u32::from_be_bytes([ann_req[88], ann_req[89], ann_req[90], ann_req[91]]),
+            0,
+            "key must be non-zero"
+        );
+        assert_eq!(&ann_req[92..96], &50i32.to_be_bytes());
+        assert_eq!(
+            u16::from_be_bytes([ann_req[96], ann_req[97]]),
+            FALLBACK_LISTEN_PORT,
+            "port=0 must fall back to 6881"
+        );
+
+        // Explicit non-zero port and key are preserved verbatim.
+        let mut req_with_port = req_zero_port;
+        req_with_port.port = 51413;
+        let ann_req2 =
+            encode_udp_announce_request(0x1122_3344_5566_7788, tx_a, 0x0F0E_0D0C, &req_with_port);
+        assert_eq!(&ann_req2[88..92], &0x0F0E_0D0Cu32.to_be_bytes());
+        assert_eq!(&ann_req2[96..98], &51413u16.to_be_bytes());
+
+        // Announce response validation: header + compact peer + tx_id mismatch rejection.
+        let mut ann_resp = Vec::new();
+        ann_resp.extend_from_slice(&1u32.to_be_bytes());
+        ann_resp.extend_from_slice(&tx_a.to_be_bytes());
+        ann_resp.extend_from_slice(&900u32.to_be_bytes());
+        ann_resp.extend_from_slice(&4u32.to_be_bytes());
+        ann_resp.extend_from_slice(&12u32.to_be_bytes());
+        ann_resp.extend_from_slice(&[203, 0, 113, 9, 0x1A, 0xE1]); // 203.0.113.9:6881
+        let parsed = decode_udp_announce_response(&ann_resp, tx_a).unwrap();
+        assert_eq!(parsed.interval, 900);
+        assert_eq!(parsed.incomplete, Some(4));
+        assert_eq!(parsed.complete, Some(12));
+        assert_eq!(
+            parsed.peers,
+            vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(203, 0, 113, 9),
+                6881
+            ))]
+        );
+        assert!(decode_udp_announce_response(&ann_resp, 0x1111_1111).is_err());
+        assert!(decode_udp_announce_response(&ann_resp[..19], tx_a).is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_announce_recovers_when_first_datagram_is_dropped() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            // 1. Receive initial connect packet and DROP it (no reply).
+            let (n1, _src1) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n1, 16);
+            let dropped_tx = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+
+            // 2. Receive retransmitted connect packet (~1.5s later) and reply!
+            let (n2, src2) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n2, 16);
+            let retry_tx = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+            assert_eq!(retry_tx, dropped_tx);
+
+            let mut c_resp = [0u8; 16];
+            c_resp[0..4].copy_from_slice(&UDP_ACTION_CONNECT.to_be_bytes());
+            c_resp[4..8].copy_from_slice(&retry_tx.to_be_bytes());
+            c_resp[8..16].copy_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+            server.send_to(&c_resp, src2).await.unwrap();
+
+            // 3. Receive announce packet and reply with 1 compact IPv4 peer.
+            let (n3, src3) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n3, 98);
+            let ann_tx = &buf[12..16];
+            let mut a_resp = Vec::with_capacity(26);
+            a_resp.extend_from_slice(&UDP_ACTION_ANNOUNCE.to_be_bytes());
+            a_resp.extend_from_slice(ann_tx);
+            a_resp.extend_from_slice(&1200u32.to_be_bytes()); // interval
+            a_resp.extend_from_slice(&3u32.to_be_bytes()); // leechers
+            a_resp.extend_from_slice(&9u32.to_be_bytes()); // seeders
+            a_resp.extend_from_slice(&[198, 51, 100, 42, 0xC8, 0xD5]); // 198.51.100.42:51413
+            server.send_to(&a_resp, src3).await.unwrap();
+        });
+
+        let req = AnnounceRequest {
+            info_hash: InfoHash::new([0x33; 20]),
+            peer_id: *b"-PC0001-RETRYTEST001",
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 16_384,
+            compact: true,
+            event: Some(AnnounceEvent::Started),
+        };
+        let resp = udp_announce(&format!("udp://{addr}/announce"), &req)
+            .await
+            .expect("retransmitted UDP connect should recover and return peers");
+        assert_eq!(resp.interval, 1200);
+        assert_eq!(resp.complete, Some(9));
+        assert_eq!(resp.incomplete, Some(3));
+        assert_eq!(
+            resp.peers,
+            vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(198, 51, 100, 42),
+                51413
+            ))]
         );
         server_task.await.unwrap();
     }

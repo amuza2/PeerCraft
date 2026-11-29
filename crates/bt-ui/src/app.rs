@@ -25,9 +25,10 @@ use crate::icons::{self, Icon};
 use crate::launch::LaunchInput;
 use crate::modals::{
     find_existing_target_paths, render_create_torrent_modal, render_existing_files_modal,
-    render_files_tree_tab, render_preferences_modal, render_properties_modal, CreateTorrentAction,
-    CreateTorrentDialog, CreateTorrentJob, ExistingFilesAction, FilesTabAction, PrefsTab,
-    PropertiesDialog,
+    render_files_tree_tab, render_preferences_modal, render_properties_modal,
+    render_remove_confirm_modal, CreateTorrentAction, CreateTorrentDialog, CreateTorrentJob,
+    ExistingFilesAction, FilesTabAction, PrefsTab, PropertiesDialog, RemoveConfirmAction,
+    RemoveConfirmDialog,
 };
 use crate::PeercraftUi;
 
@@ -187,7 +188,7 @@ pub struct PeercraftApp {
     create_torrent_dialog: Option<CreateTorrentDialog>,
     properties_dialog: Option<PropertiesDialog>,
     label_modal: Option<LabelModal>,
-    confirm_remove: Option<(InfoHash, String)>,
+    confirm_remove: Option<RemoveConfirmDialog>,
     show_magnet_prompt: bool,
     show_preferences_modal: bool,
     show_about_modal: bool,
@@ -619,7 +620,7 @@ impl PeercraftApp {
                     .cmp(&b.queue_position)
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
                 SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortColumn::Size => a.total_bytes.cmp(&b.total_bytes),
+                SortColumn::Size => selected_total_bytes(a).cmp(&selected_total_bytes(b)),
                 SortColumn::Status => status_label(a.status)
                     .cmp(status_label(b.status))
                     .then_with(|| a.progress.total_cmp(&b.progress)),
@@ -735,7 +736,7 @@ impl PeercraftApp {
                                 .find(|t| t.info_hash == h)
                                 .map(|t| t.name.clone())
                                 .unwrap_or_else(|| h.to_hex());
-                            self.confirm_remove = Some((h, name));
+                            self.confirm_remove = Some(RemoveConfirmDialog::new(vec![(h, name)]));
                         }
                     }
                     if icons::toolbar_button(ui, Icon::Start, "Start", has_sel).clicked() {
@@ -1111,6 +1112,7 @@ impl PeercraftApp {
             let mut clicked_sort: Option<SortColumn> = None;
             let mut action_cmd: Option<EngineCommand> = None;
             let mut open_folder_path: Option<PathBuf> = None;
+            let mut set_location_for: Option<(InfoHash, PathBuf)> = None;
             let mut open_details_for: Option<InfoHash> = None;
             let mut open_properties_for: Option<TorrentSnapshot> = None;
             let mut request_remove: Option<(InfoHash, String)> = None;
@@ -1194,8 +1196,8 @@ impl PeercraftApp {
                                     } else {
                                         self.queue_index(t.info_hash)
                                     };
-                                    let remaining =
-                                        t.total_bytes.saturating_sub(t.downloaded_bytes);
+                                    let selected_size = selected_total_bytes(t);
+                                    let remaining = selected_remaining_bytes(t);
 
                                     body.row(22.0, |mut row| {
                                         row.set_selected(is_selected);
@@ -1218,7 +1220,7 @@ impl PeercraftApp {
                                             );
                                         });
                                         row.col(|ui| {
-                                            cell_label(ui, &format_bytes(t.total_bytes));
+                                            cell_label(ui, &format_bytes(selected_size));
                                         });
                                         row.col(|ui| {
                                             paint_status_bar(ui, t.progress, t.status, dark);
@@ -1255,7 +1257,12 @@ impl PeercraftApp {
                                         });
 
                                         let resp = row.response();
-                                        if resp.clicked() || resp.secondary_clicked() {
+                                        if resp.double_clicked() {
+                                            new_selection = Some(t.info_hash);
+                                            row_clicked = true;
+                                            open_folder_path =
+                                                Some(t.destination_folder_candidate());
+                                        } else if resp.clicked() || resp.secondary_clicked() {
                                             new_selection = Some(t.info_hash);
                                             row_clicked = true;
                                         }
@@ -1283,9 +1290,23 @@ impl PeercraftApp {
                                                 );
                                                 ui.close_menu();
                                             }
-                                            if ui.button("Force Re-Check").clicked() {
+                                            let has_metadata = t.status
+                                                != TorrentStatus::FetchingMetadata
+                                                && t.num_pieces > 0;
+                                            if ui
+                                                .add_enabled(
+                                                    has_metadata,
+                                                    egui::Button::new("Force Recheck"),
+                                                )
+                                                .clicked()
+                                            {
                                                 action_cmd =
                                                     Some(EngineCommand::ForceRecheck(t.info_hash));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Move Location...").clicked() {
+                                                set_location_for =
+                                                    Some((t.info_hash, t.save_dir.clone()));
                                                 ui.close_menu();
                                             }
                                             let mut seq = t.sequential_download;
@@ -1317,8 +1338,9 @@ impl PeercraftApp {
                                                 }
                                             });
                                             ui.separator();
-                                            if ui.button("Open in Folder").clicked() {
-                                                open_folder_path = Some(t.save_path.clone());
+                                            if ui.button("Open Destination Folder").clicked() {
+                                                open_folder_path =
+                                                    Some(t.destination_folder_candidate());
                                                 ui.close_menu();
                                             }
                                             if ui.button("Torrent Details").clicked() {
@@ -1380,9 +1402,6 @@ impl PeercraftApp {
                                                 copy_magnet_for = Some(t.info_hash);
                                                 ui.close_menu();
                                             }
-                                            let has_metadata = t.status
-                                                != TorrentStatus::FetchingMetadata
-                                                && t.num_pieces > 0;
                                             if ui
                                                 .add_enabled(
                                                     has_metadata,
@@ -1439,7 +1458,7 @@ impl PeercraftApp {
                 self.bridge.send_command(cmd);
             }
             if let Some(rem) = request_remove {
-                self.confirm_remove = Some(rem);
+                self.confirm_remove = Some(RemoveConfirmDialog::new(vec![rem]));
             }
             if let Some(snap) = open_properties_for {
                 self.properties_dialog = Some(PropertiesDialog::from_snapshot(&snap, false));
@@ -1450,6 +1469,18 @@ impl PeercraftApp {
                         self.selected_hash,
                         format!("[error] failed to open folder: {err}"),
                     );
+                }
+            }
+            if let Some((hash, current_dir)) = set_location_for {
+                let mut dlg = rfd::FileDialog::new().set_title("Move Torrent Location");
+                if !current_dir.as_os_str().is_empty() {
+                    dlg = dlg.set_directory(&current_dir);
+                }
+                if let Some(new_save_dir) = dlg.pick_folder() {
+                    self.bridge.send_command(EngineCommand::SetLocation {
+                        info_hash: hash,
+                        new_save_dir,
+                    });
                 }
             }
             if let Some(hash) = open_details_for {
@@ -1899,33 +1930,23 @@ impl PeercraftApp {
     }
 
     fn render_confirm_remove_modal(&mut self, ctx: &egui::Context) {
-        let Some((info_hash, name)) = self.confirm_remove.clone() else {
+        let Some(mut dialog) = self.confirm_remove.take() else {
             return;
         };
 
-        let mut close = false;
-        egui::Window::new("Remove Torrent")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!("Remove \"{name}\"?"));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Remove Torrent Only").clicked() {
-                        self.ui.remove_torrent(info_hash, false);
-                        close = true;
-                    }
-                    if ui.button("Remove Torrent + Downloaded Files").clicked() {
-                        self.ui.remove_torrent(info_hash, true);
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if close {
-            self.confirm_remove = None;
+        match render_remove_confirm_modal(ctx, &mut dialog) {
+            Some(RemoveConfirmAction::Cancel) => {}
+            Some(RemoveConfirmAction::Confirm {
+                items,
+                delete_files,
+            }) => {
+                for info_hash in items {
+                    self.ui.remove_torrent(info_hash, delete_files);
+                }
+            }
+            None => {
+                self.confirm_remove = Some(dialog);
+            }
         }
     }
 
@@ -2096,6 +2117,30 @@ impl eframe::App for PeercraftApp {
         self.render_detail_pane(ctx);
         self.render_sidebar(ctx);
         self.render_torrent_table(ctx);
+        if self.confirm_remove.is_none()
+            && self.add_dialog.is_none()
+            && self.create_torrent_dialog.is_none()
+            && self.properties_dialog.is_none()
+            && self.label_modal.is_none()
+            && !self.show_magnet_prompt
+            && !self.show_preferences_modal
+            && !self.show_about_modal
+            && !ctx.wants_keyboard_input()
+        {
+            if let Some(h) = self.selected_hash {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+                    let name = self
+                        .ui
+                        .snapshot
+                        .torrents
+                        .iter()
+                        .find(|t| t.info_hash == h)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| h.to_hex());
+                    self.confirm_remove = Some(RemoveConfirmDialog::new(vec![(h, name)]));
+                }
+            }
+        }
         self.render_modals(ctx);
         self.handle_dropped_files(ctx);
 
@@ -2178,8 +2223,25 @@ fn status_label(status: TorrentStatus) -> &'static str {
     }
 }
 
+fn selected_total_bytes(t: &TorrentSnapshot) -> u64 {
+    if t.files.is_empty() {
+        t.total_bytes
+    } else {
+        t.files.iter().filter(|f| f.selected).map(|f| f.size).sum()
+    }
+}
+
+fn selected_remaining_bytes(t: &TorrentSnapshot) -> u64 {
+    let selected_size = selected_total_bytes(t);
+    if t.progress >= 1.0 || selected_size == 0 {
+        0
+    } else {
+        ((selected_size as f64) * (1.0 - f64::from(t.progress.clamp(0.0, 1.0)))).round() as u64
+    }
+}
+
 fn eta_secs(t: &TorrentSnapshot) -> u64 {
-    let rem = t.total_bytes.saturating_sub(t.downloaded_bytes);
+    let rem = selected_remaining_bytes(t);
     if rem == 0 {
         0
     } else {

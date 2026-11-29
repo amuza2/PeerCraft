@@ -56,6 +56,7 @@ pub struct DhtClient {
     node_id: NodeId,
     nodes: Arc<Mutex<HashMap<SocketAddr, NodeId>>>,
     node_count: Arc<AtomicUsize>,
+    seed_nodes: Arc<Vec<SocketAddr>>,
     tx_counter: Arc<AtomicU16>,
     pending_get_peers: PendingMap,
     _bg_task: Arc<AbortOnDrop>,
@@ -73,8 +74,14 @@ impl DhtClient {
     /// Spawns a BEP 5 DHT node bound to `0.0.0.0:0` and bootstraps against the standard
     /// public Mainline DHT routers.
     pub async fn spawn_public() -> std::io::Result<Self> {
+        Self::spawn_public_with_seeds(Vec::new()).await
+    }
+
+    /// Spawns a BEP 5 DHT node bound to `0.0.0.0:0`, immediately probing persisted
+    /// `seed_nodes` (no DNS wait) alongside the standard public Mainline DHT routers.
+    pub async fn spawn_public_with_seeds(seed_nodes: Vec<SocketAddr>) -> std::io::Result<Self> {
         let addrs: Vec<String> = BOOTSTRAP_NODES.iter().map(|s| (*s).to_owned()).collect();
-        Self::spawn_with_bootstrap("0.0.0.0:0", addrs).await
+        Self::spawn_with_bootstrap_and_seeds("0.0.0.0:0", addrs, seed_nodes).await
     }
 
     /// Spawns a BEP 5 DHT node bound to `bind_addr` with explicit bootstrap addresses
@@ -83,10 +90,26 @@ impl DhtClient {
         bind_addr: &str,
         bootstrap_hosts: Vec<String>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_bootstrap_and_seeds(bind_addr, bootstrap_hosts, Vec::new()).await
+    }
+
+    async fn spawn_with_bootstrap_and_seeds(
+        bind_addr: &str,
+        bootstrap_hosts: Vec<String>,
+        seed_nodes: Vec<SocketAddr>,
+    ) -> std::io::Result<Self> {
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let node_id = generate_node_id();
         let nodes: Arc<Mutex<HashMap<SocketAddr, NodeId>>> = Arc::new(Mutex::new(HashMap::new()));
         let node_count = Arc::new(AtomicUsize::new(0));
+        let seed_nodes_arc: Arc<Vec<SocketAddr>> = Arc::new(
+            seed_nodes
+                .iter()
+                .copied()
+                .filter(SocketAddr::is_ipv4)
+                .take(64)
+                .collect(),
+        );
         let tx_counter = Arc::new(AtomicU16::new(1));
         let pending_get_peers: PendingMap = Arc::new(Mutex::new(HashMap::new()));
 
@@ -98,6 +121,15 @@ impl DhtClient {
 
         let handle = tokio::spawn(async move {
             let mut queried: HashSet<SocketAddr> = HashSet::new();
+
+            // Immediately probe persisted seed nodes (zero DNS latency) so routing table warms in < 1s.
+            for &addr in seed_nodes.iter().take(64) {
+                if addr.is_ipv4() {
+                    let tx_id = next_tx_id(&tx_bg);
+                    let pkt = encode_find_node(&tx_id, &node_id, &node_id);
+                    let _ = sock_bg.send_to(&pkt, addr).await;
+                }
+            }
 
             // Resolve and send initial find_node to bootstrap routers.
             let mut bootstrap_addrs = Vec::new();
@@ -181,6 +213,7 @@ impl DhtClient {
             node_id,
             nodes,
             node_count,
+            seed_nodes: seed_nodes_arc,
             tx_counter,
             pending_get_peers,
             _bg_task: Arc::new(AbortOnDrop(handle)),
@@ -190,6 +223,23 @@ impl DhtClient {
     /// Returns the number of discovered nodes currently in the DHT routing table.
     pub fn node_count(&self) -> usize {
         self.node_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of persisted seed nodes provided at DHT startup.
+    pub fn seed_node_count(&self) -> usize {
+        self.seed_nodes.len()
+    }
+
+    /// Returns up to `max` known-good IPv4 node addresses from the DHT routing table
+    /// for persisting across restarts.
+    pub fn sample_nodes(&self, max: usize) -> Vec<SocketAddr> {
+        let guard = lock_nodes(&self.nodes);
+        guard
+            .keys()
+            .copied()
+            .filter(SocketAddr::is_ipv4)
+            .take(max)
+            .collect()
     }
 
     /// Queries the DHT iteratively (`get_peers`) for `info_hash`, walking closer Kademlia
@@ -212,6 +262,17 @@ impl DhtClient {
             });
             entries.into_iter().take(24).collect()
         };
+
+        // If the routing table is still warming up at t=0, immediately query persisted seed nodes
+        // in parallel with bootstrap so peer discovery starts without waiting for bootstrap replies.
+        if candidates.len() < 16 && !self.seed_nodes.is_empty() {
+            for &addr in self.seed_nodes.iter() {
+                if candidates.len() >= 24 {
+                    break;
+                }
+                candidates.entry(addr).or_insert([0u8; 20]);
+            }
+        }
 
         if candidates.is_empty() {
             return GetPeersResult::default();

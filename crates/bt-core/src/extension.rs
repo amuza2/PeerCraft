@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use crate::bencode::{self, BencodeError, BencodeValue};
 use crate::sha1::{sha1, InfoHash};
@@ -150,11 +150,12 @@ impl ExtendedHandshake {
     }
 }
 
-/// BEP 11 Peer Exchange (`ut_pex`) compact IPv4 message.
+/// BEP 11 Peer Exchange (`ut_pex`) compact IPv4/IPv6 message.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PexMessage {
     pub added: Vec<SocketAddrV4>,
     pub added_flags: Vec<u8>,
+    pub added6: Vec<SocketAddrV6>,
     pub dropped: Vec<SocketAddrV4>,
 }
 
@@ -169,6 +170,12 @@ impl PexMessage {
             let mut flags = self.added_flags.clone();
             flags.resize(self.added.len(), 0);
             root.insert(b"added.f".to_vec(), BencodeValue::Bytes(flags));
+        }
+        if !self.added6.is_empty() {
+            root.insert(
+                b"added6".to_vec(),
+                BencodeValue::Bytes(encode_compact_v6(&self.added6)),
+            );
         }
         if !self.dropped.is_empty() {
             root.insert(
@@ -194,6 +201,11 @@ impl PexMessage {
             .and_then(BencodeValue::as_bytes)
             .map(<[u8]>::to_vec)
             .unwrap_or_default();
+        let added6 = dict
+            .get(b"added6".as_slice())
+            .and_then(BencodeValue::as_bytes)
+            .map(decode_compact_v6)
+            .unwrap_or_default();
         let dropped = dict
             .get(b"dropped".as_slice())
             .and_then(BencodeValue::as_bytes)
@@ -202,6 +214,7 @@ impl PexMessage {
         Ok(Self {
             added,
             added_flags,
+            added6,
             dropped,
         })
     }
@@ -228,6 +241,34 @@ fn decode_compact_v4(bytes: &[u8]) -> Vec<SocketAddrV4> {
                 None
             } else {
                 Some(SocketAddrV4::new(ip, port))
+            }
+        })
+        .collect()
+}
+
+fn encode_compact_v6(peers: &[SocketAddrV6]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(peers.len() * 18);
+    for p in peers {
+        out.extend_from_slice(&p.ip().octets());
+        out.extend_from_slice(&p.port().to_be_bytes());
+    }
+    out
+}
+
+fn decode_compact_v6(bytes: &[u8]) -> Vec<SocketAddrV6> {
+    bytes
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .filter_map(|chunk| {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&chunk[..16]);
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+            if port == 0 || ip.is_unspecified() {
+                None
+            } else {
+                Some(SocketAddrV6::new(ip, port, 0, 0))
             }
         })
         .collect()
@@ -437,6 +478,7 @@ mod tests {
                 SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 42), 51413),
             ],
             added_flags: vec![0x00, PEX_FLAG_SEED],
+            added6: Vec::new(),
             dropped: vec![SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 6889)],
         };
         let encoded = msg.encode();
@@ -459,6 +501,18 @@ mod tests {
 
         // Non-dict payload returns a clean error.
         assert!(PexMessage::decode(b"i42e").is_err());
+
+        // Round-trip added + added.f + added6 (IPv6 18-byte compact).
+        let v6_peer =
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 51413, 0, 0);
+        let full = PexMessage {
+            added: vec![SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 6881)],
+            added_flags: vec![PEX_FLAG_SEED],
+            added6: vec![v6_peer],
+            dropped: vec![SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 6882)],
+        };
+        let decoded = PexMessage::decode(&full.encode()).unwrap();
+        assert_eq!(decoded, full);
     }
 
     #[test]

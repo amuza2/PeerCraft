@@ -127,6 +127,11 @@ pub enum EngineCommand {
         info_hash: InfoHash,
         selected_files: Vec<bool>,
     },
+    /// Atomically updates per-file download priorities (`Skip`, `Normal`, `High`).
+    SetFilePriorities {
+        info_hash: InfoHash,
+        updates: Vec<(usize, FilePriority)>,
+    },
     /// Updates per-torrent properties (trackers, bandwidth caps, seeding goal, flags).
     UpdateTorrentProperties {
         info_hash: InfoHash,
@@ -152,6 +157,11 @@ pub enum EngineCommand {
     AnnounceAllTrackers(InfoHash),
     /// Stops the torrent, clears its in-memory bitfield, and re-verifies all pieces on disk.
     ForceRecheck(InfoHash),
+    /// Changes the torrent's base save directory and triggers a full re-check at the new location.
+    SetLocation {
+        info_hash: InfoHash,
+        new_save_dir: PathBuf,
+    },
     /// Cancels an in-flight manual announce to a specific tracker URL.
     CancelTrackerAnnounce {
         info_hash: InfoHash,
@@ -228,12 +238,48 @@ pub struct PeerSnapshot {
     pub upload_rate_bps: u64,
 }
 
+/// Per-file download priority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FilePriority {
+    Skip = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
+}
+
+impl FilePriority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "Skip",
+            Self::Normal => "Normal",
+            Self::High => "High",
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Skip,
+            2 => Self::High,
+            _ => Self::Normal,
+        }
+    }
+
+    pub const fn is_wanted(self) -> bool {
+        !matches!(self, Self::Skip)
+    }
+}
+
 /// Read-only view of one file inside a torrent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSnapshot {
     pub path: String,
     pub size: u64,
     pub selected: bool,
+    pub priority: FilePriority,
 }
 
 /// Read-only view of a single torrent for rendering in `bt-ui`.
@@ -252,6 +298,7 @@ pub struct TorrentSnapshot {
     pub connected_peers: usize,
     pub seeds: usize,
     pub progress: f32,
+    pub save_dir: PathBuf,
     pub save_path: PathBuf,
     pub piece_length: u64,
     pub num_pieces: usize,
@@ -264,6 +311,18 @@ pub struct TorrentSnapshot {
     pub properties: TorrentProperties,
     pub sequential_download: bool,
     pub queue_position: usize,
+}
+
+impl TorrentSnapshot {
+    /// Returns the preferred destination folder candidate for opening in the OS file manager:
+    /// `<save_dir>/<name>` for multi-file torrents, or `save_dir` for single-file / unresolved torrents.
+    pub fn destination_folder_candidate(&self) -> PathBuf {
+        if self.files.len() > 1 && !self.name.is_empty() {
+            self.save_dir.join(&self.name)
+        } else {
+            self.save_dir.clone()
+        }
+    }
 }
 
 /// Read-only snapshot of the entire engine state.

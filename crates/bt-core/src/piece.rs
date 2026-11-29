@@ -1,6 +1,8 @@
 //! Piece selection (rarest-first), block slicing, and SHA-1 piece verification.
 
 use crate::bitfield::Bitfield;
+use crate::engine::FilePriority;
+use crate::metainfo::{FileMode, Info};
 use crate::sha1::sha1;
 
 /// Standard BitTorrent block request size (16 KiB).
@@ -34,6 +36,57 @@ pub fn blocks_for_piece(piece_index: u32, piece_size: u64, block_size: u32) -> V
 /// Verifies a downloaded piece against its expected 20-byte SHA-1 digest.
 pub fn verify_piece(data: &[u8], expected_hash: &[u8; 20]) -> bool {
     &sha1(data) == expected_hash
+}
+
+/// Computes each piece's effective [`FilePriority`] from the files whose byte ranges
+/// overlap `[piece_index * piece_length .. end]`:
+/// - All overlapping files `Skip` -> `FilePriority::Skip`
+/// - Any overlapping file `High` -> `FilePriority::High`
+/// - Otherwise (at least one `Normal`) -> `FilePriority::Normal`
+pub fn compute_piece_priorities(
+    info: &Info,
+    file_priorities: &[FilePriority],
+) -> Vec<FilePriority> {
+    let num_pieces = info.pieces.len();
+    let mut piece_prios = vec![FilePriority::Skip; num_pieces];
+    if num_pieces == 0 {
+        return piece_prios;
+    }
+
+    let piece_len = info.piece_length.max(1);
+    match &info.mode {
+        FileMode::SingleFile { length } => {
+            if *length > 0 {
+                let prio = file_priorities
+                    .first()
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                piece_prios.fill(prio);
+            }
+        }
+        FileMode::MultiFile { files } => {
+            let mut offset = 0u64;
+            for (idx, f) in files.iter().enumerate() {
+                let end = offset.saturating_add(f.length);
+                let prio = file_priorities
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                if f.length > 0 && prio != FilePriority::Skip {
+                    let first_piece = (offset / piece_len) as usize;
+                    let last_piece = ((end - 1) / piece_len) as usize;
+                    let end_piece = last_piece.min(num_pieces - 1);
+                    for slot in &mut piece_prios[first_piece..=end_piece] {
+                        if prio > *slot {
+                            *slot = prio;
+                        }
+                    }
+                }
+                offset = end;
+            }
+        }
+    }
+    piece_prios
 }
 
 /// Pure rarest-first piece selector.
@@ -87,6 +140,100 @@ impl PiecePicker {
                     && peer_bitfield.has_piece(idx)
             })
             .map(|idx| idx as u32)
+    }
+
+    /// Priority-aware rarest-first piece selector:
+    /// evaluates priority tiers (`High`, then `Normal`) per peer against the pieces
+    /// that `peer_bitfield` actually has, skips `FilePriority::Skip`, and selects
+    /// rarest-first (lowest `availability`) within each tier.
+    pub fn select_rarest_first_prioritized(
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        in_flight: &Bitfield,
+        availability: &[u32],
+        piece_priorities: &[FilePriority],
+    ) -> Option<u32> {
+        let num_pieces = our_bitfield
+            .num_pieces()
+            .min(availability.len())
+            .min(peer_bitfield.num_pieces());
+
+        for target_prio in [FilePriority::High, FilePriority::Normal] {
+            let mut best: Option<(u32, u32)> = None;
+            for (idx, &count) in availability.iter().enumerate().take(num_pieces) {
+                let prio = piece_priorities
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                if prio != target_prio
+                    || our_bitfield.has_piece(idx)
+                    || in_flight.has_piece(idx)
+                    || !peer_bitfield.has_piece(idx)
+                {
+                    continue;
+                }
+                match best {
+                    None => best = Some((count, idx as u32)),
+                    Some((best_count, _)) if count < best_count => {
+                        best = Some((count, idx as u32));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, idx)) = best {
+                return Some(idx);
+            }
+        }
+
+        None
+    }
+
+    /// Priority-aware sequential piece selector:
+    /// skips `FilePriority::Skip` pieces, prefers `High` over `Normal`,
+    /// and picks ascending piece index within each priority tier.
+    pub fn select_sequential_prioritized(
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        in_flight: &Bitfield,
+        piece_priorities: &[FilePriority],
+    ) -> Option<u32> {
+        let num_pieces = our_bitfield.num_pieces().min(peer_bitfield.num_pieces());
+        for target_prio in [FilePriority::High, FilePriority::Normal] {
+            if let Some(idx) = (0..num_pieces).find(|&idx| {
+                let prio = piece_priorities
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                prio == target_prio
+                    && !our_bitfield.has_piece(idx)
+                    && !in_flight.has_piece(idx)
+                    && peer_bitfield.has_piece(idx)
+            }) {
+                return Some(idx as u32);
+            }
+        }
+        None
+    }
+
+    /// Priority-aware endgame fallback: skips `Skip` pieces, prefers `High` over `Normal`.
+    pub fn select_endgame_prioritized(
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        piece_priorities: &[FilePriority],
+    ) -> Option<u32> {
+        let num_pieces = our_bitfield.num_pieces().min(peer_bitfield.num_pieces());
+        for target_prio in [FilePriority::High, FilePriority::Normal] {
+            if let Some(idx) = (0..num_pieces).find(|&idx| {
+                let prio = piece_priorities
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                prio == target_prio && !our_bitfield.has_piece(idx) && peer_bitfield.has_piece(idx)
+            }) {
+                return Some(idx as u32);
+            }
+        }
+        None
     }
 
     /// Endgame fallback: selects any missing piece that `peer_bitfield` has,
@@ -194,6 +341,179 @@ mod tests {
         }
         assert_eq!(
             PiecePicker::select_sequential(&ours, &peer, &in_flight),
+            None
+        );
+    }
+
+    #[test]
+    fn piece_priorities_handle_boundary_pieces_and_prioritize_high_over_normal() {
+        use crate::metainfo::TorrentFile;
+
+        // Single-file torrent with 2 pieces: Skip -> all Skip, High -> all High.
+        let single_info = Info {
+            name: "single.bin".to_owned(),
+            piece_length: 100,
+            pieces: vec![[0u8; 20]; 2],
+            mode: FileMode::SingleFile { length: 150 },
+            private: false,
+        };
+        assert_eq!(
+            compute_piece_priorities(&single_info, &[FilePriority::Skip]),
+            vec![FilePriority::Skip, FilePriority::Skip]
+        );
+        assert_eq!(
+            compute_piece_priorities(&single_info, &[FilePriority::High]),
+            vec![FilePriority::High, FilePriority::High]
+        );
+
+        // Multi-file torrent with piece_length = 100 and 4 pieces [0..100, 100..200, 200..300, 300..400]:
+        // - file 0: 0..150   (pieces 0, 1) -> Skip
+        // - file 1: 150..250 (pieces 1, 2) -> Normal  (piece 1 is a Skip+Normal boundary -> Normal!)
+        // - file 2: 250..350 (pieces 2, 3) -> High    (piece 2 is a Normal+High boundary -> High!)
+        let multi_info = Info {
+            name: "bundle".to_owned(),
+            piece_length: 100,
+            pieces: vec![[0u8; 20]; 4],
+            mode: FileMode::MultiFile {
+                files: vec![
+                    TorrentFile {
+                        length: 150,
+                        path: vec!["skip.bin".to_owned()],
+                    },
+                    TorrentFile {
+                        length: 100,
+                        path: vec!["normal.bin".to_owned()],
+                    },
+                    TorrentFile {
+                        length: 100,
+                        path: vec!["high.bin".to_owned()],
+                    },
+                ],
+            },
+            private: false,
+        };
+        let prios = compute_piece_priorities(
+            &multi_info,
+            &[FilePriority::Skip, FilePriority::Normal, FilePriority::High],
+        );
+        assert_eq!(
+            prios,
+            vec![
+                FilePriority::Skip,
+                FilePriority::Normal,
+                FilePriority::High,
+                FilePriority::High,
+            ]
+        );
+
+        // Prioritized rarest-first: skips piece 0 (Skip), picks High (2, 3) before Normal (1)
+        // even though piece 1 has lower availability (1) than pieces 2 (10) and 3 (5).
+        let mut ours = Bitfield::new(4);
+        let mut peer = Bitfield::new(4);
+        for i in 0..4 {
+            peer.set_piece(i);
+        }
+        let in_flight = Bitfield::new(4);
+        let avail = [1, 1, 10, 5];
+
+        assert_eq!(
+            PiecePicker::select_rarest_first_prioritized(&ours, &peer, &in_flight, &avail, &prios),
+            Some(3)
+        );
+        ours.set_piece(3);
+        assert_eq!(
+            PiecePicker::select_rarest_first_prioritized(&ours, &peer, &in_flight, &avail, &prios),
+            Some(2)
+        );
+        ours.set_piece(2);
+        assert_eq!(
+            PiecePicker::select_rarest_first_prioritized(&ours, &peer, &in_flight, &avail, &prios),
+            Some(1)
+        );
+        ours.set_piece(1);
+        // Piece 0 is Skip -> must return None!
+        assert_eq!(
+            PiecePicker::select_rarest_first_prioritized(&ours, &peer, &in_flight, &avail, &prios),
+            None
+        );
+
+        // Prioritized sequential: High ascending (2, 3), then Normal (1), never Skip (0).
+        let mut ours_seq = Bitfield::new(4);
+        assert_eq!(
+            PiecePicker::select_sequential_prioritized(&ours_seq, &peer, &in_flight, &prios),
+            Some(2)
+        );
+        ours_seq.set_piece(2);
+        assert_eq!(
+            PiecePicker::select_sequential_prioritized(&ours_seq, &peer, &in_flight, &prios),
+            Some(3)
+        );
+        ours_seq.set_piece(3);
+        assert_eq!(
+            PiecePicker::select_sequential_prioritized(&ours_seq, &peer, &in_flight, &prios),
+            Some(1)
+        );
+        ours_seq.set_piece(1);
+        assert_eq!(
+            PiecePicker::select_sequential_prioritized(&ours_seq, &peer, &in_flight, &prios),
+            None
+        );
+    }
+
+    #[test]
+    fn per_peer_priority_fallback_selects_normal_when_peer_lacks_high() {
+        // Piece 0 = Normal, Piece 1 = High, Piece 2 = Skip.
+        let prios = [FilePriority::Normal, FilePriority::High, FilePriority::Skip];
+        let ours = Bitfield::new(3);
+        let in_flight = Bitfield::new(3);
+        let avail = [5, 1, 1];
+
+        // Peer holds only Piece 0 (Normal) -> must fall back from High to Normal and return Some(0).
+        let mut peer_normal_only = Bitfield::new(3);
+        peer_normal_only.set_piece(0);
+        assert_eq!(
+            PiecePicker::select_rarest_first_prioritized(
+                &ours,
+                &peer_normal_only,
+                &in_flight,
+                &avail,
+                &prios,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            PiecePicker::select_sequential_prioritized(
+                &ours,
+                &peer_normal_only,
+                &in_flight,
+                &prios,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            PiecePicker::select_endgame_prioritized(&ours, &peer_normal_only, &prios),
+            Some(0)
+        );
+
+        // Peer holding only Skip piece -> must return None across all pickers.
+        let mut peer_skip_only = Bitfield::new(3);
+        peer_skip_only.set_piece(2);
+        assert_eq!(
+            PiecePicker::select_rarest_first_prioritized(
+                &ours,
+                &peer_skip_only,
+                &in_flight,
+                &avail,
+                &prios,
+            ),
+            None
+        );
+        assert_eq!(
+            PiecePicker::select_sequential_prioritized(&ours, &peer_skip_only, &in_flight, &prios),
+            None
+        );
+        assert_eq!(
+            PiecePicker::select_endgame_prioritized(&ours, &peer_skip_only, &prios),
             None
         );
     }

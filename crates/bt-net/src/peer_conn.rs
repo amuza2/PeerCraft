@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const MAX_FRAME_LEN: usize = 2 * 1024 * 1024; // 2 MiB safety cap
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors returned by [`PeerConnection`].
@@ -77,7 +78,7 @@ impl PeerConnection {
         info_hash: InfoHash,
         our_peer_id: PeerId,
     ) -> Result<Self, PeerConnError> {
-        let mut stream = timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(addr))
+        let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| PeerConnError::Timeout)??;
 
