@@ -54,7 +54,7 @@ pub fn decode_peer_id(peer_id: &PeerId) -> String {
         return format!("BitComet {}.{}", peer_id[4], peer_id[5]);
     }
     if peer_id.starts_with(b"-PC") {
-        return "Peercraft".to_owned();
+        return "PeerCraft".to_owned();
     }
 
     "Unknown".to_owned()
@@ -78,7 +78,7 @@ pub fn sanitize_client_version(v: &str) -> Option<String> {
 
 fn azureus_client_name(code: [u8; 2]) -> Option<&'static str> {
     match &code {
-        b"PC" => Some("Peercraft"),
+        b"PC" => Some("PeerCraft"),
         b"qB" => Some("qBittorrent"),
         b"UT" => Some("uTorrent"),
         b"UM" => Some("uTorrent Mac"),
@@ -155,7 +155,7 @@ mod tests {
             decode_peer_id(b"-TR4050-abcdef123456"),
             "Transmission 4.0.5"
         );
-        assert_eq!(decode_peer_id(b"-PC0001-123456789012"), "Peercraft 0.0.0.1");
+        assert_eq!(decode_peer_id(b"-PC0001-123456789012"), "PeerCraft 0.0.0.1");
         assert_eq!(decode_peer_id(&[0xFF; 20]), "Unknown");
     }
 }

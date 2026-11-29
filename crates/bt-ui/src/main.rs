@@ -171,7 +171,7 @@ fn main() -> eframe::Result {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("peercraft")
-        .with_title("Peercraft")
+        .with_title("PeerCraft")
         .with_inner_size([1120.0, 700.0])
         .with_min_inner_size([760.0, 480.0]);
     let mut tray_icon_rgba: Option<(u32, u32, Vec<u8>)> = None;
@@ -194,7 +194,7 @@ fn main() -> eframe::Result {
     }
 
     eframe::run_native(
-        "Peercraft",
+        "PeerCraft",
         options,
         Box::new(move |cc| {
             if let Ok(mut guard) = repaint_ctx.lock() {

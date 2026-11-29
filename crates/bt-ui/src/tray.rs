@@ -11,7 +11,7 @@ pub enum TrayCommand {
     ResumeAll,
     /// Menu item: pause/stop active torrents.
     PauseAll,
-    /// Menu item: flush session and quit Peercraft cleanly.
+    /// Menu item: flush session and quit PeerCraft cleanly.
     Quit,
 }
 
@@ -70,7 +70,7 @@ mod platform {
         }
 
         fn title(&self) -> String {
-            "Peercraft".to_owned()
+            "PeerCraft".to_owned()
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
@@ -79,7 +79,7 @@ mod platform {
 
         fn tool_tip(&self) -> ToolTip {
             ToolTip {
-                title: "Peercraft".to_owned(),
+                title: "PeerCraft".to_owned(),
                 description: self.tooltip.clone(),
                 ..ToolTip::default()
             }
@@ -91,9 +91,9 @@ mod platform {
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
             let toggle_label = if self.window_hidden {
-                "Show Peercraft"
+                "Show PeerCraft"
             } else {
-                "Hide Peercraft"
+                "Hide PeerCraft"
             };
             vec![
                 StandardItem {
@@ -154,7 +154,7 @@ mod platform {
                 cmd_tx,
                 repaint_ctx,
                 icon,
-                tooltip: "Peercraft — ↓ 0 B/s / ↑ 0 B/s".to_owned(),
+                tooltip: "PeerCraft — ↓ 0 B/s / ↑ 0 B/s".to_owned(),
                 window_hidden: false,
             };
 
@@ -240,7 +240,7 @@ mod platform {
             .name("peercraft-notify".to_owned())
             .spawn(move || {
                 if let Err(err) = notify_rust::Notification::new()
-                    .appname("Peercraft")
+                    .appname("PeerCraft")
                     .summary("Download Complete")
                     .body(&name)
                     .show()

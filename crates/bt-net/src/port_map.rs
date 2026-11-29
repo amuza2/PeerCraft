@@ -66,7 +66,7 @@ async fn map_via_upnp(local_port: u16) -> Result<MappedPort, String> {
             local_port,
             local_addr,
             3600,
-            "Peercraft BitTorrent",
+            "PeerCraft BitTorrent",
         )
         .await
         .map_err(|e| format!("add_port failed: {e}"))?;

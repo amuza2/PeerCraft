@@ -78,7 +78,7 @@ where
 }
 
 fn print_usage() {
-    println!("Peercraft CLI");
+    println!("PeerCraft CLI");
     println!();
     println!("USAGE:");
     println!("  peercraft-cli inspect <file.torrent>");

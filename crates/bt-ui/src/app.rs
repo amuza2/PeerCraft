@@ -231,7 +231,7 @@ impl PeercraftApp {
         let mut logs = VecDeque::with_capacity(200);
         logs.push_back(LogEntry {
             torrent_id: None,
-            message: "Peercraft started (engine ready).".to_owned(),
+            message: "PeerCraft started (engine ready).".to_owned(),
         });
 
         let (notify_err_tx, notify_err_rx) = mpsc::channel();
@@ -426,7 +426,7 @@ impl PeercraftApp {
             .filter(|t| t.status == TorrentStatus::Seeding)
             .count();
         let tooltip = format!(
-            "Peercraft — ↓ {} / ↑ {} ({downloading} down, {seeding} seed)",
+            "PeerCraft — ↓ {} / ↑ {} ({downloading} down, {seeding} seed)",
             format_speed(down_bps),
             format_speed(up_bps),
         );
@@ -873,7 +873,7 @@ impl PeercraftApp {
                     });
 
                     ui.menu_button("Help", |ui| {
-                        if ui.button("About Peercraft").clicked() {
+                        if ui.button("About PeerCraft").clicked() {
                             self.show_about_modal = true;
                             ui.close_menu();
                         }
@@ -2266,12 +2266,12 @@ impl PeercraftApp {
 
         if self.show_about_modal {
             let mut open = true;
-            egui::Window::new("About Peercraft")
+            egui::Window::new("About PeerCraft")
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.heading("Peercraft 0.1.0");
+                    ui.heading("PeerCraft 0.1.0");
                     ui.label("Pure-Rust, engine-first BitTorrent client.");
                     ui.label(
                         "Layered architecture: bt-core / bt-net / bt-storage / bt-engine / bt-ui",

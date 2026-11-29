@@ -1,4 +1,4 @@
-# Peercraft Agent Rules
+# PeerCraft Agent Rules
 
 ## Crate Boundaries (Strict Layering)
 - `bt-core`: Pure-data Rust only. Zero `tokio`, zero networking, zero disk I/O, zero `egui`.

@@ -26,7 +26,7 @@ A fast, lightweight, pure-Rust BitTorrent desktop client and CLI built with [`eg
 
 ## Workspace Architecture
 
-Peercraft enforces strict crate boundaries:
+PeerCraft enforces strict crate boundaries:
 
 | Crate | Responsibility |
 | --- | --- |
