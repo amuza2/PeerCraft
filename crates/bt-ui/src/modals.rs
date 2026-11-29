@@ -62,6 +62,7 @@ pub fn render_preferences_modal(
 
     let vp_id = ViewportId::from_hash_of("peercraft_preferences_viewport");
     let builder = ViewportBuilder::default()
+        .with_app_id(crate::APP_ID)
         .with_title("Preferences")
         .with_inner_size([660.0, 480.0])
         .with_min_inner_size([560.0, 400.0]);
@@ -537,6 +538,7 @@ pub fn render_properties_modal(
 
     let vp_id = ViewportId::from_hash_of(("peercraft_properties_viewport", dialog.info_hash));
     let builder = ViewportBuilder::default()
+        .with_app_id(crate::APP_ID)
         .with_title(format!("{} - Properties", dialog.torrent_name))
         .with_inner_size([520.0, 540.0])
         .with_min_inner_size([440.0, 440.0]);
@@ -1381,6 +1383,7 @@ pub fn render_create_torrent_modal(
 
     let vp_id = ViewportId::from_hash_of("peercraft_create_torrent_viewport");
     let builder = ViewportBuilder::default()
+        .with_app_id(crate::APP_ID)
         .with_title("Create New Torrent")
         .with_inner_size([560.0, 520.0])
         .with_min_inner_size([460.0, 440.0]);

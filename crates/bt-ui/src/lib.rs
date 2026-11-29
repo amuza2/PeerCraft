@@ -1,6 +1,6 @@
 //! `bt-ui`: Thin UI state controller and BitTorrent Classic `egui` frontend.
 //!
-//! Strictly follows PhotoCraft layering: library modules depend only on `bt-core`
+//! Strictly follows PeerCraft layering: library modules depend only on `bt-core`
 //! (never `bt-net` or `bt-storage`), render read-only [`EngineSnapshot`]s,
 //! and dispatch [`EngineCommand`]s to the engine channel.
 
@@ -17,6 +17,13 @@ use std::path::PathBuf;
 use bt_core::{
     AddTorrentOptions, EngineCommand, EngineSnapshot, InfoHash, Metainfo, TorrentPriority,
 };
+
+/// Canonical Linux desktop application ID / X11 `WM_CLASS` matching `StartupWMClass=peercraft`
+/// in `assets/peercraft.desktop`.
+pub const APP_ID: &str = "peercraft";
+
+/// Embedded 128×128 RGBA PNG icon shared by the main window, secondary viewports, and system tray.
+pub const ICON_128_PNG: &[u8] = include_bytes!("../../../assets/icons/peercraft-128.png");
 
 /// Thin UI controller that queues [`EngineCommand`]s and holds the latest [`EngineSnapshot`].
 #[derive(Debug, Default)]
@@ -147,5 +154,15 @@ mod tests {
         assert!(matches!(cmds[0], EngineCommand::AddMagnet { .. }));
         assert!(matches!(cmds[1], EngineCommand::AddTorrentFile { .. }));
         assert!(ui.drain_commands().is_empty());
+    }
+
+    #[test]
+    fn embedded_icon_decodes_as_128x128_rgba_and_app_id_matches_desktop_entry() {
+        assert_eq!(APP_ID, "peercraft");
+        let icon = eframe::icon_data::from_png_bytes(ICON_128_PNG)
+            .expect("assets/icons/peercraft-128.png must decode as valid PNG");
+        assert_eq!(icon.width, 128);
+        assert_eq!(icon.height, 128);
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
     }
 }

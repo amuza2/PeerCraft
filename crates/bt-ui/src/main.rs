@@ -170,14 +170,12 @@ fn main() -> eframe::Result {
         .unwrap_or_else(|_| PathBuf::from("./downloads"));
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_app_id("peercraft")
+        .with_app_id(bt_ui::APP_ID)
         .with_title("PeerCraft")
         .with_inner_size([1120.0, 700.0])
         .with_min_inner_size([760.0, 480.0]);
     let mut tray_icon_rgba: Option<(u32, u32, Vec<u8>)> = None;
-    if let Ok(icon) =
-        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/peercraft-128.png"))
-    {
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(bt_ui::ICON_128_PNG) {
         tray_icon_rgba = Some((icon.width, icon.height, icon.rgba.clone()));
         viewport = viewport.with_icon(icon);
     }

@@ -1760,6 +1760,7 @@ impl PeercraftApp {
 
         let vp_id = egui::ViewportId::from_hash_of("peercraft_add_torrent_viewport");
         let builder = egui::ViewportBuilder::default()
+            .with_app_id(crate::APP_ID)
             .with_title("Add New Torrent")
             .with_inner_size([600.0, 480.0])
             .with_min_inner_size([480.0, 380.0]);

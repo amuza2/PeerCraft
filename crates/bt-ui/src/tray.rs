@@ -66,7 +66,7 @@ mod platform {
 
     impl Tray for PeercraftTray {
         fn id(&self) -> String {
-            "peercraft".to_owned()
+            crate::APP_ID.to_owned()
         }
 
         fn title(&self) -> String {
