@@ -38,6 +38,24 @@ PeerCraft enforces strict crate boundaries:
 | `crates/bt-ui` | Thin `egui`/`eframe` desktop frontend. Never touches sockets or torrent payload files directly. |
 | `crates/bt-cli` | Lightweight CLI (`peercraft-cli`) for inspecting and downloading `.torrent` files. |
 
+## Download & Run (Linux AppImage)
+
+Pre-built portable Linux `x86_64` AppImages (targeting `glibc 2.35`, compatible with Ubuntu 22.04+, Debian 12+, Fedora, and Arch) are published on each GitHub Release:
+
+```bash
+# Download PeerCraft-v0.1.0-x86_64.AppImage from the Releases page, then:
+chmod +x PeerCraft-*-x86_64.AppImage
+./PeerCraft-*-x86_64.AppImage
+```
+
+On minimal systems or containers without `libfuse2`, run with:
+
+```bash
+./PeerCraft-*-x86_64.AppImage --appimage-extract-and-run
+```
+
+For automatic application menu entries, icons, and `.torrent` / `magnet:` desktop integration, you can optionally register the AppImage with [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) or [Gear Lever](https://github.com/mijorus/gearlever).
+
 ## Linux Build Prerequisites
 
 - Rust toolchain (stable, edition 2021)
@@ -60,6 +78,13 @@ Build optimized release binaries and install `peercraft`, the 128×128 desktop i
 ```bash
 cargo build --release -p bt-ui -p bt-cli
 ./scripts/install-linux.sh
+```
+
+To build a portable AppImage locally:
+
+```bash
+cargo build --release --workspace
+./scripts/build-appimage.sh
 ```
 
 ## Usage
