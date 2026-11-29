@@ -1,0 +1,13 @@
+[package]
+name = "bt-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Async networking layer: HTTP/UDP tracker clients and TCP peer wire connections"
+
+[dependencies]
+bt-core = { workspace = true }
+tokio = { workspace = true }
+igd-next = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }

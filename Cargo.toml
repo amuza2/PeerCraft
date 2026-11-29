@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bt-core",
+    "crates/bt-net",
+    "crates/bt-storage",
+    "crates/bt-engine",
+    "crates/bt-cli",
+    "crates/bt-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+bt-core = { path = "crates/bt-core" }
+bt-net = { path = "crates/bt-net" }
+bt-storage = { path = "crates/bt-storage" }
+bt-engine = { path = "crates/bt-engine" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+eframe = "0.31"
+egui = "0.31"
+egui_extras = "0.31"
+rfd = "0.15"
+open = "5"
+igd-next = { version = "0.15", features = ["aio_tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+
+# Compile pure-Rust SHA-1 (`bt-core`) and sequential disk verification (`bt-storage`)
+# at full optimization even in `cargo run` debug builds (~20x faster hash-checking).
+[profile.dev.package.bt-core]
+opt-level = 3
+
+[profile.dev.package.bt-storage]
+opt-level = 3

@@ -1,0 +1,8 @@
+[package]
+name = "bt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-data BitTorrent protocol models, bencode codec, metainfo/magnet parsers, and peer/piece state machines"
+
+[dependencies]

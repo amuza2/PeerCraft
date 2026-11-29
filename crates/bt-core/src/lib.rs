@@ -1,0 +1,34 @@
+//! `bt-core`: Pure-data BitTorrent protocol models and deterministic state machines.
+//!
+//! This crate has zero I/O or networking dependencies so it can be tested deterministically
+//! and shared by `bt-net`, `bt-storage`, and `bt-ui`.
+
+pub mod bencode;
+pub mod bitfield;
+pub mod engine;
+pub mod extension;
+pub mod geoip;
+pub mod magnet;
+pub mod metainfo;
+pub mod peer;
+pub mod peer_client;
+pub mod piece;
+pub mod settings;
+pub mod sha1;
+pub mod speed;
+
+pub use bencode::{BencodeError, BencodeValue};
+pub use bitfield::Bitfield;
+pub use engine::{
+    AddTorrentOptions, EngineCommand, EngineEvent, EngineSnapshot, FileSnapshot, PeerSnapshot,
+    TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+};
+pub use geoip::lookup_country;
+pub use magnet::{MagnetError, MagnetLink};
+pub use metainfo::{FileMode, Info, Metainfo, MetainfoError, TorrentFile};
+pub use peer::{Handshake, PeerId, PeerMessage, PeerState, PeerWireError};
+pub use peer_client::{decode_peer_id, sanitize_client_version};
+pub use piece::{blocks_for_piece, verify_piece, BlockSpec, PiecePicker, DEFAULT_BLOCK_SIZE};
+pub use settings::{EncryptionMode, EngineSettings, ProxyType, TorrentProperties};
+pub use sha1::{sha1, InfoHash, InfoHashError, Sha1};
+pub use speed::SpeedWindow;

@@ -1,0 +1,12 @@
+[package]
+name = "bt-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Async BitTorrent engine orchestrating bt-core, bt-net, and bt-storage"
+
+[dependencies]
+bt-core = { workspace = true }
+bt-net = { workspace = true }
+bt-storage = { workspace = true }
+tokio = { workspace = true }

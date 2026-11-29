@@ -1,0 +1,317 @@
+//! Bencoded session persistence for reloading torrents across restarts.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use bt_core::{bencode, BencodeValue, EngineSettings, TorrentPriority, TorrentStatus};
+
+/// One persisted torrent entry in `session.bencode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTorrent {
+    pub torrent_bytes: Option<Vec<u8>>,
+    pub magnet_uri: Option<String>,
+    pub download_dir: PathBuf,
+    pub status: TorrentStatus,
+    pub priority: TorrentPriority,
+    pub label: Option<String>,
+    pub selected_files: Vec<bool>,
+    /// Fast-resume verified piece bitfield bytes (optional for backwards compatibility).
+    pub verified_bitfield: Option<Vec<u8>>,
+    /// Fast-resume `(file_size, mtime_unix_secs)` per torrent file.
+    pub file_fingerprints: Vec<(u64, u64)>,
+    /// Persisted verified downloaded byte count for fast-resume.
+    pub downloaded_bytes: u64,
+}
+
+/// Default config path for Peercraft's session state file.
+pub fn default_session_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("peercraft").join("session.bencode");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("peercraft")
+                .join("session.bencode");
+        }
+    }
+    PathBuf::from("./peercraft-session.bencode")
+}
+
+/// Default config path for Peercraft's global settings file.
+pub fn default_settings_path() -> PathBuf {
+    default_session_path().with_file_name("settings.bencode")
+}
+
+/// Persists global [`EngineSettings`] atomically to `path`.
+pub fn save_settings(path: &Path, settings: &EngineSettings) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("bencode.tmp");
+    fs::write(&tmp, settings.encode())?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Loads global [`EngineSettings`] from `path`, falling back to defaults if absent.
+pub fn load_settings(path: &Path) -> EngineSettings {
+    match fs::read(path) {
+        Ok(bytes) => EngineSettings::decode(&bytes),
+        Err(_) => EngineSettings::default(),
+    }
+}
+
+/// Persists `entries` atomically to `path`.
+pub fn save_session(path: &Path, entries: &[SavedTorrent]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let list: Vec<BencodeValue> = entries
+        .iter()
+        .map(|entry| {
+            let mut d = BTreeMap::new();
+            if let Some(ref bytes) = entry.torrent_bytes {
+                d.insert(
+                    b"torrent_bytes".to_vec(),
+                    BencodeValue::Bytes(bytes.clone()),
+                );
+            }
+            if let Some(ref uri) = entry.magnet_uri {
+                d.insert(
+                    b"magnet_uri".to_vec(),
+                    BencodeValue::Bytes(uri.as_bytes().to_vec()),
+                );
+            }
+            d.insert(
+                b"download_dir".to_vec(),
+                BencodeValue::Bytes(entry.download_dir.to_string_lossy().as_bytes().to_vec()),
+            );
+            d.insert(
+                b"status".to_vec(),
+                BencodeValue::Bytes(status_to_str(entry.status).as_bytes().to_vec()),
+            );
+            d.insert(
+                b"priority".to_vec(),
+                BencodeValue::Bytes(entry.priority.as_str().as_bytes().to_vec()),
+            );
+            if let Some(ref lbl) = entry.label {
+                d.insert(
+                    b"label".to_vec(),
+                    BencodeValue::Bytes(lbl.as_bytes().to_vec()),
+                );
+            }
+            if !entry.selected_files.is_empty() {
+                let sel: Vec<BencodeValue> = entry
+                    .selected_files
+                    .iter()
+                    .map(|&b| BencodeValue::Int(i64::from(b)))
+                    .collect();
+                d.insert(b"selected_files".to_vec(), BencodeValue::List(sel));
+            }
+            if let Some(ref bf) = entry.verified_bitfield {
+                d.insert(
+                    b"verified_bitfield".to_vec(),
+                    BencodeValue::Bytes(bf.clone()),
+                );
+            }
+            if !entry.file_fingerprints.is_empty() {
+                let fps: Vec<BencodeValue> = entry
+                    .file_fingerprints
+                    .iter()
+                    .map(|&(sz, mt)| {
+                        BencodeValue::List(vec![
+                            BencodeValue::Int(sz as i64),
+                            BencodeValue::Int(mt as i64),
+                        ])
+                    })
+                    .collect();
+                d.insert(b"file_fingerprints".to_vec(), BencodeValue::List(fps));
+            }
+            if entry.downloaded_bytes > 0 {
+                d.insert(
+                    b"downloaded_bytes".to_vec(),
+                    BencodeValue::Int(entry.downloaded_bytes as i64),
+                );
+            }
+            BencodeValue::Dict(d)
+        })
+        .collect();
+
+    let encoded = BencodeValue::List(list).encode();
+    let tmp = path.with_extension("bencode.tmp");
+    fs::write(&tmp, &encoded)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Loads previously saved torrents from `path`. Returns an empty list if not found.
+pub fn load_session(path: &Path) -> Vec<SavedTorrent> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = bencode::decode(&bytes) else {
+        return Vec::new();
+    };
+    let Some(items) = val.as_list() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(d) = item.as_dict() else {
+            continue;
+        };
+        let torrent_bytes = d
+            .get(b"torrent_bytes".as_slice())
+            .and_then(BencodeValue::as_bytes)
+            .map(<[u8]>::to_vec);
+        let magnet_uri = d
+            .get(b"magnet_uri".as_slice())
+            .and_then(BencodeValue::as_str)
+            .map(str::to_owned);
+        if torrent_bytes.is_none() && magnet_uri.is_none() {
+            continue;
+        }
+        let Some(dir_str) = d
+            .get(b"download_dir".as_slice())
+            .and_then(BencodeValue::as_str)
+        else {
+            continue;
+        };
+        let status = d
+            .get(b"status".as_slice())
+            .and_then(BencodeValue::as_str)
+            .map(status_from_str)
+            .unwrap_or(TorrentStatus::Downloading);
+        let priority = d
+            .get(b"priority".as_slice())
+            .and_then(BencodeValue::as_str)
+            .map(TorrentPriority::from_str_lossy)
+            .unwrap_or(TorrentPriority::Normal);
+        let label = d
+            .get(b"label".as_slice())
+            .and_then(BencodeValue::as_str)
+            .map(str::to_owned);
+        let selected_files = d
+            .get(b"selected_files".as_slice())
+            .and_then(BencodeValue::as_list)
+            .map(|l| {
+                l.iter()
+                    .map(|v| v.as_int().unwrap_or(1) != 0)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let verified_bitfield = d
+            .get(b"verified_bitfield".as_slice())
+            .and_then(BencodeValue::as_bytes)
+            .map(<[u8]>::to_vec);
+        let file_fingerprints = d
+            .get(b"file_fingerprints".as_slice())
+            .and_then(BencodeValue::as_list)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|pair| {
+                        let items = pair.as_list()?;
+                        let sz = items.first()?.as_int()? as u64;
+                        let mt = items.get(1)?.as_int()? as u64;
+                        Some((sz, mt))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let downloaded_bytes = d
+            .get(b"downloaded_bytes".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0);
+
+        out.push(SavedTorrent {
+            torrent_bytes,
+            magnet_uri,
+            download_dir: PathBuf::from(dir_str),
+            status,
+            priority,
+            label,
+            selected_files,
+            verified_bitfield,
+            file_fingerprints,
+            downloaded_bytes,
+        });
+    }
+    out
+}
+
+fn status_to_str(status: TorrentStatus) -> &'static str {
+    match status {
+        TorrentStatus::FetchingMetadata => "metadata",
+        TorrentStatus::Checking => "checking",
+        TorrentStatus::Downloading => "downloading",
+        TorrentStatus::Seeding => "seeding",
+        TorrentStatus::Paused => "paused",
+        TorrentStatus::Stopped => "stopped",
+        TorrentStatus::Error => "error",
+    }
+}
+
+fn status_from_str(s: &str) -> TorrentStatus {
+    match s {
+        "metadata" => TorrentStatus::FetchingMetadata,
+        "checking" => TorrentStatus::Checking,
+        "seeding" => TorrentStatus::Seeding,
+        "paused" => TorrentStatus::Paused,
+        "stopped" => TorrentStatus::Stopped,
+        "error" => TorrentStatus::Error,
+        _ => TorrentStatus::Downloading,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_save_and_load_roundtrip() {
+        let path = std::env::temp_dir().join("peercraft-session-roundtrip-test.bencode");
+        let _ = fs::remove_file(&path);
+
+        let entries = vec![
+            SavedTorrent {
+                torrent_bytes: Some(b"raw-torrent".to_vec()),
+                magnet_uri: None,
+                download_dir: PathBuf::from("/tmp/downloads"),
+                status: TorrentStatus::Seeding,
+                priority: TorrentPriority::High,
+                label: Some("Books".to_owned()),
+                selected_files: vec![true, false, true],
+                verified_bitfield: Some(vec![0b1100_0000]),
+                file_fingerprints: vec![(16384, 1_700_000_000)],
+                downloaded_bytes: 16384,
+            },
+            SavedTorrent {
+                torrent_bytes: None,
+                magnet_uri: Some(
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned(),
+                ),
+                download_dir: PathBuf::from("/tmp/downloads"),
+                status: TorrentStatus::Paused,
+                priority: TorrentPriority::Low,
+                label: None,
+                selected_files: Vec::new(),
+                verified_bitfield: None,
+                file_fingerprints: Vec::new(),
+                downloaded_bytes: 0,
+            },
+        ];
+
+        save_session(&path, &entries).unwrap();
+        let loaded = load_session(&path);
+        assert_eq!(loaded, entries);
+        let _ = fs::remove_file(&path);
+    }
+}

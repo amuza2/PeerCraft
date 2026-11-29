@@ -1,0 +1,46 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Peercraft local downloads, torrents, and runtime session/config state
+/downloads/
+*.torrent
+*.magnet
+*.bencode
+*.bencode.tmp
+peercraft-session.bencode*
+session.bencode*
+settings.bencode*
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# Secrets & local environment overrides
+.env
+.env.*
+
+# IDE / Editor directories
+.vscode/
+.idea/
+*.iml
+.zed/
+.fleet/
+
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+# Local agent / AI scratch folders (if any)
+.claude/
+.cursor/
+.gemini/

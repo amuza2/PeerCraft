@@ -1,0 +1,15 @@
+[package]
+name = "bt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line runner for inspecting and downloading .torrent files via bt-engine"
+
+[[bin]]
+name = "peercraft-cli"
+path = "src/main.rs"
+
+[dependencies]
+bt-core = { workspace = true }
+bt-engine = { workspace = true }
+tokio = { workspace = true }

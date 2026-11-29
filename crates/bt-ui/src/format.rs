@@ -1,0 +1,86 @@
+//! Human-readable formatting helpers for sizes, speeds, durations, ETA, and ratios.
+
+/// Formats a byte count using compact desktop units (`B`, `kB`, `MB`, `GB`, `TB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} kB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats a transfer rate in bytes/sec (e.g. `0.0 kB/s`, `4.1 MB/s`).
+pub fn format_speed(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let v = bps as f64;
+    if v >= GB {
+        format!("{:.2} GB/s", v / GB)
+    } else if v >= MB {
+        format!("{:.1} MB/s", v / MB)
+    } else {
+        format!("{:.1} kB/s", v / KB)
+    }
+}
+
+/// Formats an elapsed duration in seconds (e.g. `47s`, `12m 5s`, `2h 4m`).
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Estimates remaining download time, or returns `∞` when speed is zero.
+pub fn format_eta(remaining_bytes: u64, download_rate_bps: u64) -> String {
+    if remaining_bytes == 0 {
+        return "0s".to_owned();
+    }
+    match remaining_bytes.checked_div(download_rate_bps) {
+        Some(secs) => format_duration(secs),
+        None => "∞".to_owned(),
+    }
+}
+
+/// Computes share ratio (`uploaded / downloaded`).
+pub fn format_ratio(uploaded: u64, downloaded: u64) -> String {
+    if downloaded == 0 {
+        "0.000".to_owned()
+    } else {
+        format!("{:.3}", uploaded as f64 / downloaded as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_sizes_speeds_and_eta() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 kB");
+        assert_eq!(format_speed(0), "0.0 kB/s");
+        assert_eq!(format_speed(2 * 1024 * 1024), "2.0 MB/s");
+        assert_eq!(format_duration(47), "47s");
+        assert_eq!(format_duration(2283), "38m 3s");
+        assert_eq!(format_eta(1000, 0), "∞");
+        assert_eq!(format_ratio(500, 1000), "0.500");
+    }
+}
