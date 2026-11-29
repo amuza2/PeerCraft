@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=PeerCraft
+GenericName=BitTorrent Client
+Comment=Pure-Rust BitTorrent desktop client
+Exec=peercraft %U
+Icon=peercraft
+Terminal=false
+Categories=Network;FileTransfer;P2P;
+MimeType=application/x-bittorrent;x-scheme-handler/magnet;
+StartupNotify=true
+StartupWMClass=peercraft

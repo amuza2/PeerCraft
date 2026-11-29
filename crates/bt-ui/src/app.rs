@@ -19,8 +19,8 @@ use crate::flags;
 use crate::format::{format_bytes, format_duration, format_eta, format_ratio, format_speed};
 use crate::icons::{self, Icon};
 use crate::modals::{
-    render_files_tree_tab, render_preferences_modal, render_properties_modal, PrefsTab,
-    PropertiesDialog,
+    render_files_tree_tab, render_preferences_modal, render_properties_modal, FilesTabAction,
+    PrefsTab, PropertiesDialog,
 };
 use crate::PeercraftUi;
 
@@ -38,6 +38,7 @@ pub trait EngineBridge {
     fn inspect_torrent(&self, path: &Path) -> Result<Metainfo, String>;
     fn preview_magnet(&self, uri: &str) -> MagnetPreviewRx;
     fn open_in_folder(&self, path: &Path) -> Result<(), String>;
+    fn open_file(&self, path: &Path) -> Result<(), String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,6 +869,8 @@ impl PeercraftApp {
         let mut peer_action: Option<EngineCommand> = None;
         let mut copy_peer: Option<String> = None;
         let mut edit_trackers_for: Option<TorrentSnapshot> = None;
+        let mut open_file_req: Option<PathBuf> = None;
+        let mut open_folder_req: Option<PathBuf> = None;
 
         egui::TopBottomPanel::bottom("detail_pane")
             .resizable(true)
@@ -923,8 +926,18 @@ impl PeercraftApp {
                         ),
                         DetailTab::Pieces => render_pieces_tab(ui, selected.as_ref()),
                         DetailTab::Files => {
-                            if let Some(cmd) = render_files_tree_tab(ui, selected.as_ref()) {
-                                peer_action = Some(cmd);
+                            if let Some(action) = render_files_tree_tab(ui, selected.as_ref()) {
+                                match action {
+                                    FilesTabAction::UpdateSelection(cmd) => {
+                                        peer_action = Some(cmd);
+                                    }
+                                    FilesTabAction::OpenFile(p) => {
+                                        open_file_req = Some(p);
+                                    }
+                                    FilesTabAction::OpenContainingFolder(p) => {
+                                        open_folder_req = Some(p);
+                                    }
+                                }
                             }
                         }
                         DetailTab::Speed => render_speed_tab(ui, &self.speed_history),
@@ -945,6 +958,16 @@ impl PeercraftApp {
         }
         if let Some(snap) = edit_trackers_for {
             self.properties_dialog = Some(PropertiesDialog::from_snapshot(&snap, true));
+        }
+        if let Some(path) = open_file_req {
+            if let Err(err) = self.bridge.open_file(&path) {
+                self.push_log(self.selected_hash, format!("[files] {err}"));
+            }
+        }
+        if let Some(path) = open_folder_req {
+            if let Err(err) = self.bridge.open_in_folder(&path) {
+                self.push_log(self.selected_hash, format!("[files] {err}"));
+            }
         }
     }
 

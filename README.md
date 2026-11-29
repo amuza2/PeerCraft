@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icons/peercraft-128.png" alt="PeerCraft logo" width="128" height="128" />
+</p>
+
 # PeerCraft
 
 A fast, lightweight, pure-Rust BitTorrent desktop client and CLI built with [`egui`](https://github.com/emilk/egui) / `eframe` and `tokio`, featuring a classic BitTorrent-style interface and a strict layered Cargo workspace architecture.

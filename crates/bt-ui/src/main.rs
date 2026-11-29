@@ -66,8 +66,19 @@ impl EngineBridge for LiveEngineBridge {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.to_path_buf())
         };
+        if !target.exists() {
+            return Err(format!("folder not on disk yet: {}", target.display()));
+        }
         let abs = fs::canonicalize(&target).unwrap_or(target);
-        open::that(&abs).map_err(|e| format!("{}: {e}", abs.display()))
+        open::that_detached(&abs).map_err(|e| format!("{}: {e}", abs.display()))
+    }
+
+    fn open_file(&self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Err(format!("file not on disk yet: {}", path.display()));
+        }
+        let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        open::that_detached(&abs).map_err(|e| format!("{}: {e}", abs.display()))
     }
 }
 
@@ -97,11 +108,19 @@ fn main() -> eframe::Result {
         .map(|cwd| cwd.join("downloads"))
         .unwrap_or_else(|_| PathBuf::from("./downloads"));
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("peercraft")
+        .with_title("Peercraft")
+        .with_inner_size([1120.0, 700.0])
+        .with_min_inner_size([760.0, 480.0]);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/peercraft-128.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Peercraft")
-            .with_inner_size([1120.0, 700.0])
-            .with_min_inner_size([760.0, 480.0]),
+        viewport,
         ..Default::default()
     };
 

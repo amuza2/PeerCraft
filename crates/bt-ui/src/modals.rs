@@ -2,13 +2,18 @@
 //! plus the hierarchical collapsible Files tab with per-file and per-folder checkboxes.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
     EncryptionMode, EngineCommand, EngineSettings, InfoHash, ProxyType, TorrentProperties,
     TorrentSnapshot,
 };
-use egui::{Align, Color32, Frame, Layout, RichText, Vec2, ViewportBuilder, ViewportId};
+use egui::{
+    Align, Color32, CursorIcon, Frame, Id, Layout, RichText, Sense, Stroke, Vec2, ViewportBuilder,
+    ViewportId,
+};
+use egui_extras::{Column, TableBuilder};
 
 use crate::format::format_bytes;
 
@@ -682,28 +687,51 @@ fn render_props_advanced_tab(ui: &mut egui::Ui, dialog: &PropertiesDialog) {
     });
 }
 
+/// Action returned by [`render_files_tree_tab`].
+pub enum FilesTabAction {
+    UpdateSelection(EngineCommand),
+    OpenFile(PathBuf),
+    OpenContainingFolder(PathBuf),
+}
+
 #[derive(Default)]
 struct FolderNode {
     subfolders: BTreeMap<String, FolderNode>,
-    files: Vec<(usize, String, u64)>,
+    files: Vec<(usize, String, String, u64, u64)>, // (idx, name, rel_path, size, byte_offset)
 }
 
 impl FolderNode {
-    fn insert(&mut self, segments: &[&str], file_idx: usize, size: u64) {
+    fn insert(
+        &mut self,
+        segments: &[&str],
+        file_idx: usize,
+        rel_path: &str,
+        size: u64,
+        byte_offset: u64,
+    ) {
         if let Some((&first, rest)) = segments.split_first() {
             if rest.is_empty() {
-                self.files.push((file_idx, first.to_owned(), size));
+                self.files.push((
+                    file_idx,
+                    first.to_owned(),
+                    rel_path.to_owned(),
+                    size,
+                    byte_offset,
+                ));
             } else {
-                self.subfolders
-                    .entry(first.to_owned())
-                    .or_default()
-                    .insert(rest, file_idx, size);
+                self.subfolders.entry(first.to_owned()).or_default().insert(
+                    rest,
+                    file_idx,
+                    rel_path,
+                    size,
+                    byte_offset,
+                );
             }
         }
     }
 
     fn collect_file_indices(&self, out: &mut Vec<usize>) {
-        for &(idx, _, _) in &self.files {
+        for &(idx, _, _, _, _) in &self.files {
             out.push(idx);
         }
         for sub in self.subfolders.values() {
@@ -712,18 +740,104 @@ impl FolderNode {
     }
 
     fn total_size(&self) -> u64 {
-        let own: u64 = self.files.iter().map(|(_, _, sz)| *sz).sum();
+        let own: u64 = self.files.iter().map(|(_, _, _, sz, _)| *sz).sum();
         let sub: u64 = self.subfolders.values().map(FolderNode::total_size).sum();
         own + sub
     }
 }
 
-/// Renders the hierarchical, collapsible **Files** tab with checkboxes in the first column.
-/// Checking/unchecking a folder toggles all child files and returns `SetSelectedFiles`.
+enum FlatFileRow {
+    Folder {
+        depth: usize,
+        key: String,
+        name: String,
+        size: u64,
+        child_indices: Vec<usize>,
+        expanded: bool,
+    },
+    File {
+        depth: usize,
+        idx: usize,
+        name: String,
+        rel_path: String,
+        size: u64,
+        done_pct: f32,
+    },
+}
+
+fn resolve_file_path(t: &TorrentSnapshot, rel_path: &str) -> PathBuf {
+    if t.files.len() == 1 && !rel_path.contains('/') && rel_path == t.name {
+        t.save_path.clone()
+    } else {
+        let mut p = t.save_path.clone();
+        for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+            p.push(seg);
+        }
+        p
+    }
+}
+
+fn file_done_pct(t: &TorrentSnapshot, byte_offset: u64, size: u64) -> f32 {
+    if size == 0 {
+        return if t.progress >= 1.0 { 100.0 } else { 0.0 };
+    }
+    if t.piece_length == 0 || t.num_pieces == 0 {
+        return t.progress * 100.0;
+    }
+    let first_piece = (byte_offset / t.piece_length) as usize;
+    let last_piece = ((byte_offset + size - 1) / t.piece_length) as usize;
+    let end_piece = last_piece.min(t.num_pieces.saturating_sub(1));
+    let total = end_piece.saturating_sub(first_piece) + 1;
+    let have = (first_piece..=end_piece)
+        .filter(|&p| t.pieces.has_piece(p))
+        .count();
+    (have as f32 / total as f32) * 100.0
+}
+
+fn flatten_folder_rows(
+    ui: &egui::Ui,
+    t: &TorrentSnapshot,
+    node: &FolderNode,
+    depth: usize,
+    prefix: &str,
+    out: &mut Vec<FlatFileRow>,
+) {
+    for (folder_name, sub) in &node.subfolders {
+        let key = format!("{prefix}/{folder_name}");
+        let state_id = Id::new(("files_folder_open", t.info_hash, &key));
+        let expanded = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(true);
+        let mut child_indices = Vec::new();
+        sub.collect_file_indices(&mut child_indices);
+        out.push(FlatFileRow::Folder {
+            depth,
+            key: key.clone(),
+            name: folder_name.clone(),
+            size: sub.total_size(),
+            child_indices,
+            expanded,
+        });
+        if expanded {
+            flatten_folder_rows(ui, t, sub, depth + 1, &key, out);
+        }
+    }
+    for (idx, name, rel_path, size, offset) in &node.files {
+        out.push(FlatFileRow::File {
+            depth,
+            idx: *idx,
+            name: name.clone(),
+            rel_path: rel_path.clone(),
+            size: *size,
+            done_pct: file_done_pct(t, *offset, *size),
+        });
+    }
+}
+
+/// Renders the aligned, collapsible **Files** table with checkboxes, clickable filenames
+/// to open files in the OS default app, and a right-click context menu.
 pub fn render_files_tree_tab(
     ui: &mut egui::Ui,
     selected: Option<&TorrentSnapshot>,
-) -> Option<EngineCommand> {
+) -> Option<FilesTabAction> {
     let Some(t) = selected else {
         ui.label("Select a torrent to view files.");
         return None;
@@ -735,11 +849,15 @@ pub fn render_files_tree_tab(
 
     let mut mask: Vec<bool> = t.files.iter().map(|f| f.selected).collect();
     let mut changed = false;
+    let mut open_file_path: Option<PathBuf> = None;
+    let mut open_folder_path: Option<PathBuf> = None;
 
     let mut root = FolderNode::default();
+    let mut cursor = 0u64;
     for (idx, f) in t.files.iter().enumerate() {
         let segs: Vec<&str> = f.path.split('/').filter(|s| !s.is_empty()).collect();
-        root.insert(&segs, idx, f.size);
+        root.insert(&segs, idx, &f.path, f.size, cursor);
+        cursor = cursor.saturating_add(f.size);
     }
 
     ui.horizontal(|ui| {
@@ -754,67 +872,187 @@ pub fn render_files_tree_tab(
     });
     ui.separator();
 
-    render_folder_contents(ui, &root, &mut mask, &mut changed, "root");
+    let mut flat_rows = Vec::new();
+    flatten_folder_rows(ui, t, &root, 0, "root", &mut flat_rows);
+    let mut toggle_folder: Option<(String, bool)> = None;
 
-    if changed {
-        Some(EngineCommand::SetSelectedFiles {
-            info_hash: t.info_hash,
-            selected_files: mask,
-        })
-    } else {
-        None
-    }
-}
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .vscroll(false)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .sense(Sense::click())
+            .column(Column::initial(400.0).at_least(180.0))
+            .column(Column::initial(92.0).at_least(65.0))
+            .column(Column::initial(72.0).at_least(55.0))
+            .header(20.0, |mut header| {
+                header.col(|ui| {
+                    ui.add(egui::Label::new(RichText::new("Name").strong()).selectable(false));
+                });
+                header.col(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new("Size").strong()).selectable(false));
+                    });
+                });
+                header.col(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new("Done").strong()).selectable(false));
+                    });
+                });
+            })
+            .body(|mut body| {
+                for item in &flat_rows {
+                    match item {
+                        FlatFileRow::Folder {
+                            depth,
+                            key,
+                            name,
+                            size,
+                            child_indices,
+                            expanded,
+                        } => {
+                            let all_checked = !child_indices.is_empty()
+                                && child_indices
+                                    .iter()
+                                    .all(|&i| mask.get(i).copied().unwrap_or(true));
+                            let mut folder_checked = all_checked;
+                            body.row(20.0, |mut row| {
+                                row.col(|ui| {
+                                    ui.add_space((*depth as f32) * 16.0);
+                                    if ui.checkbox(&mut folder_checked, "").changed() {
+                                        for &idx in child_indices {
+                                            if let Some(slot) = mask.get_mut(idx) {
+                                                *slot = folder_checked;
+                                            }
+                                        }
+                                        changed = true;
+                                    }
+                                    let arrow = if *expanded { "▾" } else { "▸" };
+                                    let btn = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{arrow} {name}")).strong(),
+                                            )
+                                            .selectable(false)
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if btn.clicked() {
+                                        toggle_folder = Some((key.clone(), !expanded));
+                                    }
+                                });
+                                row.col(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(format_bytes(*size)).selectable(false),
+                                        );
+                                    });
+                                });
+                                row.col(|_ui| {});
+                            });
+                        }
+                        FlatFileRow::File {
+                            depth,
+                            idx,
+                            name,
+                            rel_path,
+                            size,
+                            done_pct,
+                        } => {
+                            let mut checked = mask.get(*idx).copied().unwrap_or(true);
+                            let full_path = resolve_file_path(t, rel_path);
+                            body.row(20.0, |mut row| {
+                                row.col(|ui| {
+                                    ui.add_space((*depth as f32) * 16.0);
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        if let Some(slot) = mask.get_mut(*idx) {
+                                            *slot = checked;
+                                        }
+                                        changed = true;
+                                    }
+                                    let is_hovered =
+                                        ui.rect_contains_pointer(ui.available_rect_before_wrap());
+                                    let rt = if is_hovered {
+                                        RichText::new(name).underline()
+                                    } else {
+                                        RichText::new(name)
+                                    };
+                                    let lbl = ui
+                                        .add(
+                                            egui::Label::new(rt)
+                                                .selectable(false)
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(full_path.to_string_lossy());
+                                    if lbl.clicked() || lbl.double_clicked() {
+                                        open_file_path = Some(full_path.clone());
+                                    }
+                                    lbl.context_menu(|ui| {
+                                        if ui.button("Open").clicked() {
+                                            open_file_path = Some(full_path.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Open Containing Folder").clicked() {
+                                            open_folder_path = Some(full_path.clone());
+                                            ui.close_menu();
+                                        }
+                                    });
+                                });
+                                row.col(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(format_bytes(*size)).selectable(false),
+                                        );
+                                    });
+                                });
+                                row.col(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(format!("{done_pct:.1}%"))
+                                                .selectable(false),
+                                        );
+                                    });
+                                });
 
-fn render_folder_contents(
-    ui: &mut egui::Ui,
-    node: &FolderNode,
-    mask: &mut [bool],
-    changed: &mut bool,
-    id_prefix: &str,
-) {
-    for (folder_name, sub) in &node.subfolders {
-        let mut child_indices = Vec::new();
-        sub.collect_file_indices(&mut child_indices);
-        let all_checked = !child_indices.is_empty()
-            && child_indices
-                .iter()
-                .all(|&i| mask.get(i).copied().unwrap_or(true));
-        let mut folder_checked = all_checked;
-        let folder_size = format_bytes(sub.total_size());
-
-        ui.horizontal(|ui| {
-            if ui.checkbox(&mut folder_checked, "").changed() {
-                for &idx in &child_indices {
-                    if let Some(slot) = mask.get_mut(idx) {
-                        *slot = folder_checked;
+                                let resp = row.response();
+                                resp.context_menu(|ui| {
+                                    if ui.button("Open").clicked() {
+                                        open_file_path = Some(full_path.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Open Containing Folder").clicked() {
+                                        open_folder_path = Some(full_path.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+                            });
+                        }
                     }
                 }
-                *changed = true;
-            }
-            let sub_id = format!("{id_prefix}/{folder_name}");
-            egui::CollapsingHeader::new(format!("{folder_name}  ({folder_size})"))
-                .id_salt(&sub_id)
-                .default_open(true)
-                .show(ui, |ui| {
-                    render_folder_contents(ui, sub, mask, changed, &sub_id);
-                });
-        });
+            });
+    });
+
+    if let Some((key, next_open)) = toggle_folder {
+        let state_id = Id::new(("files_folder_open", t.info_hash, key));
+        ui.data_mut(|d| d.insert_temp(state_id, next_open));
     }
 
-    for (idx, file_name, size) in &node.files {
-        let mut checked = mask.get(*idx).copied().unwrap_or(true);
-        ui.horizontal(|ui| {
-            if ui.checkbox(&mut checked, "").changed() {
-                if let Some(slot) = mask.get_mut(*idx) {
-                    *slot = checked;
-                }
-                *changed = true;
-            }
-            ui.add(egui::Label::new(file_name).selectable(false));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::Label::new(format_bytes(*size)).selectable(false));
-            });
-        });
+    if let Some(p) = open_file_path {
+        Some(FilesTabAction::OpenFile(p))
+    } else if let Some(p) = open_folder_path {
+        Some(FilesTabAction::OpenContainingFolder(p))
+    } else if changed {
+        Some(FilesTabAction::UpdateSelection(
+            EngineCommand::SetSelectedFiles {
+                info_hash: t.info_hash,
+                selected_files: mask,
+            },
+        ))
+    } else {
+        None
     }
 }
