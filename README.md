@@ -6,6 +6,11 @@
 
 A fast, lightweight, pure-Rust BitTorrent desktop client and CLI built with [`egui`](https://github.com/emilk/egui) / `eframe` and `tokio`, featuring a classic BitTorrent-style interface and a strict layered Cargo workspace architecture.
 
+<p>
+  <img width="1129" height="749" alt="PeerCraft_client" src="https://github.com/user-attachments/assets/8ef88568-fcc0-4750-8da3-a9af9781b543" />
+</p>
+
+
 ## Features
 
 - **BitTorrent Protocol Support**
