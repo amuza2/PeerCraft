@@ -7,15 +7,25 @@ BIN_DIR="$PREFIX/bin"
 APPS_DIR="$PREFIX/share/applications"
 ICONS_DIR="$PREFIX/share/icons/hicolor"
 PIXMAPS_DIR="$PREFIX/share/pixmaps"
-BIN_SRC="$REPO_ROOT/target/release/bt-ui"
 
-if [[ ! -x "$BIN_SRC" ]]; then
-    echo "error: release binary not found at $BIN_SRC" >&2
+if [[ -x "$REPO_ROOT/target/release/bt-ui" ]]; then
+    BIN_SRC="$REPO_ROOT/target/release/bt-ui"
+elif [[ -x "$REPO_ROOT/peercraft" ]]; then
+    BIN_SRC="$REPO_ROOT/peercraft"
+else
+    echo "error: release binary not found at $REPO_ROOT/target/release/bt-ui or $REPO_ROOT/peercraft" >&2
     echo "hint: build it first with: cargo build --release -p bt-ui" >&2
     exit 1
 fi
 
 install -Dm755 "$BIN_SRC" "$BIN_DIR/peercraft"
+
+if [[ -x "$REPO_ROOT/target/release/peercraft-cli" ]]; then
+    install -Dm755 "$REPO_ROOT/target/release/peercraft-cli" "$BIN_DIR/peercraft-cli"
+elif [[ -x "$REPO_ROOT/peercraft-cli" ]]; then
+    install -Dm755 "$REPO_ROOT/peercraft-cli" "$BIN_DIR/peercraft-cli"
+fi
+
 install -Dm644 "$REPO_ROOT/assets/icons/peercraft-128.png" "$ICONS_DIR/128x128/apps/peercraft.png"
 
 for size in 16 32 48 64 256 512; do
