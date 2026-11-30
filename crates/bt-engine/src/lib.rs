@@ -53,15 +53,27 @@ const PIECE_BLOCK_TIMEOUT: Duration = Duration::from_secs(12);
 const CHOKE_ROTATE_TIMEOUT: Duration = Duration::from_secs(15);
 const FAST_CHOKE_ROTATE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
-const SEEDING_REANNOUNCE_INTERVAL: Duration = Duration::from_secs(300);
+/// How often a seeding torrent checks whether any tracker's `next_announce_at` has elapsed.
+const SEEDING_REANNOUNCE_INTERVAL: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(75);
 const PEX_INTERVAL: Duration = Duration::from_secs(60);
 const DHT_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const SCRAPE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_PEX_PEERS_PER_MSG: usize = 50;
 const DHT_FAST_QUERY_INTERVAL: Duration = Duration::from_secs(15);
-const DHT_QUERY_INTERVAL: Duration = Duration::from_secs(45);
-const DHT_SEEDING_QUERY_INTERVAL: Duration = Duration::from_secs(3 * 60);
+/// Minimum spacing between DHT `get_peers` lookups for a torrent that is downloading with
+/// fewer than [`DHT_HEALTHY_PEER_COUNT`] connected peers.
+const DHT_LOW_PEER_LOOKUP_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum spacing between DHT lookups for a healthy (>= [`DHT_HEALTHY_PEER_COUNT`] peers) or
+/// seeding torrent.
+const DHT_HEALTHY_LOOKUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DHT_HEALTHY_PEER_COUNT: usize = 3;
+/// Floor for the periodic re-announce interval of a working tracker, regardless of the
+/// advertised `interval` and whether we currently have any peers.
+const TRACKER_MIN_ANNOUNCE_SECS: u64 = 300;
+/// Floor for `min interval` between any two announces to the same tracker, including manual
+/// **Reannounce** and start/completion events.
+const TRACKER_EVENT_MIN_GAP_SECS: u64 = 60;
 const DHT_WARM_NODE_THRESHOLD: usize = 16;
 const KNOWN_SEEDER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const BAD_PEER_COOLDOWNS: [Duration; 2] = [
@@ -69,6 +81,35 @@ const BAD_PEER_COOLDOWNS: [Duration; 2] = [
     Duration::from_secs(30 * 60), // 2nd disconnect: 30 minutes
 ];
 const BAD_PEER_SESSION_BAN_STRIKES: u32 = 3;
+
+/// Per-tracker announce schedule (per torrent, keyed by normalized tracker URL).
+#[derive(Debug, Clone, Copy)]
+struct TrackerSchedule {
+    /// When the last successful announce completed.
+    last_announce_at: Instant,
+    /// Earliest time a *periodic* announce may fire again.
+    next_announce_at: Instant,
+    /// Minimum gap before a manual/event announce may bypass `next_announce_at`
+    /// (the tracker's `min interval`, never below [`TRACKER_EVENT_MIN_GAP_SECS`]).
+    min_interval: Duration,
+}
+
+/// Seconds until the next periodic announce for a tracker that reported `interval` and an
+/// optional `min interval`: `interval.max(min_interval.unwrap_or(300)).max(300)`.
+fn tracker_next_announce_secs(interval: u64, min_interval: Option<u64>) -> u64 {
+    interval
+        .max(min_interval.unwrap_or(TRACKER_MIN_ANNOUNCE_SECS))
+        .max(TRACKER_MIN_ANNOUNCE_SECS)
+}
+
+/// Minimum spacing between DHT `get_peers` lookups for one torrent.
+fn dht_lookup_cooldown(seeding: bool, connected_peers: usize) -> Duration {
+    if seeding || connected_peers >= DHT_HEALTHY_PEER_COUNT {
+        DHT_HEALTHY_LOOKUP_INTERVAL
+    } else {
+        DHT_LOW_PEER_LOOKUP_INTERVAL
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BadPeerPenalty {
@@ -648,6 +689,9 @@ struct SharedDownloadState {
     peer_corrupt_piece_strikes: HashMap<IpAddr, u32>,
     /// Per-torrent tracker failure state: `(consecutive_failures, backoff_until, last_error)`.
     tracker_failures: HashMap<String, (u32, Option<Instant>, Option<String>)>,
+    /// Per-torrent, per-tracker `next_announce_at` / `min_interval` schedule (successful
+    /// announces only; failures are governed by `tracker_failures` backoff).
+    tracker_schedule: HashMap<String, TrackerSchedule>,
     has_waiting_peers: bool,
     global_conns: SharedGlobalConns,
     tracker_sem: Arc<Semaphore>,
@@ -926,6 +970,96 @@ impl SharedDownloadState {
     fn record_tracker_success(&mut self, url: &str) {
         self.tracker_failures.remove(url);
         lock_dead_trackers(&self.dead_trackers).remove(url);
+    }
+
+    /// Records a successful announce for `url` and schedules the next periodic announce.
+    /// Returns the number of seconds until `next_announce_at`.
+    fn record_tracker_schedule(
+        &mut self,
+        url: &str,
+        interval: u64,
+        min_interval: Option<u64>,
+    ) -> u64 {
+        self.record_tracker_schedule_at(url, interval, min_interval, Instant::now())
+    }
+
+    fn record_tracker_schedule_at(
+        &mut self,
+        url: &str,
+        interval: u64,
+        min_interval: Option<u64>,
+        now: Instant,
+    ) -> u64 {
+        let secs = tracker_next_announce_secs(interval, min_interval);
+        self.tracker_schedule.insert(
+            url.to_owned(),
+            TrackerSchedule {
+                last_announce_at: now,
+                next_announce_at: now + Duration::from_secs(secs),
+                min_interval: Duration::from_secs(
+                    min_interval.unwrap_or(0).max(TRACKER_EVENT_MIN_GAP_SECS),
+                ),
+            },
+        );
+        secs
+    }
+
+    /// `true` when a *periodic* announce to `url` is due (never announced, or
+    /// `next_announce_at` has elapsed).
+    fn tracker_periodic_due(&self, url: &str) -> bool {
+        self.tracker_periodic_due_at(url, Instant::now())
+    }
+
+    fn tracker_periodic_due_at(&self, url: &str, now: Instant) -> bool {
+        self.tracker_schedule
+            .get(url)
+            .is_none_or(|s| now >= s.next_announce_at)
+    }
+
+    /// `true` when a manual **Reannounce** or start/completion event may bypass
+    /// `next_announce_at` (respecting `min_interval.max(60s)` since the last announce).
+    fn tracker_event_allowed(&self, url: &str) -> bool {
+        self.tracker_event_allowed_at(url, Instant::now())
+    }
+
+    fn tracker_event_allowed_at(&self, url: &str, now: Instant) -> bool {
+        self.tracker_schedule
+            .get(url)
+            .is_none_or(|s| now.saturating_duration_since(s.last_announce_at) >= s.min_interval)
+    }
+
+    /// Seconds until the next periodic announce for `url` (0 when unscheduled / due).
+    fn tracker_remaining_secs(&self, url: &str) -> u64 {
+        self.tracker_schedule.get(url).map_or(0, |s| {
+            s.next_announce_at
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+        })
+    }
+
+    /// Claims the right to run a DHT `get_peers` lookup for this torrent now. Returns `false`
+    /// for private torrents, when DHT is disabled for the torrent, or while the per-torrent
+    /// cooldown (60 s downloading with < 3 peers, 5 min when healthy or seeding) is active.
+    /// `last_dht_query` is stamped here, *before* the query is spawned, so concurrent
+    /// triggers can never launch duplicate lookups.
+    fn try_start_dht_lookup(&mut self) -> bool {
+        self.try_start_dht_lookup_at(Instant::now())
+    }
+
+    fn try_start_dht_lookup_at(&mut self, now: Instant) -> bool {
+        if !self.properties.enable_dht || self.meta.info.private {
+            return false;
+        }
+        let seeding = self.is_wanted_complete();
+        let cooldown = dht_lookup_cooldown(seeding, self.peers.len());
+        if self
+            .last_dht_query
+            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+        {
+            return false;
+        }
+        self.last_dht_query = Some(now);
+        true
     }
 
     /// Records a tracker failure and returns `(should_log, entered_long_backoff)`.
@@ -1858,6 +1992,23 @@ impl TorrentEngine {
                             }
                             EngineCommand::AnnounceTracker { info_hash, url } => {
                                 if let Some(entry) = torrents.get_mut(&info_hash) {
+                                    // A manual reannounce may bypass `next_announce_at` but must
+                                    // still respect `min_interval.max(60s)` after a success.
+                                    if let Some(shared) = entry.shared.as_ref() {
+                                        let mut st = lock_state(shared);
+                                        st.clear_tracker_backoff(&url);
+                                        if !st.tracker_event_allowed(&url) {
+                                            drop(st);
+                                            log_event(
+                                                &event_tx_bg,
+                                                info_hash,
+                                                format!(
+                                                    "[tracker] manual announce to {url} skipped (min interval not elapsed)"
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                    }
                                     if let Some(old) =
                                         tracker_tasks.remove(&(info_hash, url.clone()))
                                     {
@@ -1961,6 +2112,11 @@ impl TorrentEngine {
                                                     let peers = resp.peers.len();
                                                     let (fed, seeding_now) = {
                                                         let mut st = lock_state(&shared_tr);
+                                                        let next_secs = st.record_tracker_schedule(
+                                                            &url_task,
+                                                            resp.interval,
+                                                            resp.min_interval,
+                                                        );
                                                         st.seeds = st.seeds.max(seeds);
                                                         if let Some(tr) = st
                                                             .trackers
@@ -1971,7 +2127,7 @@ impl TorrentEngine {
                                                             tr.is_error = false;
                                                             tr.seeds = seeds;
                                                             tr.peers = peers;
-                                                            tr.update_in_secs = resp.interval.max(60);
+                                                            tr.update_in_secs = next_secs;
                                                             tr.status = "working".to_owned();
                                                         }
                                                         let mut fed = 0usize;
@@ -2068,7 +2224,34 @@ impl TorrentEngine {
                                         .iter()
                                         .map(|t| t.url.clone())
                                         .collect();
+                                    // Trackers that announced successfully less than
+                                    // `min_interval.max(60s)` ago are left untouched.
+                                    let throttled: HashSet<String> = entry
+                                        .shared
+                                        .as_ref()
+                                        .map(|shared| {
+                                            let mut st = lock_state(shared);
+                                            st.clear_tracker_backoffs();
+                                            urls.iter()
+                                                .filter(|u| !st.tracker_event_allowed(u))
+                                                .cloned()
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if !throttled.is_empty() {
+                                        log_event(
+                                            &event_tx_bg,
+                                            info_hash,
+                                            format!(
+                                                "[tracker] manual announce skipped for {} tracker(s) (min interval not elapsed)",
+                                                throttled.len()
+                                            ),
+                                        );
+                                    }
                                     for tr in &mut entry.snapshot.trackers {
+                                        if throttled.contains(&tr.url) {
+                                            continue;
+                                        }
                                         if is_udp_tracker_url(&tr.url) && !udp_ok {
                                             tr.announcing = false;
                                             tr.is_error = false;
@@ -2086,6 +2269,9 @@ impl TorrentEngine {
                                             let mut st = lock_state(shared);
                                             st.clear_tracker_backoffs();
                                             for tr in &mut st.trackers {
+                                                if throttled.contains(&tr.url) {
+                                                    continue;
+                                                }
                                                 if is_udp_tracker_url(&tr.url) && !udp_ok {
                                                     tr.announcing = false;
                                                     tr.is_error = false;
@@ -2112,6 +2298,9 @@ impl TorrentEngine {
                                             )
                                         };
                                         for url in urls {
+                                            if throttled.contains(&url) {
+                                                continue;
+                                            }
                                             if let Some(old) =
                                                 tracker_tasks.remove(&(info_hash, url.clone()))
                                             {
@@ -2162,6 +2351,11 @@ impl TorrentEngine {
                                                         let peers = resp.peers.len();
                                                         let (fed, seeding_now) = {
                                                             let mut st = lock_state(&shared_tr);
+                                                            let next_secs = st.record_tracker_schedule(
+                                                                &url_task,
+                                                                resp.interval,
+                                                                resp.min_interval,
+                                                            );
                                                             st.seeds = st.seeds.max(seeds);
                                                             if let Some(tr) = st
                                                                 .trackers
@@ -2172,8 +2366,7 @@ impl TorrentEngine {
                                                                 tr.is_error = false;
                                                                 tr.seeds = seeds;
                                                                 tr.peers = peers;
-                                                                tr.update_in_secs =
-                                                                    resp.interval.max(60);
+                                                                tr.update_in_secs = next_secs;
                                                                 tr.status = "working".to_owned();
                                                             }
                                                             let mut fed = 0usize;
@@ -3565,6 +3758,7 @@ fn build_shared_state(
         piece_tainted_peers: HashMap::new(),
         peer_corrupt_piece_strikes: HashMap::new(),
         tracker_failures: HashMap::new(),
+        tracker_schedule: HashMap::new(),
         has_waiting_peers: false,
         global_conns: res.global_conns,
         tracker_sem: res.tracker_sem,
@@ -5874,6 +6068,20 @@ fn spawn_torrent_worker(
                     updated_initial_tracker_rows = true;
                     continue;
                 }
+                if !lock_state(&shared).tracker_event_allowed(url) {
+                    // Resumed/restarted right after a successful announce: honour the
+                    // tracker's `min interval` instead of re-announcing immediately.
+                    let mut st = lock_state(&shared);
+                    let rem_secs = st.tracker_remaining_secs(url);
+                    if let Some(tr) = st.trackers.iter_mut().find(|t| &t.url == url) {
+                        tr.announcing = false;
+                        tr.is_error = false;
+                        tr.update_in_secs = rem_secs;
+                        tr.status = "working".to_owned();
+                    }
+                    updated_initial_tracker_rows = true;
+                    continue;
+                }
                 let url_owned = url.clone();
                 let req_clone = req.clone();
                 let sem_clone = Arc::clone(&tracker_sem);
@@ -5943,7 +6151,12 @@ fn spawn_torrent_worker(
             dht_tick.tick().await; // consume immediate tick when DHT is inactive or private
         } else if has_initial_dht_nodes && !started_as_seeder {
             // Fire an immediate t=0 DHT get_peers query in parallel with bootstrap using persisted/live nodes.
-            if let Some(client) = lock_dht(&dht).clone() {
+            let dht_client = if lock_state(&shared).try_start_dht_lookup() {
+                lock_dht(&dht).clone()
+            } else {
+                None
+            };
+            if let Some(client) = dht_client {
                 let shared_dht = Arc::clone(&shared);
                 let event_dht = event_tx.clone();
                 tokio::spawn(async move {
@@ -5955,8 +6168,7 @@ fn spawn_torrent_worker(
                     let res = client.get_peers_with_tokens(info_hash).await;
                     let mut fed = 0usize;
                     {
-                        let mut st = lock_state(&shared_dht);
-                        st.last_dht_query = Some(Instant::now());
+                        let st = lock_state(&shared_dht);
                         for p in res.peers {
                             if !st.peers.contains_key(&p) && !st.is_on_bad_peer_cooldown(&p) {
                                 let _ = st.peer_feed_tx.send(p);
@@ -6103,13 +6315,15 @@ fn spawn_torrent_worker(
                                 {
                                     let mut st = lock_state(&shared);
                                     st.record_tracker_success(&url);
+                                    let next_secs =
+                                        st.record_tracker_schedule(&url, resp.interval, resp.min_interval);
                                     st.seeds = st.seeds.max(seeds as usize);
                                     if let Some(tr) = st.trackers.iter_mut().find(|t| t.url == url) {
                                         tr.announcing = false;
                                         tr.is_error = false;
                                         tr.seeds = seeds as usize;
                                         tr.peers = resp.peers.len();
-                                        tr.update_in_secs = resp.interval.max(60);
+                                        tr.update_in_secs = next_secs;
                                         tr.status = "working".to_owned();
                                     }
                                 }
@@ -6212,36 +6426,20 @@ fn spawn_torrent_worker(
                         if client.node_count() == 0 && client.seed_node_count() == 0 {
                             continue;
                         }
+                        // Claim the per-torrent DHT lookup slot *before* spawning so repeated
+                        // triggers (tick, warm-up, zero-peer retry) can never duplicate a lookup.
+                        let (should_query, seeding_now, connected_count) = {
+                            let mut st = lock_state(&shared);
+                            let run = st.try_start_dht_lookup();
+                            (run, st.is_wanted_complete(), st.peers.len())
+                        };
+                        if !should_query {
+                            continue;
+                        }
                         // Run DHT get_peers (+ throttled announce_peer) in the background so it NEVER blocks tracker streaming or peer dialing.
                         let shared_dht = Arc::clone(&shared);
                         let event_dht = event_tx.clone();
                         tokio::spawn(async move {
-                            let (seeding_now, connected_count, should_query) = {
-                                let mut st = lock_state(&shared_dht);
-                                let seeding = st.is_wanted_complete();
-                                let allowed = st.properties.enable_dht && !st.meta.info.private;
-                                let now_ms = st.now_ms();
-                                let down_bps = st.down_speed.rate_bps(now_ms);
-                                let connected = st.peers.len();
-                                let min_interval = if seeding {
-                                    DHT_SEEDING_QUERY_INTERVAL
-                                } else if down_bps == 0 || connected < 4 {
-                                    DHT_FAST_QUERY_INTERVAL
-                                } else {
-                                    DHT_QUERY_INTERVAL
-                                };
-                                let throttle_ok = st
-                                    .last_dht_query
-                                    .is_none_or(|t| t.elapsed() >= min_interval);
-                                let run = allowed && throttle_ok;
-                                if run {
-                                    st.last_dht_query = Some(Instant::now());
-                                }
-                                (seeding, connected, run)
-                            };
-                            if !should_query {
-                                return;
-                            }
                             if seeding_now {
                                 if connected_count < 4 {
                                     log_event(
@@ -6341,7 +6539,12 @@ fn spawn_torrent_worker(
                         None
                     };
                     if let Some(client) = ready_client {
+                        // Warm-up is a one-shot trigger; it still honours the shared per-torrent
+                        // lookup cooldown so it can never duplicate a recent lookup.
                         dht_warmed_queried = true;
+                        if !lock_state(&shared).try_start_dht_lookup() {
+                            continue;
+                        }
                         let shared_dht = Arc::clone(&shared);
                         let event_dht = event_tx.clone();
                         tokio::spawn(async move {
@@ -6353,8 +6556,7 @@ fn spawn_torrent_worker(
                             let res = client.get_peers_with_tokens(info_hash).await;
                             let mut fed = 0usize;
                             {
-                                let mut st = lock_state(&shared_dht);
-                                st.last_dht_query = Some(Instant::now());
+                                let st = lock_state(&shared_dht);
                                 for p in res.peers {
                                     if !st.peers.contains_key(&p) && !st.is_on_bad_peer_cooldown(&p) {
                                         let _ = st.peer_feed_tx.send(p);
@@ -6413,7 +6615,14 @@ fn spawn_torrent_worker(
                         });
                     }
                     if is_dht_enabled_for_torrent(&shared) {
-                        if let Some(client) = lock_dht(&dht).clone() {
+                        let dht_client = if lock_dht(&dht).is_some()
+                            && lock_state(&shared).try_start_dht_lookup()
+                        {
+                            lock_dht(&dht).clone()
+                        } else {
+                            None
+                        };
+                        if let Some(client) = dht_client {
                             let shared_dht = Arc::clone(&shared);
                             let event_dht = event_tx.clone();
                             tokio::spawn(async move {
@@ -6425,8 +6634,7 @@ fn spawn_torrent_worker(
                                 let res = client.get_peers_with_tokens(info_hash).await;
                                 let mut fed = 0usize;
                                 {
-                                    let mut st = lock_state(&shared_dht);
-                                    st.last_dht_query = Some(Instant::now());
+                                    let st = lock_state(&shared_dht);
                                     for p in res.peers {
                                         if !st.peers.contains_key(&p)
                                             && !st.is_on_bad_peer_cooldown(&p)
@@ -6448,6 +6656,8 @@ fn spawn_torrent_worker(
                     }
                 }
                 _ = reannounce_tick.tick(), if completed_announced => {
+                    // Cheap due-check: `announce_event_to_trackers` only contacts trackers whose
+                    // per-tracker `next_announce_at` has elapsed (>= 5 min after a success).
                     let (uploaded, tiers_bg, feed_tx_bg) = {
                         let st = lock_state(&shared);
                         (
@@ -6571,13 +6781,15 @@ fn spawn_single_tracker_announce(
                 let peers = resp.peers.len();
                 let (fed, seeding_now) = {
                     let mut st = lock_state(&shared);
+                    let next_secs =
+                        st.record_tracker_schedule(&url_task, resp.interval, resp.min_interval);
                     st.seeds = st.seeds.max(seeds);
                     if let Some(tr) = st.trackers.iter_mut().find(|t| t.url == url_task) {
                         tr.announcing = false;
                         tr.is_error = false;
                         tr.seeds = seeds;
                         tr.peers = peers;
-                        tr.update_in_secs = resp.interval.max(60);
+                        tr.update_in_secs = next_secs;
                         tr.status = "working".to_owned();
                     }
                     let mut fed = 0usize;
@@ -6696,10 +6908,27 @@ async fn announce_event_to_trackers(
             if is_udp_tracker_url(&url_owned) && !udp_ok {
                 continue;
             }
-            if event.is_none()
-                && tracker_state.is_some_and(|s| lock_state(s).is_tracker_backed_off(&url_owned))
-            {
-                continue;
+            if let Some(s) = tracker_state {
+                let st = lock_state(s);
+                match event {
+                    // Periodic: skip failure-backed-off trackers and any tracker whose
+                    // `next_announce_at` has not elapsed yet.
+                    None => {
+                        if st.is_tracker_backed_off(&url_owned)
+                            || !st.tracker_periodic_due(&url_owned)
+                        {
+                            continue;
+                        }
+                    }
+                    // Start / completion events may bypass `next_announce_at` but still
+                    // respect `min_interval.max(60s)`. `Stopped` is always delivered.
+                    Some(AnnounceEvent::Stopped) => {}
+                    Some(_) => {
+                        if !st.tracker_event_allowed(&url_owned) {
+                            continue;
+                        }
+                    }
+                }
             }
             let req_clone = req.clone();
             let sem_clone = tracker_sem.clone();
@@ -6737,7 +6966,13 @@ async fn announce_event_to_trackers(
         match result {
             Ok(resp) => {
                 if let Some(s) = tracker_state {
-                    lock_state(s).record_tracker_success(&url);
+                    let mut st = lock_state(s);
+                    st.record_tracker_success(&url);
+                    let next_secs =
+                        st.record_tracker_schedule(&url, resp.interval, resp.min_interval);
+                    if let Some(tr) = st.trackers.iter_mut().find(|t| t.url == url) {
+                        tr.update_in_secs = next_secs;
+                    }
                 }
                 log_event(
                     event_tx,
@@ -10001,26 +10236,420 @@ mod tests {
         let hits_after_resume = hits.load(Ordering::SeqCst);
         assert!(hits_after_resume >= 2);
 
-        // Force Reannounce (`AnnounceAllTrackers`) must also clear backoff and announce immediately.
+        // Force Reannounce right after a successful announce is throttled by the tracker's
+        // `min_interval.max(60s)` guard, so it must NOT hit the tracker again.
+        engine
+            .send(EngineCommand::AnnounceAllTrackers(info_hash))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            hits_after_resume,
+            "manual reannounce within min_interval of a successful announce must be throttled"
+        );
+
+        tracker_task.abort();
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn tracker_test_meta(name: &str, announce: Option<&str>, private: bool) -> Metainfo {
+        let payload = vec![0x3Cu8; 16_384];
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(name.as_bytes().to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        if private {
+            info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        }
+        let mut root = std::collections::BTreeMap::new();
+        if let Some(url) = announce {
+            root.insert(
+                b"announce".to_vec(),
+                BencodeValue::Bytes(url.as_bytes().to_vec()),
+            );
+        }
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap()
+    }
+
+    fn tracker_test_state(meta: Metainfo) -> Arc<Mutex<SharedDownloadState>> {
+        let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let res = EngineResources {
+            global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(4)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
+            bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            down_limiter: TokenBucketLimiter::new(0),
+            up_limiter: TokenBucketLimiter::new(0),
+            traffic: Arc::new(EngineTraffic::new()),
+            lsd_announce_tx: lsd_tx,
+            utp_mux: None,
+        };
+        build_shared_state(
+            meta,
+            Path::new("/tmp"),
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            res,
+        )
+    }
+
+    #[test]
+    fn tracker_next_announce_secs_never_faster_than_five_minutes() {
+        assert_eq!(tracker_next_announce_secs(0, None), 300);
+        assert_eq!(tracker_next_announce_secs(15, None), 300);
+        assert_eq!(tracker_next_announce_secs(60, None), 300);
+        assert_eq!(tracker_next_announce_secs(1800, None), 1800);
+        assert_eq!(tracker_next_announce_secs(60, Some(900)), 900);
+        assert_eq!(tracker_next_announce_secs(1800, Some(900)), 1800);
+        assert_eq!(tracker_next_announce_secs(60, Some(30)), 300);
+    }
+
+    #[test]
+    fn tracker_schedule_gates_periodic_and_event_announces() {
+        let meta = tracker_test_meta("sched.bin", Some("http://127.0.0.1:1/announce"), false);
+        let shared = tracker_test_state(meta);
+        let mut st = lock_state(&shared);
+        let url = "http://127.0.0.1:1/announce";
+        let t0 = Instant::now();
+
+        // Unscheduled trackers are always due / allowed.
+        assert!(st.tracker_periodic_due_at(url, t0));
+        assert!(st.tracker_event_allowed_at(url, t0));
+
+        let secs = st.record_tracker_schedule_at(url, 1800, None, t0);
+        assert_eq!(secs, 1800);
+        // 15s later (even with 0 peers) the periodic announce is NOT due.
+        assert!(!st.tracker_periodic_due_at(url, t0 + Duration::from_secs(15)));
+        assert!(!st.tracker_periodic_due_at(url, t0 + Duration::from_secs(1799)));
+        assert!(st.tracker_periodic_due_at(url, t0 + Duration::from_secs(1800)));
+        // Events / manual reannounce respect the 60s floor.
+        assert!(!st.tracker_event_allowed_at(url, t0 + Duration::from_secs(59)));
+        assert!(st.tracker_event_allowed_at(url, t0 + Duration::from_secs(60)));
+
+        // A reported `min interval` raises both the periodic and the event floors.
+        st.record_tracker_schedule_at(url, 60, Some(900), t0);
+        assert!(!st.tracker_periodic_due_at(url, t0 + Duration::from_secs(899)));
+        assert!(st.tracker_periodic_due_at(url, t0 + Duration::from_secs(900)));
+        assert!(!st.tracker_event_allowed_at(url, t0 + Duration::from_secs(899)));
+        assert!(st.tracker_event_allowed_at(url, t0 + Duration::from_secs(900)));
+    }
+
+    #[tokio::test]
+    async fn tracker_with_1800s_interval_is_not_reannounced_after_15s_with_zero_peers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/announce");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let tracker_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let mut d = std::collections::BTreeMap::new();
+                d.insert(b"interval".to_vec(), BencodeValue::Int(1800));
+                d.insert(b"peers".to_vec(), BencodeValue::Bytes(Vec::new()));
+                let body = BencodeValue::Dict(d).encode();
+                let hdr = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let meta = tracker_test_meta("interval1800.bin", Some(&url), false);
+        let info_hash = meta.info_hash;
+        let tiers = meta.tracker_tiers();
+        let shared = tracker_test_state(meta);
+        let settings: SharedSettings = Arc::new(Mutex::new(EngineSettings::default()));
+        let (event_tx, _) = broadcast::channel(16);
+        let peer_id = *b"-PC0100-TESTINT00001";
+
+        async fn periodic(
+            tiers: &[Vec<String>],
+            info_hash: InfoHash,
+            peer_id: PeerId,
+            settings: &SharedSettings,
+            shared: &Arc<Mutex<SharedDownloadState>>,
+            event_tx: &broadcast::Sender<EngineEvent>,
+        ) {
+            let _ = announce_event_to_trackers(
+                tiers,
+                info_hash,
+                peer_id,
+                6881,
+                0,
+                0,
+                16_384,
+                None,
+                settings,
+                None,
+                Some(shared),
+                None,
+                event_tx,
+            )
+            .await;
+        }
+
+        // First periodic announce goes out and schedules `next_announce_at = now + 1800s`.
+        periodic(&tiers, info_hash, peer_id, &settings, &shared, &event_tx).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        {
+            let st = lock_state(&shared);
+            assert_eq!(st.trackers[0].update_in_secs, 1800);
+            assert!(!st.tracker_periodic_due_at(&url, Instant::now() + Duration::from_secs(15)));
+        }
+
+        // Re-running the periodic loop (0 peers connected) does not hit the tracker again.
+        for _ in 0..3 {
+            periodic(&tiers, info_hash, peer_id, &settings, &shared, &event_tx).await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // A start/completion event within the 60s min-gap is also skipped.
+        let _ = announce_event_to_trackers(
+            &tiers,
+            info_hash,
+            peer_id,
+            6881,
+            0,
+            16_384,
+            0,
+            Some(AnnounceEvent::Completed),
+            &settings,
+            None,
+            Some(&shared),
+            None,
+            &event_tx,
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Once `next_announce_at` elapses the periodic announce is allowed again.
+        {
+            let mut st = lock_state(&shared);
+            if let Some(sched) = st.tracker_schedule.get_mut(&url) {
+                sched.next_announce_at = Instant::now();
+            }
+        }
+        periodic(&tiers, info_hash, peer_id, &settings, &shared, &event_tx).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        tracker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_reannounce_after_failure_bypasses_backoff_but_not_min_interval() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+        let tracker_url = format!("http://{tracker_addr}/announce");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let tracker_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf)
+                    .await
+                    .unwrap_or(0);
+                // Scrape requests (`/scrape`) are not announces; answer them but don't count.
+                if !req_buf[..n].starts_with(b"GET /announce") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    continue;
+                }
+                let hit_num = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                if hit_num == 1 {
+                    let resp = "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let mut d = std::collections::BTreeMap::new();
+                    d.insert(b"interval".to_vec(), BencodeValue::Int(1800));
+                    d.insert(b"peers".to_vec(), BencodeValue::Bytes(Vec::new()));
+                    let body = BencodeValue::Dict(d).encode();
+                    let resp = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                }
+            }
+        });
+
+        let meta = tracker_test_meta("manual_after_failure.bin", Some(&tracker_url), false);
+        let info_hash = meta.info_hash;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft_manual_after_failure_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let engine = TorrentEngine::spawn(0);
+        engine
+            .send(EngineCommand::AddResolvedTorrent {
+                meta: Box::new(meta.clone()),
+                info_bytes: meta.raw_info,
+                options: AddTorrentOptions {
+                    download_dir: tmp_dir.clone(),
+                    start_torrent: true,
+                    skip_hash_check: true,
+                    ..AddTorrentOptions::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = engine.current_snapshot();
+            if snap
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == info_hash)
+                .and_then(|t| t.trackers.first())
+                .is_some_and(|tr| tr.is_error && tr.status.contains("503"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected initial 503 failure");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Manual reannounce after a failure clears the failure backoff and retries immediately.
         engine
             .send(EngineCommand::AnnounceAllTrackers(info_hash))
             .await
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if hits.load(Ordering::SeqCst) > hits_after_resume {
+            let snap = engine.current_snapshot();
+            if snap
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == info_hash)
+                .and_then(|t| t.trackers.first())
+                .is_some_and(|tr| !tr.is_error && tr.status == "working")
+            {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "Force Reannounce must trigger an immediate tracker announce"
+                "manual reannounce after failure must retry immediately"
             );
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let snap = engine.current_snapshot();
+        let row_secs = snap
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == info_hash)
+            .and_then(|t| t.trackers.first())
+            .map(|tr| tr.update_in_secs);
+        assert_eq!(row_secs, Some(1800));
+
+        // ...but a second manual reannounce right after the success is throttled (60s floor),
+        // for both "Reannounce all" and the single-tracker variant.
+        engine
+            .send(EngineCommand::AnnounceAllTrackers(info_hash))
+            .await
+            .unwrap();
+        engine
+            .send(EngineCommand::AnnounceTracker {
+                info_hash,
+                url: tracker_url.clone(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         tracker_task.abort();
         engine.send(EngineCommand::Shutdown).await.unwrap();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dht_lookup_cooldown_dedupes_and_respects_private_flag() {
+        let t0 = Instant::now();
+
+        // Downloading with < 3 peers: 60s cooldown; first lookup is always allowed.
+        let shared = tracker_test_state(tracker_test_meta("dht_low.bin", None, false));
+        {
+            let mut st = lock_state(&shared);
+            st.properties.enable_dht = true;
+            assert!(st.try_start_dht_lookup_at(t0));
+            assert!(
+                !st.try_start_dht_lookup_at(t0),
+                "never twice in the same instant"
+            );
+            assert!(!st.try_start_dht_lookup_at(t0 + Duration::from_secs(15)));
+            assert!(!st.try_start_dht_lookup_at(t0 + Duration::from_secs(59)));
+            assert!(st.try_start_dht_lookup_at(t0 + Duration::from_secs(60)));
+            assert!(!st.try_start_dht_lookup_at(t0 + Duration::from_secs(75)));
+        }
+
+        // Seeding torrents wait 5 minutes between lookups.
+        let shared = tracker_test_state(tracker_test_meta("dht_seed.bin", None, false));
+        {
+            let mut st = lock_state(&shared);
+            st.properties.enable_dht = true;
+            st.our_bitfield.set_piece(0);
+            assert!(st.is_wanted_complete());
+            assert!(st.try_start_dht_lookup_at(t0));
+            assert!(!st.try_start_dht_lookup_at(t0 + Duration::from_secs(60)));
+            assert!(!st.try_start_dht_lookup_at(t0 + Duration::from_secs(299)));
+            assert!(st.try_start_dht_lookup_at(t0 + Duration::from_secs(300)));
+        }
+
+        assert_eq!(dht_lookup_cooldown(false, 0), Duration::from_secs(60));
+        assert_eq!(dht_lookup_cooldown(false, 2), Duration::from_secs(60));
+        assert_eq!(dht_lookup_cooldown(false, 3), Duration::from_secs(300));
+        assert_eq!(dht_lookup_cooldown(true, 0), Duration::from_secs(300));
+
+        // Private torrents (and torrents with DHT disabled) never look up peers via DHT.
+        let shared = tracker_test_state(tracker_test_meta("dht_private.bin", None, true));
+        {
+            let mut st = lock_state(&shared);
+            st.properties.enable_dht = true;
+            assert!(!st.try_start_dht_lookup_at(t0));
+            assert!(st.last_dht_query.is_none());
+        }
+        let shared = tracker_test_state(tracker_test_meta("dht_off.bin", None, false));
+        {
+            let mut st = lock_state(&shared);
+            st.properties.enable_dht = false;
+            assert!(!st.try_start_dht_lookup_at(t0));
+        }
     }
 
     #[tokio::test]

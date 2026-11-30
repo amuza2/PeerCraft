@@ -97,6 +97,9 @@ impl AnnounceRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnounceResponse {
     pub interval: u64,
+    /// Optional `min interval` (de-facto tracker extension): the shortest time a client
+    /// should wait between regular announces.
+    pub min_interval: Option<u64>,
     pub complete: Option<u64>,
     pub incomplete: Option<u64>,
     pub peers: Vec<SocketAddr>,
@@ -175,6 +178,11 @@ impl AnnounceResponse {
             .ok_or(TrackerError::MissingField("interval"))?
             .max(0) as u64;
 
+        let min_interval = dict
+            .get(b"min interval".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|n| n.max(0) as u64);
+
         let complete = dict
             .get(b"complete".as_slice())
             .and_then(BencodeValue::as_int)
@@ -208,6 +216,7 @@ impl AnnounceResponse {
 
         Ok(Self {
             interval,
+            min_interval,
             complete,
             incomplete,
             peers,
@@ -846,6 +855,7 @@ pub fn decode_udp_announce_response(
 
     Ok(AnnounceResponse {
         interval,
+        min_interval: None,
         complete: Some(seeders),
         incomplete: Some(leechers),
         peers,
@@ -977,6 +987,25 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn decodes_optional_min_interval() {
+        let mut dict = BTreeMap::new();
+        dict.insert(b"interval".to_vec(), BencodeValue::Int(1800));
+        dict.insert(b"min interval".to_vec(), BencodeValue::Int(900));
+        dict.insert(b"peers".to_vec(), BencodeValue::Bytes(Vec::new()));
+        let bytes = BencodeValue::Dict(dict).encode();
+        let resp = AnnounceResponse::from_bencode(&bytes).unwrap();
+        assert_eq!(resp.interval, 1800);
+        assert_eq!(resp.min_interval, Some(900));
+
+        let mut dict = BTreeMap::new();
+        dict.insert(b"interval".to_vec(), BencodeValue::Int(1800));
+        dict.insert(b"peers".to_vec(), BencodeValue::Bytes(Vec::new()));
+        let bytes = BencodeValue::Dict(dict).encode();
+        let resp = AnnounceResponse::from_bencode(&bytes).unwrap();
+        assert_eq!(resp.min_interval, None);
+    }
 
     #[test]
     fn decodes_compact_tracker_response() {
