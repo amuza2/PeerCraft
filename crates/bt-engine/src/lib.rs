@@ -64,11 +64,17 @@ const DHT_QUERY_INTERVAL: Duration = Duration::from_secs(45);
 const DHT_SEEDING_QUERY_INTERVAL: Duration = Duration::from_secs(3 * 60);
 const DHT_WARM_NODE_THRESHOLD: usize = 16;
 const KNOWN_SEEDER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
-const BAD_PEER_COOLDOWNS: [Duration; 3] = [
-    Duration::from_secs(60),
-    Duration::from_secs(5 * 60),
-    Duration::from_secs(30 * 60),
+const BAD_PEER_COOLDOWNS: [Duration; 2] = [
+    Duration::from_secs(5 * 60),  // 1st disconnect (3 bad pieces): 5 minutes
+    Duration::from_secs(30 * 60), // 2nd disconnect: 30 minutes
 ];
+const BAD_PEER_SESSION_BAN_STRIKES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BadPeerPenalty {
+    Cooldown(Duration),
+    SessionBan,
+}
 const DEAD_TRACKER_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const DEAD_TRACKER_PERSIST_SECS: u64 = 30 * 60;
 const TRANSIENT_TRACKER_RETRY_SECS: u64 = 60;
@@ -102,8 +108,84 @@ struct TrafficSnapshot {
     overhead_up_rate_bps: u64,
 }
 
+/// Rolling sliding-window speed meter supporting per-piece rollback if SHA-1 verification fails.
+#[derive(Debug, Clone)]
+struct RollbackSpeedWindow<K: Copy + Eq> {
+    window_ms: u64,
+    samples: VecDeque<(u64, Option<K>, u64)>,
+    total_bytes: u64,
+}
+
+impl<K: Copy + Eq> RollbackSpeedWindow<K> {
+    fn new(window_ms: u64) -> Self {
+        Self {
+            window_ms: window_ms.max(1_000),
+            samples: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn record(&mut self, now_ms: u64, bytes: u64) {
+        self.evict_old(now_ms);
+        if bytes > 0 {
+            self.samples.push_back((now_ms, None, bytes));
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn record_tagged(&mut self, now_ms: u64, key: K, bytes: u64) {
+        self.evict_old(now_ms);
+        if bytes > 0 {
+            self.samples.push_back((now_ms, Some(key), bytes));
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn rollback(&mut self, key: K) -> u64 {
+        let mut removed = 0u64;
+        self.samples.retain(|&(_, tag, bytes)| {
+            if tag == Some(key) {
+                removed = removed.saturating_add(bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed);
+        removed
+    }
+
+    fn rate_bps(&mut self, now_ms: u64) -> u64 {
+        self.evict_old(now_ms);
+        if self.total_bytes == 0 {
+            return 0;
+        }
+        self.total_bytes.saturating_mul(1_000) / self.window_ms
+    }
+
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.total_bytes = 0;
+    }
+
+    fn evict_old(&mut self, now_ms: u64) {
+        let Some(cutoff) = now_ms.checked_sub(self.window_ms) else {
+            return;
+        };
+        while let Some(&(ts, _, bytes)) = self.samples.front() {
+            if ts <= cutoff {
+                self.samples.pop_front();
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 struct TrafficWindows {
-    payload_down: SpeedWindow,
+    payload_down: RollbackSpeedWindow<(InfoHash, u32, SocketAddr)>,
     payload_up: SpeedWindow,
     raw_piece_rx: SpeedWindow,
     overhead_down: SpeedWindow,
@@ -112,12 +194,12 @@ struct TrafficWindows {
 
 /// Engine-wide payload vs. wire overhead traffic accounting.
 ///
-/// `payload_down_bytes` is incremented strictly once a downloaded piece passes
-/// SHA-1 verification (`payload_up_bytes` on uploaded `PeerMessage::Piece` block
-/// payloads), while all non-payload socket bytes (handshakes, bitfields, Have,
-/// Extended/PEX/metadata, Piece framing headers, corrupt/aborted/discarded Piece
-/// blocks, DHT UDP, and HTTP/UDP trackers) are accounted in `overhead_down_bytes`
-/// / `overhead_up_bytes`.
+/// Cumulative `payload_down_bytes` is incremented strictly once a downloaded piece
+/// passes SHA-1 verification (`payload_up_bytes` on uploaded `PeerMessage::Piece`
+/// block payloads), while live `payload_down_rate_bps` meters accepted `16 KiB`
+/// piece blocks continuously (rolling back any piece that fails SHA-1 into
+/// `overhead_down_bytes` / `overhead_down_rate_bps`) so large 2–4 MiB pieces report
+/// steady real-time speed without multi-megabyte spikes.
 struct EngineTraffic {
     wire_counters: Arc<WireCounters>,
     payload_down_bytes: AtomicU64,
@@ -137,7 +219,7 @@ impl EngineTraffic {
             overhead_down_bytes: AtomicU64::new(0),
             overhead_up_bytes: AtomicU64::new(0),
             windows: Mutex::new(TrafficWindows {
-                payload_down: SpeedWindow::new(SPEED_WINDOW_MS),
+                payload_down: RollbackSpeedWindow::new(SPEED_WINDOW_MS),
                 payload_up: SpeedWindow::new(SPEED_WINDOW_MS),
                 raw_piece_rx: SpeedWindow::new(SPEED_WINDOW_MS),
                 overhead_down: SpeedWindow::new(SPEED_WINDOW_MS),
@@ -165,6 +247,7 @@ impl EngineTraffic {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     fn record_payload_down(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -172,6 +255,56 @@ impl EngineTraffic {
         self.payload_down_bytes.fetch_add(bytes, Ordering::Relaxed);
         let now_ms = self.now_ms();
         self.lock_windows().payload_down.record(now_ms, bytes);
+    }
+
+    /// Records an accepted `16 KiB` piece block immediately into the rolling payload download
+    /// rate window so large pieces meter smoothly without waiting for full-piece SHA-1 finish.
+    fn record_accepted_block_down(
+        &self,
+        info_hash: InfoHash,
+        piece_index: u32,
+        addr: SocketAddr,
+        bytes: u64,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let now_ms = self.now_ms();
+        self.lock_windows().payload_down.record_tagged(
+            now_ms,
+            (info_hash, piece_index, addr),
+            bytes,
+        );
+    }
+
+    /// Commits cumulative verified `payload_down_bytes` after SHA-1 passes (block-level
+    /// samples are already reflected in the rolling `payload_down` rate window).
+    fn commit_verified_piece_down(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.payload_down_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Rolls back unverified block samples for a failed/aborted/duplicate piece from the
+    /// payload download rate window and reclassifies those bytes as download overhead.
+    fn rollback_failed_piece_down(
+        &self,
+        info_hash: InfoHash,
+        piece_index: u32,
+        addr: SocketAddr,
+        bytes: u64,
+    ) {
+        let now_ms = self.now_ms();
+        let mut w = self.lock_windows();
+        let rolled = w.payload_down.rollback((info_hash, piece_index, addr));
+        let oh_rate_bytes = rolled.max(bytes);
+        if bytes > 0 {
+            self.overhead_down_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if oh_rate_bytes > 0 {
+            w.overhead_down.record(now_ms, oh_rate_bytes);
+        }
     }
 
     fn record_payload_up(&self, bytes: u64) {
@@ -183,6 +316,7 @@ impl EngineTraffic {
         self.lock_windows().payload_up.record(now_ms, bytes);
     }
 
+    #[cfg(test)]
     fn record_raw_piece_rx(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -191,6 +325,7 @@ impl EngineTraffic {
         self.lock_windows().raw_piece_rx.record(now_ms, bytes);
     }
 
+    #[cfg(test)]
     fn record_rejected_piece_rx(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -477,8 +612,11 @@ struct SharedDownloadState {
     in_flight: Bitfield,
     availability: Vec<u32>,
     downloaded_bytes: u64,
+    /// In-flight accepted `PeerMessage::Piece` block payload bytes awaiting piece SHA-1 commit
+    /// (rolled back if verification fails or the piece is aborted).
+    unverified_down_bytes: u64,
     uploaded_bytes: u64,
-    down_speed: SpeedWindow,
+    down_speed: RollbackSpeedWindow<(u32, SocketAddr)>,
     up_speed: SpeedWindow,
     started_at: Instant,
     seeds: usize,
@@ -490,7 +628,7 @@ struct SharedDownloadState {
     properties: TorrentProperties,
     trackers: Vec<TrackerSnapshot>,
     peers: HashMap<SocketAddr, PeerSnapshot>,
-    peer_down_speeds: HashMap<SocketAddr, SpeedWindow>,
+    peer_down_speeds: HashMap<SocketAddr, RollbackSpeedWindow<u32>>,
     peer_up_speeds: HashMap<SocketAddr, SpeedWindow>,
     choker: Choker,
     disconnected_peers: HashSet<SocketAddr>,
@@ -502,6 +640,12 @@ struct SharedDownloadState {
     seeder_cooldowns: HashMap<SocketAddr, Instant>,
     /// Engine-wide persisted per-IP escalating bad-peer cooldown: `(offense_count, cooldown_until_unix_secs)`.
     bad_peer_cooldowns: SharedBadPeerCooldowns,
+    /// Per-piece set of peers that contributed blocks to a failed SHA-1 verification so
+    /// re-requests avoid those contributors first.
+    piece_tainted_peers: HashMap<usize, HashSet<SocketAddr>>,
+    /// Per-IP corrupt-piece strike count within this torrent (every 3 strikes triggers a
+    /// disconnect and escalates the IP's cooldown / session ban).
+    peer_corrupt_piece_strikes: HashMap<IpAddr, u32>,
     /// Per-torrent tracker failure state: `(consecutive_failures, backoff_until, last_error)`.
     tracker_failures: HashMap<String, (u32, Option<Instant>, Option<String>)>,
     has_waiting_peers: bool,
@@ -553,15 +697,178 @@ impl SharedDownloadState {
             .is_some_and(|t| t.elapsed() < KNOWN_SEEDER_COOLDOWN)
     }
 
-    fn mark_bad_peer_cooldown(&mut self, addr: SocketAddr) -> Duration {
+    /// Escalates a peer IP's corrupt-piece penalty:
+    /// 1st disconnect -> 5m cooldown, 2nd disconnect -> 30m cooldown, 3rd+ -> permanent session ban.
+    fn mark_bad_peer_cooldown(&mut self, addr: SocketAddr, banned: &BannedIps) -> BadPeerPenalty {
         let ip = addr.ip();
         let now_secs = now_unix_secs();
         let mut map = lock_bad_peer_cooldowns(&self.bad_peer_cooldowns);
         let offenses = map.get(&ip).map_or(1, |(count, _)| count.saturating_add(1));
-        let idx = (offenses.saturating_sub(1) as usize).min(BAD_PEER_COOLDOWNS.len() - 1);
-        let duration = BAD_PEER_COOLDOWNS[idx];
-        map.insert(ip, (offenses, now_secs.saturating_add(duration.as_secs())));
-        duration
+        if offenses >= BAD_PEER_SESSION_BAN_STRIKES {
+            let max_cd = BAD_PEER_COOLDOWNS[BAD_PEER_COOLDOWNS.len() - 1];
+            map.insert(ip, (offenses, now_secs.saturating_add(max_cd.as_secs())));
+            drop(map);
+            lock_banned(banned).insert(ip);
+            BadPeerPenalty::SessionBan
+        } else {
+            let idx = (offenses.saturating_sub(1) as usize).min(BAD_PEER_COOLDOWNS.len() - 1);
+            let duration = BAD_PEER_COOLDOWNS[idx];
+            map.insert(ip, (offenses, now_secs.saturating_add(duration.as_secs())));
+            BadPeerPenalty::Cooldown(duration)
+        }
+    }
+
+    /// Attributes a failed SHA-1 verification strictly to peers that supplied blocks for
+    /// `piece_idx`, taints them for re-requests of `piece_idx`, and increments their per-IP
+    /// corrupt-piece strike counters (triggering disconnect/ban every 3 bad pieces).
+    fn record_failed_piece_contributors(
+        &mut self,
+        piece_idx: usize,
+        contributors: &[Option<SocketAddr>],
+        banned: &BannedIps,
+    ) -> Vec<(SocketAddr, u32, Option<BadPeerPenalty>)> {
+        let mut unique_peers: Vec<SocketAddr> = Vec::new();
+        for peer in contributors.iter().flatten() {
+            if !unique_peers.contains(peer) {
+                unique_peers.push(*peer);
+            }
+        }
+        if unique_peers.is_empty() {
+            return Vec::new();
+        }
+        {
+            let tainted = self.piece_tainted_peers.entry(piece_idx).or_default();
+            for &peer in &unique_peers {
+                tainted.insert(peer);
+            }
+        }
+
+        let mut seen_ips: HashSet<IpAddr> = HashSet::new();
+        let mut outcomes = Vec::new();
+        for peer in unique_peers {
+            let ip = peer.ip();
+            if !seen_ips.insert(ip) {
+                continue;
+            }
+            let strikes = {
+                let entry = self.peer_corrupt_piece_strikes.entry(ip).or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            if strikes >= 3 {
+                self.peer_corrupt_piece_strikes.insert(ip, 0);
+                let penalty = self.mark_bad_peer_cooldown(peer, banned);
+                outcomes.push((peer, strikes, Some(penalty)));
+            } else {
+                outcomes.push((peer, strikes, None));
+            }
+        }
+        outcomes
+    }
+
+    /// Picks the next wanted piece for `addr`, avoiding pieces where `addr` previously
+    /// contributed blocks to a failed SHA-1 verification.
+    fn pick_piece_for_peer(
+        &mut self,
+        addr: SocketAddr,
+        peer_bf: &Bitfield,
+        failed_pieces_on_peer: &HashSet<usize>,
+    ) -> Option<u32> {
+        let mut candidate_bf = peer_bf.clone();
+        for &bad_idx in failed_pieces_on_peer {
+            candidate_bf.clear_piece(bad_idx);
+        }
+        for (&tainted_idx, peers) in &self.piece_tainted_peers {
+            if peers.contains(&addr) {
+                candidate_bf.clear_piece(tainted_idx);
+            }
+        }
+        let picked = if self.sequential_download {
+            PiecePicker::select_sequential_prioritized(
+                &self.our_bitfield,
+                &candidate_bf,
+                &self.in_flight,
+                &self.piece_priorities,
+            )
+        } else {
+            PiecePicker::select_rarest_first_prioritized(
+                &self.our_bitfield,
+                &candidate_bf,
+                &self.in_flight,
+                &self.availability,
+                &self.piece_priorities,
+            )
+        }
+        .or_else(|| {
+            PiecePicker::select_endgame_prioritized(
+                &self.our_bitfield,
+                &candidate_bf,
+                &self.piece_priorities,
+            )
+        });
+        if let Some(idx) = picked {
+            self.in_flight.set_piece(idx as usize);
+        }
+        picked
+    }
+
+    /// Records an accepted `PeerMessage::Piece` block immediately for smooth sub-piece
+    /// download speed metering across the torrent row, peer row, and engine Speed graph.
+    fn record_accepted_block_down(
+        &mut self,
+        info_hash: InfoHash,
+        piece_idx: u32,
+        addr: SocketAddr,
+        bytes: u64,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let now_ms = self.now_ms();
+        self.unverified_down_bytes = self.unverified_down_bytes.saturating_add(bytes);
+        self.down_speed
+            .record_tagged(now_ms, (piece_idx, addr), bytes);
+        let peer_rate = {
+            let win = self
+                .peer_down_speeds
+                .entry(addr)
+                .or_insert_with(|| RollbackSpeedWindow::new(SPEED_WINDOW_MS));
+            win.record_tagged(now_ms, piece_idx, bytes);
+            win.rate_bps(now_ms)
+        };
+        if let Some(ps) = self.peers.get_mut(&addr) {
+            ps.download_rate_bps = peer_rate;
+        }
+        self.traffic
+            .record_accepted_block_down(info_hash, piece_idx, addr, bytes);
+    }
+
+    /// Rolls back in-flight sub-piece metering for a failed, aborted, or duplicate piece and
+    /// reclassifies those bytes as download overhead.
+    fn rollback_unverified_piece_down(
+        &mut self,
+        info_hash: InfoHash,
+        piece_idx: u32,
+        addr: SocketAddr,
+        unverified_bytes: u64,
+    ) {
+        if unverified_bytes == 0 {
+            return;
+        }
+        let now_ms = self.now_ms();
+        self.unverified_down_bytes = self.unverified_down_bytes.saturating_sub(unverified_bytes);
+        self.down_speed.rollback((piece_idx, addr));
+        let peer_rate = if let Some(win) = self.peer_down_speeds.get_mut(&addr) {
+            win.rollback(piece_idx);
+            win.rate_bps(now_ms)
+        } else {
+            0
+        };
+        if let Some(ps) = self.peers.get_mut(&addr) {
+            ps.download_rate_bps = peer_rate;
+        }
+        self.traffic
+            .rollback_failed_piece_down(info_hash, piece_idx, addr, unverified_bytes);
     }
 
     fn is_on_bad_peer_cooldown(&self, addr: &SocketAddr) -> bool {
@@ -2334,10 +2641,20 @@ impl TorrentEngine {
                                         st.choker.rechoke(seeding, slots, false);
                                     }
                                 }
+                                let down_label = if down_bps == 0 {
+                                    "unlimited".to_owned()
+                                } else {
+                                    format!("{} kB/s", down_bps / 1024)
+                                };
+                                let up_label = if up_bps == 0 {
+                                    "unlimited".to_owned()
+                                } else {
+                                    format!("{} kB/s", up_bps / 1024)
+                                };
                                 let _ = event_tx_bg.send(EngineEvent::Log {
                                     info_hash: None,
                                     message: format!(
-                                        "[{}] [settings] updated global preferences",
+                                        "[{}] [settings] updated global preferences (down: {down_label}, up: {up_label})",
                                         magnet::timestamp_hms()
                                     ),
                                 });
@@ -3063,9 +3380,11 @@ fn persist_torrents(
         dead.iter().map(|(u, &until)| (u.clone(), until)).collect()
     };
     let bad_peer_cooldowns: Vec<(IpAddr, u32, u64)> = {
-        let mut bad = lock_bad_peer_cooldowns(&res.bad_peer_cooldowns);
-        bad.retain(|_, (strikes, until)| *strikes > 0 && *until > now_secs);
+        // Filter expired cooldowns when persisting to disk, while preserving in-memory
+        // per-IP strike counts for the current session so repeat offenders still escalate.
+        let bad = lock_bad_peer_cooldowns(&res.bad_peer_cooldowns);
         bad.iter()
+            .filter(|(_, &(strikes, until))| strikes > 0 && until > now_secs)
             .map(|(&ip, &(strikes, until))| (ip, strikes, until))
             .collect()
     };
@@ -3218,8 +3537,9 @@ fn build_shared_state(
         in_flight: Bitfield::new(num_pieces),
         availability: vec![0u32; num_pieces],
         downloaded_bytes: 0,
+        unverified_down_bytes: 0,
         uploaded_bytes: 0,
-        down_speed: SpeedWindow::new(SPEED_WINDOW_MS),
+        down_speed: RollbackSpeedWindow::new(SPEED_WINDOW_MS),
         up_speed: SpeedWindow::new(SPEED_WINDOW_MS),
         started_at: Instant::now(),
         seeds: 0,
@@ -3242,6 +3562,8 @@ fn build_shared_state(
         last_dht_announce: None,
         seeder_cooldowns: HashMap::new(),
         bad_peer_cooldowns: res.bad_peer_cooldowns,
+        piece_tainted_peers: HashMap::new(),
+        peer_corrupt_piece_strikes: HashMap::new(),
         tracker_failures: HashMap::new(),
         has_waiting_peers: false,
         global_conns: res.global_conns,
@@ -5066,6 +5388,36 @@ async fn acquire_bandwidth(
     torrent_lim.acquire(bytes, cancel_rx).await
 }
 
+/// Computes per-peer in-flight block pipeline depth scaled proportionally to the active
+/// download cap and connected peer count so remote peers cannot dump large bursts into
+/// kernel/uTP buffers when throttled.
+fn compute_pipeline_depth(rate_bps: u64, active_peers: usize) -> usize {
+    if rate_bps == 0 {
+        return PIPELINE_DEPTH;
+    }
+    let denom = (active_peers.max(1) as u64).saturating_mul(DEFAULT_BLOCK_SIZE as u64);
+    (rate_bps / denom.max(1)).clamp(1, PIPELINE_DEPTH as u64) as usize
+}
+
+/// Computes the live per-peer block pipeline depth for `shared` from the tighter of the
+/// global and per-torrent download limiters (`0` = unlimited).
+fn effective_pipeline_depth(shared: &Arc<Mutex<SharedDownloadState>>) -> usize {
+    let (global_rate, torrent_rate, active_peers) = {
+        let st = lock_state(shared);
+        (
+            st.global_down_limiter.rate_bps(),
+            st.torrent_down_limiter.rate_bps(),
+            st.peers.len(),
+        )
+    };
+    let effective_rate = match (global_rate, torrent_rate) {
+        (0, t) => t,
+        (g, 0) => g,
+        (g, t) => g.min(t),
+    };
+    compute_pipeline_depth(effective_rate, active_peers)
+}
+
 /// Isolated inbound peer seeding handler driven solely by `TcpListener` accepts.
 ///
 /// Completely separate from the outbound download loop (`run_peer_session`).
@@ -6573,13 +6925,11 @@ async fn run_peer_session(
     let mut interested_since: Option<Instant> = None;
     let mut logged_seeding_leecher = false;
     let mut failed_pieces_on_peer: HashSet<usize> = HashSet::new();
-    let mut peer_hash_failures: u32 = 0;
     let mut last_sent = Instant::now();
     let mut remote_ut_pex_id: Option<u8> = None;
     let mut remote_ut_metadata_id: Option<u8> = None;
     let mut last_pex_sent = Instant::now();
     let mut known_pex_peers: HashSet<SocketAddrV4> = HashSet::new();
-    let mut peer_down_speed = SpeedWindow::new(SPEED_WINDOW_MS);
     let mut peer_up_speed = SpeedWindow::new(SPEED_WINDOW_MS);
 
     loop {
@@ -6702,7 +7052,10 @@ async fn run_peer_session(
                     begin,
                     length,
                 } => {
-                    if !peer_state.am_choking {
+                    if !peer_state.am_choking
+                        && length > 0
+                        && (length as usize) <= MAX_UPLOAD_BLOCK_LEN
+                    {
                         if !acquire_bandwidth(&shared, length as usize, true, &mut cancel_rx).await
                         {
                             break;
@@ -6833,40 +7186,11 @@ async fn run_peer_session(
         }
 
         if peer_state.can_request() {
-            let next_piece = {
-                let mut st = lock_state(&shared);
-                let mut candidate_bf = peer_state.bitfield.clone();
-                for &bad_idx in &failed_pieces_on_peer {
-                    candidate_bf.clear_piece(bad_idx);
-                }
-                let picked = if st.sequential_download {
-                    PiecePicker::select_sequential_prioritized(
-                        &st.our_bitfield,
-                        &candidate_bf,
-                        &st.in_flight,
-                        &st.piece_priorities,
-                    )
-                } else {
-                    PiecePicker::select_rarest_first_prioritized(
-                        &st.our_bitfield,
-                        &candidate_bf,
-                        &st.in_flight,
-                        &st.availability,
-                        &st.piece_priorities,
-                    )
-                }
-                .or_else(|| {
-                    PiecePicker::select_endgame_prioritized(
-                        &st.our_bitfield,
-                        &candidate_bf,
-                        &st.piece_priorities,
-                    )
-                });
-                if let Some(idx) = picked {
-                    st.in_flight.set_piece(idx as usize);
-                }
-                picked
-            };
+            let next_piece = lock_state(&shared).pick_piece_for_peer(
+                addr,
+                &peer_state.bitfield,
+                &failed_pieces_on_peer,
+            );
 
             if let Some(piece_idx) = next_piece {
                 let piece_size = lock_state(&shared)
@@ -6882,6 +7206,7 @@ async fn run_peer_session(
                 let blocks = blocks_for_piece(piece_idx, piece_size, DEFAULT_BLOCK_SIZE);
                 let mut piece_buf = vec![0u8; piece_size as usize];
                 let mut block_received = vec![false; blocks.len()];
+                let mut block_contributors: Vec<Option<SocketAddr>> = vec![None; blocks.len()];
                 let mut received_count = 0usize;
                 let mut next_to_send = 0usize;
                 let mut in_flight_blocks = 0usize;
@@ -6902,8 +7227,9 @@ async fn run_peer_session(
                     if conn_broken {
                         break;
                     }
-                    // Keep up to PIPELINE_DEPTH (24) block requests in flight
-                    while in_flight_blocks < PIPELINE_DEPTH && next_to_send < blocks.len() {
+                    // Dynamically clamp in-flight block requests to the active download cap
+                    let pipeline_depth = effective_pipeline_depth(&shared);
+                    while in_flight_blocks < pipeline_depth && next_to_send < blocks.len() {
                         let block = &blocks[next_to_send];
                         if conn
                             .send(&PeerMessage::Request {
@@ -6962,11 +7288,14 @@ async fn run_peer_session(
                                         let blen = block.len() as u64;
                                         piece_buf[start..end].copy_from_slice(&block);
                                         block_received[b_idx] = true;
+                                        block_contributors[b_idx] = Some(addr);
                                         received_count += 1;
                                         in_flight_blocks = in_flight_blocks.saturating_sub(1);
                                         unverified_piece_bytes =
                                             unverified_piece_bytes.saturating_add(blen);
-                                        lock_state(&shared).traffic.record_raw_piece_rx(blen);
+                                        lock_state(&shared).record_accepted_block_down(
+                                            info_hash, piece_idx, addr, blen,
+                                        );
                                         accepted_payload = true;
                                     }
                                 }
@@ -7014,7 +7343,10 @@ async fn run_peer_session(
                             begin,
                             length,
                         })) => {
-                            if !peer_state.am_choking {
+                            if !peer_state.am_choking
+                                && length > 0
+                                && (length as usize) <= MAX_UPLOAD_BLOCK_LEN
+                            {
                                 if !acquire_bandwidth(
                                     &shared,
                                     length as usize,
@@ -7083,6 +7415,14 @@ async fn run_peer_session(
                             );
                         }
                         Ok(Ok(other)) => {
+                            if let PeerMessage::Piece { ref block, .. } = other {
+                                if !acquire_bandwidth(&shared, block.len(), false, &mut cancel_rx)
+                                    .await
+                                {
+                                    conn_broken = true;
+                                    break;
+                                }
+                            }
                             update_peer_and_availability(addr, &mut peer_state, &other, &shared);
                             if peer_state.peer_choking {
                                 interested_since = Some(Instant::now());
@@ -7101,9 +7441,12 @@ async fn run_peer_session(
                         let mut st = lock_state(&shared);
                         st.in_flight.clear_piece(piece_idx as usize);
                         if st.our_bitfield.has_piece(piece_idx as usize) {
-                            if unverified_piece_bytes > 0 {
-                                st.traffic.record_rejected_piece_rx(unverified_piece_bytes);
-                            }
+                            st.rollback_unverified_piece_down(
+                                info_hash,
+                                piece_idx,
+                                addr,
+                                unverified_piece_bytes,
+                            );
                             (None, None, None)
                         } else {
                             let was_complete = st.is_wanted_complete();
@@ -7112,23 +7455,13 @@ async fn run_peer_session(
                                 .write_verified_piece(piece_idx as usize, &piece_buf);
                             if res.is_ok() {
                                 let verified_len = piece_buf.len() as u64;
-                                let now_ms = st.now_ms();
-                                st.traffic.record_payload_down(verified_len);
-                                st.down_speed.record(now_ms, verified_len);
+                                st.unverified_down_bytes = st
+                                    .unverified_down_bytes
+                                    .saturating_sub(unverified_piece_bytes);
+                                st.traffic.commit_verified_piece_down(verified_len);
                                 st.choker.record_downloaded(addr, verified_len);
-                                peer_down_speed.record(now_ms, verified_len);
-                                let peer_rate = {
-                                    let win = st
-                                        .peer_down_speeds
-                                        .entry(addr)
-                                        .or_insert_with(|| SpeedWindow::new(SPEED_WINDOW_MS));
-                                    win.record(now_ms, verified_len);
-                                    win.rate_bps(now_ms)
-                                };
-                                if let Some(ps) = st.peers.get_mut(&addr) {
-                                    ps.download_rate_bps = peer_rate;
-                                }
                                 st.our_bitfield.set_piece(piece_idx as usize);
+                                st.piece_tainted_peers.remove(&(piece_idx as usize));
                                 st.downloaded_bytes += verified_len;
                                 let _ = st.have_tx.send(piece_idx);
                                 let now_complete =
@@ -7146,9 +7479,12 @@ async fn run_peer_session(
                                 };
                                 (Some(res), Some(status), completed)
                             } else {
-                                if unverified_piece_bytes > 0 {
-                                    st.traffic.record_rejected_piece_rx(unverified_piece_bytes);
-                                }
+                                st.rollback_unverified_piece_down(
+                                    info_hash,
+                                    piece_idx,
+                                    addr,
+                                    unverified_piece_bytes,
+                                );
                                 (Some(res), None, None)
                             }
                         }
@@ -7179,45 +7515,76 @@ async fn run_peer_session(
                         } else if let Err(err) = res {
                             let is_hash_mismatch =
                                 matches!(err, bt_storage::StorageError::HashMismatch { .. });
-                            // Purge corrupt piece buffer and block bitmask so stale blocks cannot contaminate retries.
-                            piece_buf.clear();
-                            block_received.clear();
-                            received_count = 0;
-                            next_to_send = 0;
-                            in_flight_blocks = 0;
-                            let _ = (received_count, next_to_send, in_flight_blocks);
                             let _ = event_tx.send(EngineEvent::Error {
                                 info_hash: Some(info_hash),
                                 message: format!("{err} (from {addr})"),
                             });
+                            let mut should_disconnect = false;
                             if is_hash_mismatch {
                                 failed_pieces_on_peer.insert(piece_idx as usize);
-                                peer_hash_failures += 1;
-                                if peer_hash_failures >= 3 {
-                                    let cooldown = lock_state(&shared).mark_bad_peer_cooldown(addr);
-                                    log_event(
-                                        &event_tx,
-                                        info_hash,
-                                        format!(
-                                            "[peer] disconnecting {addr} after {peer_hash_failures} corrupt pieces ({}s cooldown)",
-                                            cooldown.as_secs()
-                                        ),
+                                let outcomes = lock_state(&shared)
+                                    .record_failed_piece_contributors(
+                                        piece_idx as usize,
+                                        &block_contributors,
+                                        &banned,
                                     );
-                                    break;
+                                for (peer_addr, strikes, penalty) in outcomes {
+                                    if let Some(pen) = penalty {
+                                        match pen {
+                                            BadPeerPenalty::Cooldown(cooldown) => {
+                                                log_event(
+                                                    &event_tx,
+                                                    info_hash,
+                                                    format!(
+                                                        "[peer] disconnecting {peer_addr} after {strikes} corrupt pieces ({}s cooldown)",
+                                                        cooldown.as_secs()
+                                                    ),
+                                                );
+                                            }
+                                            BadPeerPenalty::SessionBan => {
+                                                log_event(
+                                                    &event_tx,
+                                                    info_hash,
+                                                    format!(
+                                                        "[peer] banning {} after repeated corrupt pieces",
+                                                        peer_addr.ip()
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        if peer_addr.ip() == addr.ip() {
+                                            should_disconnect = true;
+                                        }
+                                    }
                                 }
+                            }
+                            // Purge corrupt piece buffer, block bitmask, and contributor map so stale blocks cannot contaminate retries.
+                            piece_buf.clear();
+                            block_received.clear();
+                            block_contributors.clear();
+                            received_count = 0;
+                            next_to_send = 0;
+                            in_flight_blocks = 0;
+                            let _ = (received_count, next_to_send, in_flight_blocks);
+                            if should_disconnect {
+                                break;
                             }
                         }
                     } else {
                         piece_buf.clear();
                         block_received.clear();
+                        block_contributors.clear();
                     }
                 } else {
                     {
                         let mut st = lock_state(&shared);
                         st.in_flight.clear_piece(piece_idx as usize);
-                        if unverified_piece_bytes > 0 {
-                            st.traffic.record_rejected_piece_rx(unverified_piece_bytes);
-                        }
+                        st.rollback_unverified_piece_down(
+                            info_hash,
+                            piece_idx,
+                            addr,
+                            unverified_piece_bytes,
+                        );
                     }
                     if !conn_broken {
                         for (idx, block) in blocks.iter().enumerate().take(next_to_send) {
@@ -7303,7 +7670,8 @@ async fn run_peer_session(
                 begin,
                 length,
             } => {
-                if !peer_state.am_choking {
+                if !peer_state.am_choking && length > 0 && (length as usize) <= MAX_UPLOAD_BLOCK_LEN
+                {
                     if !acquire_bandwidth(&shared, length as usize, true, &mut cancel_rx).await {
                         break;
                     }
@@ -9424,29 +9792,68 @@ mod tests {
             &[FilePriority::Normal],
             res,
         );
+        let banned: BannedIps = Arc::new(Mutex::new(HashSet::new()));
         let mut st = lock_state(&shared);
         let addr_p1: SocketAddr = "198.51.100.7:51413".parse().unwrap();
         let addr_p2: SocketAddr = "198.51.100.7:60000".parse().unwrap();
         let other_ip: SocketAddr = "198.51.100.8:51413".parse().unwrap();
 
         assert!(!st.is_on_bad_peer_cooldown(&addr_p1));
-        assert_eq!(st.mark_bad_peer_cooldown(addr_p1), Duration::from_secs(60));
+        // 1st disconnect (3 bad pieces) -> 5 minutes (300s) cooldown.
+        assert_eq!(
+            st.mark_bad_peer_cooldown(addr_p1, &banned),
+            BadPeerPenalty::Cooldown(Duration::from_secs(5 * 60))
+        );
         assert!(st.is_on_bad_peer_cooldown(&addr_p1));
         // Cooldown is tracked per IP, so another port on the same IP is also blocked.
         assert!(st.is_on_bad_peer_cooldown(&addr_p2));
         assert!(!st.is_on_bad_peer_cooldown(&other_ip));
+        assert!(!lock_banned(&banned).contains(&addr_p1.ip()));
 
-        // 2nd offense escalates to 5 minutes (300s).
-        assert_eq!(st.mark_bad_peer_cooldown(addr_p2), Duration::from_secs(300));
-        // 3rd offense escalates to 30 minutes (1800s).
+        // 2nd disconnect -> 30 minutes (1800s) cooldown.
         assert_eq!(
-            st.mark_bad_peer_cooldown(addr_p1),
-            Duration::from_secs(1800)
+            st.mark_bad_peer_cooldown(addr_p2, &banned),
+            BadPeerPenalty::Cooldown(Duration::from_secs(30 * 60))
         );
-        // 4th+ offense stays capped at 30 minutes (1800s).
+        assert!(!lock_banned(&banned).contains(&addr_p1.ip()));
+
+        // 3rd disconnect -> permanent ban for the session.
         assert_eq!(
-            st.mark_bad_peer_cooldown(addr_p1),
-            Duration::from_secs(1800)
+            st.mark_bad_peer_cooldown(addr_p1, &banned),
+            BadPeerPenalty::SessionBan
+        );
+        assert!(lock_banned(&banned).contains(&addr_p1.ip()));
+        assert!(!lock_banned(&banned).contains(&other_ip.ip()));
+
+        // Per-block contributor tracking: only contributing peers get strikes & piece taint,
+        // and re-requests avoid tainted contributors first while innocent peers can still pick it.
+        let innocent_peer: SocketAddr = "203.0.113.50:6881".parse().unwrap();
+        let suspect_a: SocketAddr = "203.0.113.51:6881".parse().unwrap();
+        let suspect_b: SocketAddr = "203.0.113.52:6881".parse().unwrap();
+        let contributors = vec![Some(suspect_a), Some(suspect_b), Some(suspect_a)];
+        let outcomes = st.record_failed_piece_contributors(0, &contributors, &banned);
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0], (suspect_a, 1, None));
+        assert_eq!(outcomes[1], (suspect_b, 1, None));
+        assert_eq!(st.peer_corrupt_piece_strikes.get(&innocent_peer.ip()), None);
+
+        let mut all_have_p0 = Bitfield::new(1);
+        all_have_p0.set_piece(0);
+        let empty_failed = HashSet::new();
+        assert_eq!(
+            st.pick_piece_for_peer(suspect_a, &all_have_p0, &empty_failed),
+            None,
+            "tainted contributor A must be avoided on re-request of piece 0"
+        );
+        assert_eq!(
+            st.pick_piece_for_peer(suspect_b, &all_have_p0, &empty_failed),
+            None,
+            "tainted contributor B must be avoided on re-request of piece 0"
+        );
+        assert_eq!(
+            st.pick_piece_for_peer(innocent_peer, &all_have_p0, &empty_failed),
+            Some(0),
+            "innocent peer must be chosen to re-request piece 0"
         );
     }
 
@@ -10655,14 +11062,14 @@ mod tests {
         timeout(Duration::from_secs(6), async {
             loop {
                 if let Ok(EngineEvent::Log { message, .. }) = events.recv().await {
-                    if message.contains("after 3 corrupt pieces (60s cooldown)") {
+                    if message.contains("after 3 corrupt pieces (300s cooldown)") {
                         break;
                     }
                 }
             }
         })
         .await
-        .expect("expected 3-strike bad-peer disconnect with 60s cooldown");
+        .expect("expected 3-strike bad-peer disconnect with 300s cooldown");
 
         let bad_listener = bad_peer_task.await.unwrap();
         engine.send(EngineCommand::Shutdown).await.unwrap();
@@ -11218,5 +11625,366 @@ mod tests {
         tracker_task.abort();
         seeder_task.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pipeline_depth_clamps_proportionally_to_rate_limit_and_peer_count() {
+        // Unlimited (`0`) uses full default pipeline depth.
+        assert_eq!(compute_pipeline_depth(0, 1), PIPELINE_DEPTH);
+        assert_eq!(compute_pipeline_depth(0, 8), PIPELINE_DEPTH);
+
+        // 200 KiB/s across 2 peers => 204_800 / (2 * 16_384) = 6 blocks per peer.
+        assert_eq!(compute_pipeline_depth(200 * 1024, 2), 6);
+        // 200 KiB/s across 1 peer => 12 blocks; across 4 peers => 3 blocks.
+        assert_eq!(compute_pipeline_depth(200 * 1024, 1), 12);
+        assert_eq!(compute_pipeline_depth(200 * 1024, 4), 3);
+
+        // Very low caps clamp to at least 1 block so downloads never stall.
+        assert_eq!(compute_pipeline_depth(8 * 1024, 1), 1);
+        assert_eq!(compute_pipeline_depth(200 * 1024, 32), 1);
+
+        // High caps clamp at PIPELINE_DEPTH.
+        assert_eq!(compute_pipeline_depth(50 * 1024 * 1024, 2), PIPELINE_DEPTH);
+    }
+
+    #[tokio::test]
+    async fn download_rate_limit_throttles_fast_localhost_transfer_and_unthrottles_immediately() {
+        // 16 pieces x 64 KiB = 1 MiB total payload over fast localhost uTP.
+        let piece_len = 64 * 1024usize;
+        let num_pieces = 16usize;
+        let total_len = piece_len * num_pieces;
+        let payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+
+        let mut pieces_hashes = Vec::with_capacity(num_pieces * 20);
+        for p in 0..num_pieces {
+            let chunk = &payload[p * piece_len..(p + 1) * piece_len];
+            pieces_hashes.extend_from_slice(&bt_core::sha1(chunk));
+        }
+
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+
+        // Fast localhost uTP seeder (verifies rate limiting works identically over BEP 29 uTP).
+        let (seeder_mux, mut seeder_accept_rx) = UtpMux::bind("127.0.0.1:0").await.unwrap();
+        let seeder_addr = seeder_mux.local_addr();
+
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(total_len as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"throttled_1mib.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_hashes));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(format!("http://{tracker_addr}/announce").into_bytes()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = BencodeValue::Dict(root).encode();
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+
+        let tracker_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let SocketAddr::V4(v4) = seeder_addr else {
+                    panic!("expected ipv4");
+                };
+                let mut compact = Vec::with_capacity(6);
+                compact.extend_from_slice(&v4.ip().octets());
+                compact.extend_from_slice(&v4.port().to_be_bytes());
+                let mut dict = BTreeMap::new();
+                dict.insert(b"interval".to_vec(), BencodeValue::Int(60));
+                dict.insert(b"peers".to_vec(), BencodeValue::Bytes(compact));
+                let body = BencodeValue::Dict(dict).encode();
+                let resp = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let seeder_payload = payload.clone();
+        let seeder_task = tokio::spawn(async move {
+            let utp_stream = seeder_accept_rx.recv().await.expect("uTP inbound stream");
+            let mut conn = PeerConnection::accept_stream(
+                PeerStream::Utp(utp_stream),
+                info_hash,
+                *b"-PC0001-FASTUTP00001",
+            )
+            .await
+            .unwrap();
+            let mut bf = Bitfield::new(num_pieces);
+            for p in 0..num_pieces {
+                bf.set_piece(p);
+            }
+            conn.send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            conn.send(&PeerMessage::Unchoke).await.unwrap();
+            while let Ok(msg) = conn.recv().await {
+                if let PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } = msg
+                {
+                    let start = (index as usize) * piece_len + (begin as usize);
+                    let end = start + (length as usize);
+                    conn.send(&PeerMessage::Piece {
+                        index,
+                        begin,
+                        block: seeder_payload[start..end].to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("peercraft-ratelimit-{}", info_hash.to_hex()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let engine = TorrentEngine::spawn(0);
+        let mut events = engine.subscribe_events();
+
+        // Phase 1: Apply 200 kB/s (204,800 B/s) download cap before adding torrent.
+        let throttled_settings = EngineSettings {
+            max_download_kbps: 200,
+            ..EngineSettings::default()
+        };
+        engine
+            .send(EngineCommand::UpdateSettings(Box::new(throttled_settings)))
+            .await
+            .unwrap();
+        // Wait for settings log confirmation so limiter is active before download starts.
+        timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = events.recv().await {
+                if let EngineEvent::Log { message, .. } = ev {
+                    if message.contains("down: 200 kB/s") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("settings update should be logged");
+
+        let started_at = Instant::now();
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Measure steady-state rate between piece 2 (128 KiB, after initial 50 KiB burst)
+        // and piece 8 (512 KiB) => 384 KiB at 200 KiB/s should take ~1.92s (~200 KiB/s +/- 20%).
+        let mut verified = 0usize;
+        let mut piece2_at: Option<Instant> = None;
+        let mut piece8_at: Option<Instant> = None;
+        timeout(Duration::from_secs(10), async {
+            while let Ok(ev) = events.recv().await {
+                if let EngineEvent::PieceVerified { info_hash: ih, .. } = ev {
+                    if ih == info_hash {
+                        verified += 1;
+                        if verified == 2 {
+                            piece2_at = Some(Instant::now());
+                        } else if verified == 8 {
+                            piece8_at = Some(Instant::now());
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("first 8 pieces should verify under 200 kB/s cap");
+
+        let t2 = piece2_at.expect("piece 2 timestamp");
+        let t8 = piece8_at.expect("piece 8 timestamp");
+        let steady_elapsed = t8.saturating_duration_since(t2).as_secs_f64();
+        let steady_bytes = (6 * piece_len) as f64;
+        let steady_kbps = (steady_bytes / steady_elapsed) / 1024.0;
+        assert!(
+            (160.0..=240.0).contains(&steady_kbps),
+            "expected steady throttled download near 200 kB/s (+/-20%), got {steady_kbps:.1} kB/s ({steady_elapsed:.3}s for 384 KiB)"
+        );
+        // Also confirm total time for first 512 KiB wasn't a huge unthrottled burst.
+        let total_first_half = t8.saturating_duration_since(started_at).as_secs_f64();
+        assert!(
+            total_first_half >= 1.9,
+            "first 512 KiB finished too fast ({total_first_half:.3}s), indicating burst overshoot"
+        );
+
+        // Phase 2: Switch limit live back to 0 (unlimited) without pause/resume.
+        let unthrottled_at = Instant::now();
+        let unlimited_settings = EngineSettings {
+            max_download_kbps: 0,
+            ..EngineSettings::default()
+        };
+        engine
+            .send(EngineCommand::UpdateSettings(Box::new(unlimited_settings)))
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = events.recv().await {
+                if let EngineEvent::StatusChanged {
+                    info_hash: ih,
+                    status: TorrentStatus::Seeding,
+                } = ev
+                {
+                    if ih == info_hash {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("remaining 8 pieces should finish quickly after unthrottling");
+
+        let unthrottled_elapsed = unthrottled_at.elapsed();
+        // Remaining 512 KiB would take ~2.56s at 200 kB/s; unthrottled localhost must finish well under 1.2s.
+        assert!(
+            unthrottled_elapsed < Duration::from_millis(1_200),
+            "switching download cap back to 0 should unthrottle immediately, took {unthrottled_elapsed:?}"
+        );
+        assert_eq!(
+            fs::read(tmp_dir.join("throttled_1mib.bin")).unwrap(),
+            payload
+        );
+
+        seeder_mux.shutdown();
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        tracker_task.abort();
+        seeder_task.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sub_piece_payload_metering_reports_continuous_rate_and_rolls_back_on_hash_mismatch() {
+        // 2 MiB single piece (128 x 16 KiB blocks).
+        let piece_len = 2 * 1024 * 1024usize;
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"large_piece.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAA; 20]));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let traffic = Arc::new(EngineTraffic::new());
+        let res = EngineResources {
+            global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(4)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
+            bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            down_limiter: TokenBucketLimiter::new(0),
+            up_limiter: TokenBucketLimiter::new(0),
+            traffic: Arc::clone(&traffic),
+            lsd_announce_tx: lsd_tx,
+            utp_mux: None,
+        };
+        let shared = build_shared_state(
+            meta,
+            Path::new("/tmp"),
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            res,
+        );
+        let dht: SharedDht = Arc::new(Mutex::new(None));
+        let peer_addr: SocketAddr = "198.51.100.25:51413".parse().unwrap();
+
+        {
+            let mut st = lock_state(&shared);
+            st.peers.insert(
+                peer_addr,
+                PeerSnapshot {
+                    addr: peer_addr.to_string(),
+                    country: "US".to_owned(),
+                    client: "PeerCraft".to_owned(),
+                    transport: "uTP".to_owned(),
+                    progress: 1.0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                },
+            );
+
+            // Stream 12 blocks (192 KiB) of the 2 MiB piece BEFORE piece verification finishes.
+            let block_len = DEFAULT_BLOCK_SIZE as u64;
+            for _ in 0..12 {
+                st.record_accepted_block_down(info_hash, 0, peer_addr, block_len);
+            }
+            let expected_unverified = 12 * block_len;
+            assert_eq!(st.unverified_down_bytes, expected_unverified);
+
+            let now_ms = st.now_ms();
+            let torrent_rate = st.down_speed.rate_bps(now_ms);
+            let peer_rate = st.peers.get(&peer_addr).unwrap().download_rate_bps;
+            let engine_snap = traffic.sample(&dht);
+
+            // Continuous sub-piece metering must already report non-zero payload rate
+            // across torrent row, peer row, and engine Speed graph (with zero bogus overhead).
+            let expected_rate = expected_unverified * 1_000 / SPEED_WINDOW_MS;
+            assert_eq!(torrent_rate, expected_rate);
+            assert_eq!(peer_rate, expected_rate);
+            assert_eq!(engine_snap.payload_down_rate_bps, expected_rate);
+            assert_eq!(engine_snap.overhead_down_rate_bps, 0);
+            assert_eq!(engine_snap.payload_down_bytes, 0);
+
+            // If SHA-1 fails on piece 0, rollback clears unverified_down_bytes, zeroes payload
+            // rates, and moves the rejected bytes into download overhead.
+            st.rollback_unverified_piece_down(info_hash, 0, peer_addr, expected_unverified);
+            assert_eq!(st.unverified_down_bytes, 0);
+            let now_after_rollback = st.now_ms();
+            assert_eq!(st.down_speed.rate_bps(now_after_rollback), 0);
+            assert_eq!(st.peers.get(&peer_addr).unwrap().download_rate_bps, 0);
+            let after_rollback = traffic.sample(&dht);
+            assert_eq!(after_rollback.payload_down_rate_bps, 0);
+            assert_eq!(after_rollback.payload_down_bytes, 0);
+            assert_eq!(after_rollback.overhead_down_bytes, expected_unverified);
+            assert_eq!(after_rollback.overhead_down_rate_bps, expected_rate);
+
+            // On retry: stream blocks and commit SHA-1 success -> no rate jump/double-count!
+            for _ in 0..12 {
+                st.record_accepted_block_down(info_hash, 0, peer_addr, block_len);
+            }
+            let now_before_commit = st.now_ms();
+            let rate_before_commit = st.down_speed.rate_bps(now_before_commit);
+            st.unverified_down_bytes = st.unverified_down_bytes.saturating_sub(expected_unverified);
+            st.traffic.commit_verified_piece_down(expected_unverified);
+            let now_after_commit = st.now_ms();
+            let rate_after_commit = st.down_speed.rate_bps(now_after_commit);
+            assert_eq!(st.unverified_down_bytes, 0);
+            assert_eq!(rate_after_commit, rate_before_commit);
+            let after_commit = traffic.sample(&dht);
+            assert_eq!(after_commit.payload_down_bytes, expected_unverified);
+            assert_eq!(after_commit.payload_down_rate_bps, expected_rate);
+        }
     }
 }

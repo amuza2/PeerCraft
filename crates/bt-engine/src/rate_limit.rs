@@ -9,6 +9,11 @@ use tokio::sync::watch;
 /// even when the configured rate cap is below 16 KiB/s (e.g., 8 KiB/s).
 const MIN_BURST_BYTES: f64 = 32.0 * 1024.0;
 
+/// Short async sleep bounds (`10–50 ms`) when tokens are exhausted so bandwidth pacing
+/// stays smooth across concurrent TCP and uTP peers without coarse stalls.
+const MIN_SLEEP_SECS: f64 = 0.010;
+const MAX_SLEEP_SECS: f64 = 0.050;
+
 #[derive(Debug)]
 struct BucketState {
     rate_bps: u64,
@@ -56,6 +61,11 @@ impl TokenBucketLimiter {
         }
     }
 
+    /// Maximum accumulated burst capacity in bytes: `max(32 KiB, rate_bps / 4)`.
+    pub fn burst_capacity_bytes(rate_bps: u64) -> usize {
+        BucketState::capacity(rate_bps) as usize
+    }
+
     /// Updates the rate cap in bytes/sec (`0` = unlimited), waking any waiting tasks immediately.
     pub fn set_rate_bps(&self, rate_bps: u64) {
         {
@@ -82,16 +92,17 @@ impl TokenBucketLimiter {
             .rate_bps
     }
 
-    /// Acquires `bytes` tokens, sleeping only for the exact deficit inside a cancellation-aware
-    /// `tokio::select!`. Returns `false` if `cancel_rx` fires before tokens are acquired.
+    /// Acquires `bytes` tokens, refilling continuously from monotonic time and sleeping in short
+    /// `10–50 ms` cancellation-aware intervals when exhausted. Returns `false` if `cancel_rx`
+    /// fires before tokens are acquired.
     pub async fn acquire(&self, bytes: usize, cancel_rx: &mut watch::Receiver<bool>) -> bool {
         if bytes == 0 {
             return true;
         }
-        let need = bytes as f64;
+        let mut remaining = bytes as f64;
         let mut rate_rx = self.notify_tx.subscribe();
 
-        loop {
+        while remaining > 0.0 {
             if *cancel_rx.borrow() {
                 return false;
             }
@@ -107,13 +118,17 @@ impl TokenBucketLimiter {
                 let now = Instant::now();
                 st.refill(now);
                 let cap = BucketState::capacity(st.rate_bps);
-                let effective_need = need.min(cap);
-                if st.tokens >= effective_need {
-                    st.tokens -= effective_need;
-                    return true;
+                let chunk = remaining.min(cap);
+                if st.tokens >= chunk {
+                    st.tokens -= chunk;
+                    remaining -= chunk;
+                    if remaining <= 0.0 {
+                        return true;
+                    }
+                    continue;
                 }
-                let deficit = effective_need - st.tokens;
-                let secs = (deficit / (st.rate_bps as f64)).max(0.001);
+                let deficit = chunk - st.tokens;
+                let secs = (deficit / (st.rate_bps as f64)).clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
                 Duration::from_secs_f64(secs)
             };
 
@@ -129,6 +144,7 @@ impl TokenBucketLimiter {
                 _ = tokio::time::sleep(wait_dur) => {}
             }
         }
+        true
     }
 }
 
@@ -162,6 +178,39 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
             "expected ~250ms pacing, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn burst_cap_clamps_idle_accumulation_and_paces_oversized_acquire() {
+        // 200 KiB/s => burst cap is max(32 KiB, 200 KiB / 4) = 50 KiB.
+        let rate_bps = 200 * 1024;
+        assert_eq!(
+            TokenBucketLimiter::burst_capacity_bytes(rate_bps),
+            50 * 1024
+        );
+        assert_eq!(
+            TokenBucketLimiter::burst_capacity_bytes(64 * 1024),
+            32 * 1024
+        );
+
+        let limiter = TokenBucketLimiter::new(rate_bps);
+        // Simulate a long idle period (10 seconds); tokens must remain capped at 50 KiB.
+        {
+            let mut st = limiter.inner.lock().unwrap();
+            st.last_refill = Instant::now() - Duration::from_secs(10);
+            st.refill(Instant::now());
+            assert!((st.tokens - (50.0 * 1024.0)).abs() < 1.0);
+        }
+
+        // Acquiring 100 KiB (> 50 KiB burst cap) must consume 50 KiB burst + pace remaining 50 KiB (~250 ms).
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let started = Instant::now();
+        assert!(limiter.acquire(100 * 1024, &mut cancel_rx).await);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(1),
+            "expected ~250ms pacing for 100 KiB at 200 KiB/s with 50 KiB burst cap, got {elapsed:?}"
         );
     }
 

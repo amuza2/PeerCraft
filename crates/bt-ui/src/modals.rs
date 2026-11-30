@@ -84,6 +84,10 @@ pub fn render_preferences_modal(
                         .add(egui::Button::new("Apply").min_size(Vec2::new(72.0, 24.0)))
                         .clicked()
                     {
+                        // Flush any in-progress DragValue / TextEdit edit in CentralPanel this frame.
+                        if let Some(focused) = vp_ctx.memory(|m| m.focused()) {
+                            vp_ctx.memory_mut(|m| m.surrender_focus(focused));
+                        }
                         saved = true;
                     }
                     if ui
@@ -96,6 +100,10 @@ pub fn render_preferences_modal(
                         .add(egui::Button::new("OK").min_size(Vec2::new(72.0, 24.0)))
                         .clicked()
                     {
+                        // Flush any in-progress DragValue / TextEdit edit in CentralPanel this frame.
+                        if let Some(focused) = vp_ctx.memory(|m| m.focused()) {
+                            vp_ctx.memory_mut(|m| m.surrender_focus(focused));
+                        }
                         saved = true;
                         close_now = true;
                     }
@@ -170,6 +178,9 @@ pub fn render_preferences_modal(
         });
     });
 
+    if saved {
+        ctx.request_repaint();
+    }
     if close_now {
         *open = false;
     }
@@ -618,6 +629,9 @@ pub fn render_properties_modal(
                         .add(egui::Button::new("OK").min_size(Vec2::new(72.0, 24.0)))
                         .clicked()
                     {
+                        if let Some(focused) = vp_ctx.memory(|m| m.focused()) {
+                            vp_ctx.memory_mut(|m| m.surrender_focus(focused));
+                        }
                         confirmed = true;
                     }
                 });
