@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bt_core::extension::{
@@ -12,6 +13,7 @@ use bt_core::{InfoHash, PeerId, PeerMessage};
 use tokio::time::timeout;
 
 use crate::peer_conn::{PeerConnError, PeerConnection};
+use crate::WireCounters;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -63,9 +65,25 @@ pub async fn fetch_metadata(
     info_hash: InfoHash,
     peer_id: PeerId,
 ) -> Result<Vec<u8>, MetadataFetchError> {
-    timeout(TOTAL_TIMEOUT, fetch_inner(addr, info_hash, peer_id))
+    timeout(TOTAL_TIMEOUT, fetch_inner(addr, info_hash, peer_id, None))
         .await
         .map_err(|_| MetadataFetchError::Timeout)?
+}
+
+/// Same as [`fetch_metadata`], additionally recording all handshake and `ut_metadata`
+/// wire bytes into `counters`.
+pub async fn fetch_metadata_counted(
+    addr: SocketAddr,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    counters: Arc<WireCounters>,
+) -> Result<Vec<u8>, MetadataFetchError> {
+    timeout(
+        TOTAL_TIMEOUT,
+        fetch_inner(addr, info_hash, peer_id, Some(counters)),
+    )
+    .await
+    .map_err(|_| MetadataFetchError::Timeout)?
 }
 
 async fn recv_step(conn: &mut PeerConnection) -> Result<PeerMessage, MetadataFetchError> {
@@ -79,8 +97,12 @@ async fn fetch_inner(
     addr: SocketAddr,
     info_hash: InfoHash,
     peer_id: PeerId,
+    counters: Option<Arc<WireCounters>>,
 ) -> Result<Vec<u8>, MetadataFetchError> {
     let mut conn = PeerConnection::connect(addr, info_hash, peer_id).await?;
+    if let Some(wire) = counters {
+        conn.attach_wire_counters(wire);
+    }
     if !conn.remote_supports_extensions() {
         return Err(MetadataFetchError::ExtensionsUnsupported);
     }

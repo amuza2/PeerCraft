@@ -9,6 +9,38 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bt_core::{bencode, verify_piece, BencodeValue, Bitfield, FileMode, FilePriority, Info};
 
+type PartSliceMap = HashMap<usize, Vec<(usize, Vec<u8>)>>;
+
+/// Copies exact bytes covering piece-relative range `[start..end]` from stored `.peercraft.parts`
+/// slices into `dst`. Returns `true` only if the entire range is covered without gaps.
+fn copy_part_range(slices: &[(usize, Vec<u8>)], start: usize, end: usize, dst: &mut [u8]) -> bool {
+    if end < start || dst.len() != end - start {
+        return false;
+    }
+    let mut cursor = start;
+    while cursor < end {
+        let mut advanced = false;
+        for (slice_off, bytes) in slices {
+            let slice_end = slice_off.saturating_add(bytes.len());
+            if *slice_off <= cursor && cursor < slice_end {
+                let take_end = end.min(slice_end);
+                let src_start = cursor - *slice_off;
+                let src_end = take_end - *slice_off;
+                let dst_start = cursor - start;
+                let dst_end = take_end - start;
+                dst[dst_start..dst_end].copy_from_slice(&bytes[src_start..src_end]);
+                cursor = take_end;
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            return false;
+        }
+    }
+    true
+}
+
 /// Errors produced by piece storage backends.
 #[derive(Debug)]
 pub enum StorageError {
@@ -175,7 +207,7 @@ impl FilePieceStore {
             == FilePriority::Skip
     }
 
-    fn load_parts_map(&self) -> HashMap<usize, Vec<u8>> {
+    fn load_parts_map(&self) -> PartSliceMap {
         let Ok(bytes) = fs::read(&self.parts_path) else {
             return HashMap::new();
         };
@@ -187,30 +219,88 @@ impl FilePieceStore {
         };
         let mut out = HashMap::new();
         for (k, v) in dict {
-            if let (Ok(k_str), Some(data)) = (std::str::from_utf8(k), v.as_bytes()) {
-                if let Ok(idx) = k_str.parse::<usize>() {
-                    out.insert(idx, data.to_vec());
+            let Ok(k_str) = std::str::from_utf8(k) else {
+                continue;
+            };
+            let Ok(idx) = k_str.parse::<usize>() else {
+                continue;
+            };
+            if let Some(entries) = v.as_list() {
+                let mut slices = Vec::new();
+                for entry in entries {
+                    let Some(pair) = entry.as_list() else {
+                        continue;
+                    };
+                    let Some(offset_i64) = pair.first().and_then(BencodeValue::as_int) else {
+                        continue;
+                    };
+                    let Some(data) = pair.get(1).and_then(BencodeValue::as_bytes) else {
+                        continue;
+                    };
+                    if offset_i64 >= 0 && !data.is_empty() {
+                        slices.push((offset_i64 as usize, data.to_vec()));
+                    }
+                }
+                if !slices.is_empty() {
+                    out.insert(idx, slices);
+                }
+            } else if let Some(data) = v.as_bytes() {
+                // Backwards compatibility with legacy full-piece `.peercraft.parts` files.
+                if !data.is_empty() {
+                    out.insert(idx, vec![(0usize, data.to_vec())]);
                 }
             }
         }
         out
     }
 
-    fn save_part_piece(&self, piece_index: usize, data: &[u8]) -> io::Result<()> {
-        let mut parts = self.load_parts_map();
-        parts.insert(piece_index, data.to_vec());
+    fn write_parts_map(&self, parts: &PartSliceMap) -> io::Result<()> {
+        if parts.is_empty() {
+            if self.parts_path.exists() {
+                let _ = fs::remove_file(&self.parts_path);
+            }
+            return Ok(());
+        }
         if let Some(parent) = self.parts_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut dict = BTreeMap::new();
-        for (idx, bytes) in parts {
-            dict.insert(idx.to_string().into_bytes(), BencodeValue::Bytes(bytes));
+        for (idx, slices) in parts {
+            let encoded_slices: Vec<BencodeValue> = slices
+                .iter()
+                .map(|(offset, bytes)| {
+                    BencodeValue::List(vec![
+                        BencodeValue::Int(*offset as i64),
+                        BencodeValue::Bytes(bytes.clone()),
+                    ])
+                })
+                .collect();
+            dict.insert(
+                idx.to_string().into_bytes(),
+                BencodeValue::List(encoded_slices),
+            );
         }
         let encoded = BencodeValue::Dict(dict).encode();
         let tmp = self.parts_path.with_extension("parts.tmp");
         fs::write(&tmp, &encoded)?;
         fs::rename(&tmp, &self.parts_path)?;
         Ok(())
+    }
+
+    fn save_part_slices(
+        &self,
+        piece_index: usize,
+        slices: Vec<(usize, Vec<u8>)>,
+    ) -> io::Result<()> {
+        let mut parts = self.load_parts_map();
+        if slices.is_empty() {
+            if parts.remove(&piece_index).is_none() {
+                return Ok(());
+            }
+        } else {
+            parts.insert(piece_index, slices);
+        }
+        self.write_parts_map(&parts)
     }
 
     /// Reads `piece_index` from disk (combining wanted files and `.peercraft.parts` boundary
@@ -231,7 +321,7 @@ impl FilePieceStore {
     }
 
     /// Verifies existing files on disk while invoking `on_progress(checked_pieces, total_pieces, verified_bytes, &bitfield)`
-    /// roughly every 5 pieces or every 50 ms so callers can stream smooth Checking progress.
+    /// roughly every 8 pieces or every 50 ms so callers can stream smooth Checking progress.
     ///
     /// Optimized to reuse a single piece buffer and keep file handles open sequentially
     /// across pieces instead of reopening files per piece.
@@ -283,37 +373,44 @@ impl FilePieceStore {
                     let buf_end = (overlap_end - piece_start) as usize;
                     let file_offset = overlap_start - span.start;
                     let read_len = overlap_end - overlap_start;
-                    let read_from_disk = if let Some((ref mut file, ref mut cursor, file_len)) =
-                        handles[span_idx]
-                    {
-                        if file_offset + read_len <= file_len {
-                            let seek_ok = if *cursor != file_offset {
-                                file.seek(SeekFrom::Start(file_offset)).is_ok()
-                            } else {
-                                true
-                            };
-                            if seek_ok && file.read_exact(&mut buf[buf_start..buf_end]).is_ok() {
-                                *cursor = file_offset + read_len;
-                                true
-                            } else {
-                                false
+
+                    let mut read_span_from_disk = |dst: &mut [u8]| -> bool {
+                        if let Some((ref mut file, ref mut cursor, file_len)) = handles[span_idx] {
+                            if file_offset + read_len <= file_len {
+                                let seek_ok = if *cursor != file_offset {
+                                    file.seek(SeekFrom::Start(file_offset)).is_ok()
+                                } else {
+                                    true
+                                };
+                                if seek_ok && file.read_exact(dst).is_ok() {
+                                    *cursor = file_offset + read_len;
+                                    return true;
+                                }
                             }
-                        } else {
-                            false
                         }
-                    } else {
                         false
                     };
-                    if !read_from_disk {
-                        if let Some(part_bytes) =
-                            parts_map.get(&idx).filter(|b| b.len() == expected_len)
+
+                    if self.is_file_skipped(span_idx) {
+                        // For skipped files, always prefer the verified `.peercraft.parts` slice
+                        // over any stale/partial file on disk, falling back to disk only if absent.
+                        let loaded_from_parts = parts_map.get(&idx).is_some_and(|slices| {
+                            copy_part_range(
+                                slices,
+                                buf_start,
+                                buf_end,
+                                &mut buf[buf_start..buf_end],
+                            )
+                        });
+                        if !loaded_from_parts && !read_span_from_disk(&mut buf[buf_start..buf_end])
                         {
-                            buf[buf_start..buf_end]
-                                .copy_from_slice(&part_bytes[buf_start..buf_end]);
-                        } else {
                             piece_ok = false;
                             break;
                         }
+                    } else if !read_span_from_disk(&mut buf[buf_start..buf_end]) {
+                        // Wanted files must exist on disk at their exact offsets.
+                        piece_ok = false;
+                        break;
                     }
                 }
 
@@ -420,7 +517,7 @@ impl FilePieceStore {
         let block_start = (piece_index as u64) * self.info.piece_length + (begin as u64);
         let block_end = block_start + (len as u64);
 
-        let mut parts_cache: Option<HashMap<usize, Vec<u8>>> = None;
+        let mut parts_cache: Option<PartSliceMap> = None;
         for (span_idx, span) in self.files.iter().enumerate() {
             let span_end = span.start + span.length;
             let overlap_start = block_start.max(span.start);
@@ -433,23 +530,25 @@ impl FilePieceStore {
             let piece_slice_start =
                 (overlap_start - (piece_index as u64) * self.info.piece_length) as usize;
             let piece_slice_end = piece_slice_start + (buf_end - buf_start);
-            if !self.is_file_skipped(span_idx) && span.path.exists() {
-                let mut f = OpenOptions::new().read(true).open(&span.path)?;
-                f.seek(SeekFrom::Start(overlap_start - span.start))?;
-                f.read_exact(&mut buf[buf_start..buf_end])?;
-            } else {
+            if self.is_file_skipped(span_idx) {
                 let parts = parts_cache.get_or_insert_with(|| self.load_parts_map());
-                if let Some(part_bytes) = parts
-                    .get(&piece_index)
-                    .filter(|b| piece_slice_end <= b.len())
-                {
-                    buf[buf_start..buf_end]
-                        .copy_from_slice(&part_bytes[piece_slice_start..piece_slice_end]);
-                } else {
+                let loaded_from_parts = parts.get(&piece_index).is_some_and(|slices| {
+                    copy_part_range(
+                        slices,
+                        piece_slice_start,
+                        piece_slice_end,
+                        &mut buf[buf_start..buf_end],
+                    )
+                });
+                if !loaded_from_parts {
                     let mut f = OpenOptions::new().read(true).open(&span.path)?;
                     f.seek(SeekFrom::Start(overlap_start - span.start))?;
                     f.read_exact(&mut buf[buf_start..buf_end])?;
                 }
+            } else {
+                let mut f = OpenOptions::new().read(true).open(&span.path)?;
+                f.seek(SeekFrom::Start(overlap_start - span.start))?;
+                f.read_exact(&mut buf[buf_start..buf_end])?;
             }
         }
 
@@ -490,13 +589,15 @@ impl PieceStore for FilePieceStore {
             .info
             .piece_hash(piece_index)
             .ok_or(StorageError::InvalidPieceIndex(piece_index))?;
+        // Verify SHA-1 over the full assembled piece buffer in memory before writing
+        // wanted spans to disk or persisting skipped boundary slices to `.peercraft.parts`.
         if !verify_piece(data, expected_hash) {
             return Err(StorageError::HashMismatch { piece_index });
         }
 
         let piece_start = (piece_index as u64) * self.info.piece_length;
         let piece_end = piece_start + (data.len() as u64);
-        let mut touches_skipped = false;
+        let mut skipped_slices: Vec<(usize, Vec<u8>)> = Vec::new();
 
         for (span_idx, span) in self.files.iter().enumerate() {
             let span_end = span.start + span.length;
@@ -505,8 +606,10 @@ impl PieceStore for FilePieceStore {
             if overlap_start >= overlap_end {
                 continue;
             }
+            let data_start = (overlap_start - piece_start) as usize;
+            let data_end = (overlap_end - piece_start) as usize;
             if self.is_file_skipped(span_idx) {
-                touches_skipped = true;
+                skipped_slices.push((data_start, data[data_start..data_end].to_vec()));
                 continue;
             }
             if let Some(parent) = span.path.parent() {
@@ -518,13 +621,13 @@ impl PieceStore for FilePieceStore {
                 .truncate(false)
                 .open(&span.path)?;
             f.seek(SeekFrom::Start(overlap_start - span.start))?;
-            let data_start = (overlap_start - piece_start) as usize;
-            let data_end = (overlap_end - piece_start) as usize;
             f.write_all(&data[data_start..data_end])?;
         }
 
-        if touches_skipped {
-            self.save_part_piece(piece_index, data)?;
+        if !skipped_slices.is_empty() {
+            self.save_part_slices(piece_index, skipped_slices)?;
+        } else if self.parts_path.exists() {
+            self.save_part_slices(piece_index, Vec::new())?;
         }
 
         Ok(())
@@ -539,7 +642,7 @@ impl PieceStore for FilePieceStore {
 
         let piece_start = (piece_index as u64) * self.info.piece_length;
         let piece_end = piece_start + (expected_len as u64);
-        let mut parts_cache: Option<HashMap<usize, Vec<u8>>> = None;
+        let mut parts_cache: Option<PartSliceMap> = None;
 
         for (span_idx, span) in self.files.iter().enumerate() {
             let span_end = span.start + span.length;
@@ -550,21 +653,20 @@ impl PieceStore for FilePieceStore {
             }
             let buf_start = (overlap_start - piece_start) as usize;
             let buf_end = (overlap_end - piece_start) as usize;
-            if !self.is_file_skipped(span_idx) && span.path.exists() {
-                let mut f = OpenOptions::new().read(true).open(&span.path)?;
-                f.seek(SeekFrom::Start(overlap_start - span.start))?;
-                f.read_exact(&mut buf[buf_start..buf_end])?;
-            } else {
+            if self.is_file_skipped(span_idx) {
                 let parts = parts_cache.get_or_insert_with(|| self.load_parts_map());
-                if let Some(part_bytes) =
-                    parts.get(&piece_index).filter(|b| b.len() == expected_len)
-                {
-                    buf[buf_start..buf_end].copy_from_slice(&part_bytes[buf_start..buf_end]);
-                } else {
+                let loaded_from_parts = parts.get(&piece_index).is_some_and(|slices| {
+                    copy_part_range(slices, buf_start, buf_end, &mut buf[buf_start..buf_end])
+                });
+                if !loaded_from_parts {
                     let mut f = OpenOptions::new().read(true).open(&span.path)?;
                     f.seek(SeekFrom::Start(overlap_start - span.start))?;
                     f.read_exact(&mut buf[buf_start..buf_end])?;
                 }
+            } else {
+                let mut f = OpenOptions::new().read(true).open(&span.path)?;
+                f.seek(SeekFrom::Start(overlap_start - span.start))?;
+                f.read_exact(&mut buf[buf_start..buf_end])?;
             }
         }
 
@@ -705,6 +807,102 @@ mod tests {
         assert_eq!(blk, &piece0[32..48]);
 
         store.delete_files_on_disk().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wanted_small_file_and_skipped_neighbor_share_piece_zero_with_exact_sidecar_offsets() {
+        use bt_core::TorrentFile;
+
+        // File A (Normal, 20 bytes < 64-byte piece) + File B (Skip, 100 bytes) share piece 0.
+        let file_a: Vec<u8> = (0u8..20)
+            .map(|i| i.wrapping_mul(7).wrapping_add(1))
+            .collect();
+        let file_b: Vec<u8> = (0u8..100)
+            .map(|i| i.wrapping_mul(13).wrapping_add(5))
+            .collect();
+        let mut full = Vec::new();
+        full.extend_from_slice(&file_a);
+        full.extend_from_slice(&file_b);
+
+        let piece0 = &full[0..64];
+        let piece1 = &full[64..120];
+
+        let info = Info {
+            name: "small_wanted_bundle".to_owned(),
+            piece_length: 64,
+            pieces: vec![sha1(piece0), sha1(piece1)],
+            private: false,
+            mode: FileMode::MultiFile {
+                files: vec![
+                    TorrentFile {
+                        length: file_a.len() as u64,
+                        path: vec!["readme.nfo".to_owned()],
+                    },
+                    TorrentFile {
+                        length: file_b.len() as u64,
+                        path: vec!["skipped_payload.bin".to_owned()],
+                    },
+                ],
+            },
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft-storage-wanted-skip-p0-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut store = FilePieceStore::new(info.clone(), &tmp_dir);
+        store.set_file_priorities(vec![FilePriority::Normal, FilePriority::Skip]);
+
+        store.write_verified_piece(0, piece0).unwrap();
+
+        let file_a_path = tmp_dir.join("small_wanted_bundle").join("readme.nfo");
+        let file_b_path = tmp_dir
+            .join("small_wanted_bundle")
+            .join("skipped_payload.bin");
+        assert!(file_a_path.exists(), "wanted File A must be written");
+        assert_eq!(fs::read(&file_a_path).unwrap(), file_a);
+        assert!(
+            !file_b_path.exists(),
+            "skipped File B must NOT be written to disk"
+        );
+
+        // `.peercraft.parts` must contain ONLY File B's exact skipped slice at piece-relative offset 20.
+        let parts_map = store.load_parts_map();
+        let slices = parts_map.get(&0).expect("piece 0 skipped slice persisted");
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].0, 20);
+        assert_eq!(slices[0].1, file_b[0..44]);
+
+        // Verification and cross-boundary reads pass cleanly.
+        assert!(store.verify_piece(0).unwrap());
+        assert_eq!(store.read_piece(0).unwrap(), piece0);
+        assert_eq!(store.read_block(0, 12, 16).unwrap(), &piece0[12..28]);
+        let (bf, verified_bytes) = store.verify_existing_pieces();
+        assert!(bf.has_piece(0));
+        assert!(!bf.has_piece(1));
+        assert_eq!(verified_bytes, 64);
+
+        // Fast-resume fingerprints match cleanly across reload.
+        let saved_fps = store.file_fingerprints();
+        let mut reloaded = FilePieceStore::new(info, &tmp_dir);
+        reloaded.set_file_priorities(vec![FilePriority::Normal, FilePriority::Skip]);
+        assert!(reloaded.check_fingerprints(&saved_fps).is_ok());
+
+        // Even if a stale/corrupt skipped File B appears on disk, verification prefers `.peercraft.parts`.
+        fs::write(&file_b_path, vec![0x00u8; 100]).unwrap();
+        assert!(reloaded.verify_piece(0).unwrap());
+        let (bf_stale, _) = reloaded.verify_existing_pieces();
+        assert!(bf_stale.has_piece(0));
+
+        // Removing the wanted File A must cause verification to fail (sidecar must not mask missing wanted file).
+        fs::remove_file(&file_a_path).unwrap();
+        let (bf_missing, _) = reloaded.verify_existing_pieces();
+        assert!(!bf_missing.has_piece(0));
+        assert!(reloaded.read_piece(0).is_err());
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

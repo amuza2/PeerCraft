@@ -10,6 +10,7 @@ pub mod format;
 pub mod icons;
 pub mod launch;
 pub mod modals;
+pub mod theme;
 pub mod tray;
 
 use std::path::PathBuf;

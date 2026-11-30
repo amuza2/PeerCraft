@@ -12,14 +12,16 @@ use bt_core::{
     ProxyType, TorrentProperties, TorrentSnapshot, PIECE_SIZE_CHOICES,
 };
 use egui::{
-    Align, Color32, CursorIcon, Frame, Id, Layout, RichText, Sense, Stroke, Vec2, ViewportBuilder,
+    Align, Color32, CursorIcon, Frame, Id, Layout, RichText, Sense, Vec2, ViewportBuilder,
     ViewportId,
 };
 use egui_extras::{Column, TableBuilder};
 
 use crate::format::format_bytes;
+use crate::icons::{self, Icon};
+use crate::theme;
 
-const ACCENT_BLUE: Color32 = Color32::from_rgb(0, 120, 215);
+const ACCENT_BLUE: Color32 = theme::SELECTION_BG;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefsTab {
@@ -744,6 +746,38 @@ fn render_props_advanced_tab(ui: &mut egui::Ui, dialog: &PropertiesDialog) {
     });
 }
 
+/// Sortable columns for the **Files** detail tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesSortColumn {
+    Name,
+    Size,
+    Done,
+    Progress,
+    Priority,
+}
+
+impl FilesSortColumn {
+    /// Text columns default to ascending; numeric/priority columns default to descending.
+    pub const fn default_asc(self) -> bool {
+        matches!(self, Self::Name)
+    }
+}
+
+/// Toggles ascending/descending when clicking the active sort column, or selects
+/// the clicked column using its natural default direction.
+pub fn toggle_files_sort(
+    sort_col: &mut FilesSortColumn,
+    sort_asc: &mut bool,
+    clicked: FilesSortColumn,
+) {
+    if *sort_col == clicked {
+        *sort_asc = !*sort_asc;
+    } else {
+        *sort_col = clicked;
+        *sort_asc = clicked.default_asc();
+    }
+}
+
 /// Action returned by [`render_files_tree_tab`].
 pub enum FilesTabAction {
     UpdateSelection(EngineCommand),
@@ -801,6 +835,42 @@ impl FolderNode {
         let sub: u64 = self.subfolders.values().map(FolderNode::total_size).sum();
         own + sub
     }
+
+    fn total_done_bytes(&self, t: &TorrentSnapshot) -> u64 {
+        let own: u64 = self
+            .files
+            .iter()
+            .map(|(_, _, _, sz, off)| file_done_bytes(t, *off, *sz))
+            .sum();
+        let sub: u64 = self
+            .subfolders
+            .values()
+            .map(|s| s.total_done_bytes(t))
+            .sum();
+        own.saturating_add(sub)
+    }
+
+    fn max_priority(&self, priorities: &[FilePriority]) -> u8 {
+        let own = self
+            .files
+            .iter()
+            .map(|(idx, _, _, _, _)| {
+                priorities
+                    .get(*idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal)
+                    .as_u8()
+            })
+            .max()
+            .unwrap_or(0);
+        let sub = self
+            .subfolders
+            .values()
+            .map(|s| s.max_priority(priorities))
+            .max()
+            .unwrap_or(0);
+        own.max(sub)
+    }
 }
 
 enum FlatFileRow {
@@ -809,6 +879,8 @@ enum FlatFileRow {
         key: String,
         name: String,
         size: u64,
+        done_bytes: u64,
+        done_pct: f32,
         child_indices: Vec<usize>,
         expanded: bool,
     },
@@ -818,6 +890,7 @@ enum FlatFileRow {
         name: String,
         rel_path: String,
         size: u64,
+        done_bytes: u64,
         done_pct: f32,
     },
 }
@@ -834,32 +907,135 @@ fn resolve_file_path(t: &TorrentSnapshot, rel_path: &str) -> PathBuf {
     }
 }
 
+fn file_done_bytes(t: &TorrentSnapshot, byte_offset: u64, size: u64) -> u64 {
+    if size == 0 {
+        return 0;
+    }
+    if t.piece_length == 0 || t.num_pieces == 0 {
+        return ((size as f64) * f64::from(t.progress.clamp(0.0, 1.0))).round() as u64;
+    }
+    let file_end = byte_offset.saturating_add(size);
+    let first_piece = (byte_offset / t.piece_length) as usize;
+    let last_piece = ((file_end - 1) / t.piece_length) as usize;
+    let end_piece = last_piece.min(t.num_pieces.saturating_sub(1));
+    let mut done = 0u64;
+    for p in first_piece..=end_piece {
+        if t.pieces.has_piece(p) {
+            let p_start = (p as u64).saturating_mul(t.piece_length);
+            let p_end = p_start.saturating_add(t.piece_length);
+            let ov_start = byte_offset.max(p_start);
+            let ov_end = file_end.min(p_end);
+            if ov_end > ov_start {
+                done = done.saturating_add(ov_end - ov_start);
+            }
+        }
+    }
+    done.min(size)
+}
+
 fn file_done_pct(t: &TorrentSnapshot, byte_offset: u64, size: u64) -> f32 {
     if size == 0 {
         return if t.progress >= 1.0 { 100.0 } else { 0.0 };
     }
-    if t.piece_length == 0 || t.num_pieces == 0 {
-        return t.progress * 100.0;
-    }
-    let first_piece = (byte_offset / t.piece_length) as usize;
-    let last_piece = ((byte_offset + size - 1) / t.piece_length) as usize;
-    let end_piece = last_piece.min(t.num_pieces.saturating_sub(1));
-    let total = end_piece.saturating_sub(first_piece) + 1;
-    let have = (first_piece..=end_piece)
-        .filter(|&p| t.pieces.has_piece(p))
-        .count();
-    (have as f32 / total as f32) * 100.0
+    let done = file_done_bytes(t, byte_offset, size);
+    ((done as f64 / size as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
+fn sorted_file_indices(
+    t: &TorrentSnapshot,
+    files: &[(usize, String, String, u64, u64)],
+    priorities: &[FilePriority],
+    sort_col: FilesSortColumn,
+    sort_asc: bool,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|&ai, &bi| {
+        let (a_idx, ref a_name, ref a_path, a_size, a_off) = files[ai];
+        let (b_idx, ref b_name, ref b_path, b_size, b_off) = files[bi];
+        let ord = match sort_col {
+            FilesSortColumn::Name => a_path
+                .to_lowercase()
+                .cmp(&b_path.to_lowercase())
+                .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase())),
+            FilesSortColumn::Size => a_size.cmp(&b_size),
+            FilesSortColumn::Done => {
+                file_done_bytes(t, a_off, a_size).cmp(&file_done_bytes(t, b_off, b_size))
+            }
+            FilesSortColumn::Progress => {
+                file_done_pct(t, a_off, a_size).total_cmp(&file_done_pct(t, b_off, b_size))
+            }
+            FilesSortColumn::Priority => {
+                let pa = priorities
+                    .get(a_idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal)
+                    .as_u8();
+                let pb = priorities
+                    .get(b_idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal)
+                    .as_u8();
+                pa.cmp(&pb)
+            }
+        }
+        .then_with(|| a_idx.cmp(&b_idx));
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+    order
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flatten_folder_rows(
     ui: &egui::Ui,
     t: &TorrentSnapshot,
     node: &FolderNode,
+    priorities: &[FilePriority],
+    sort_col: FilesSortColumn,
+    sort_asc: bool,
     depth: usize,
     prefix: &str,
     out: &mut Vec<FlatFileRow>,
 ) {
-    for (folder_name, sub) in &node.subfolders {
+    let mut subfolders: Vec<(&String, &FolderNode, u64, u64, f32, u8)> = node
+        .subfolders
+        .iter()
+        .map(|(name, sub)| {
+            let sz = sub.total_size();
+            let done = sub.total_done_bytes(t);
+            let pct = if sz == 0 {
+                if t.progress >= 1.0 {
+                    100.0
+                } else {
+                    0.0
+                }
+            } else {
+                ((done as f64 / sz as f64) * 100.0).clamp(0.0, 100.0) as f32
+            };
+            let prio = sub.max_priority(priorities);
+            (name, sub, sz, done, pct, prio)
+        })
+        .collect();
+    subfolders.sort_by(|a, b| {
+        let ord = match sort_col {
+            FilesSortColumn::Name => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
+            FilesSortColumn::Size => a.2.cmp(&b.2),
+            FilesSortColumn::Done => a.3.cmp(&b.3),
+            FilesSortColumn::Progress => a.4.total_cmp(&b.4),
+            FilesSortColumn::Priority => a.5.cmp(&b.5),
+        }
+        .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+
+    for (folder_name, sub, size, done_bytes, done_pct, _) in subfolders {
         let key = format!("{prefix}/{folder_name}");
         let state_id = Id::new(("files_folder_open", t.info_hash, &key));
         let expanded = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(true);
@@ -869,31 +1045,58 @@ fn flatten_folder_rows(
             depth,
             key: key.clone(),
             name: folder_name.clone(),
-            size: sub.total_size(),
+            size,
+            done_bytes,
+            done_pct,
             child_indices,
             expanded,
         });
         if expanded {
-            flatten_folder_rows(ui, t, sub, depth + 1, &key, out);
+            flatten_folder_rows(
+                ui,
+                t,
+                sub,
+                priorities,
+                sort_col,
+                sort_asc,
+                depth + 1,
+                &key,
+                out,
+            );
         }
     }
-    for (idx, name, rel_path, size, offset) in &node.files {
+
+    for pos in sorted_file_indices(t, &node.files, priorities, sort_col, sort_asc) {
+        let (idx, ref name, ref rel_path, size, offset) = node.files[pos];
+        let done_bytes = file_done_bytes(t, offset, size);
+        let done_pct = if size == 0 {
+            if t.progress >= 1.0 {
+                100.0
+            } else {
+                0.0
+            }
+        } else {
+            ((done_bytes as f64 / size as f64) * 100.0).clamp(0.0, 100.0) as f32
+        };
         out.push(FlatFileRow::File {
             depth,
-            idx: *idx,
+            idx,
             name: name.clone(),
             rel_path: rel_path.clone(),
-            size: *size,
-            done_pct: file_done_pct(t, *offset, *size),
+            size,
+            done_bytes,
+            done_pct,
         });
     }
 }
 
-/// Renders the aligned, collapsible **Files** table with checkboxes, clickable filenames
-/// to open files in the OS default app, and a right-click context menu.
+/// Renders the aligned, collapsible **Files** table with interactive column sorting,
+/// checkboxes, clickable filenames to open files in the OS default app, and a context menu.
 pub fn render_files_tree_tab(
     ui: &mut egui::Ui,
     selected: Option<&TorrentSnapshot>,
+    sort_col: &mut FilesSortColumn,
+    sort_asc: &mut bool,
 ) -> Option<FilesTabAction> {
     let Some(t) = selected else {
         ui.label("Select a torrent to view files.");
@@ -938,156 +1141,386 @@ pub fn render_files_tree_tab(
     ui.separator();
 
     let mut flat_rows = Vec::new();
-    flatten_folder_rows(ui, t, &root, 0, "root", &mut flat_rows);
+    flatten_folder_rows(
+        ui,
+        t,
+        &root,
+        &priorities,
+        *sort_col,
+        *sort_asc,
+        0,
+        "root",
+        &mut flat_rows,
+    );
     let mut toggle_folder: Option<(String, bool)> = None;
+    let mut clicked_sort: Option<FilesSortColumn> = None;
+    let dark = ui.visuals().dark_mode;
     let dim_color = ui.visuals().weak_text_color();
+    let sel_id = Id::new(("files_selected_row", t.info_hash));
+    let mut selected_row: Option<String> = ui.data_mut(|d| d.get_temp(sel_id));
 
-    ui.scope(|ui| {
-        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
-        TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .vscroll(false)
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .sense(Sense::click())
-            .column(Column::initial(360.0).at_least(160.0))
-            .column(Column::initial(88.0).at_least(65.0))
-            .column(Column::initial(110.0).at_least(85.0))
-            .column(Column::initial(96.0).at_least(80.0))
-            .header(20.0, |mut header| {
-                header.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new("Name").strong()).selectable(false));
-                });
-                header.col(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new("Size").strong()).selectable(false));
-                    });
-                });
-                header.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new("Progress").strong()).selectable(false));
-                });
-                header.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new("Priority").strong()).selectable(false));
-                });
-            })
-            .body(|mut body| {
-                for item in &flat_rows {
-                    match item {
-                        FlatFileRow::Folder {
-                            depth,
-                            key,
-                            name,
-                            size,
-                            child_indices,
-                            expanded,
-                        } => {
-                            let all_checked = !child_indices.is_empty()
-                                && child_indices.iter().all(|&i| {
-                                    priorities
-                                        .get(i)
-                                        .copied()
-                                        .unwrap_or(FilePriority::Normal)
-                                        .is_wanted()
-                                });
-                            let mut folder_checked = all_checked;
-                            body.row(22.0, |mut row| {
-                                row.col(|ui| {
-                                    ui.add_space((*depth as f32) * 16.0);
-                                    if ui.checkbox(&mut folder_checked, "").changed() {
-                                        let next = if folder_checked {
-                                            FilePriority::Normal
-                                        } else {
-                                            FilePriority::Skip
-                                        };
-                                        for &idx in child_indices {
-                                            if let Some(slot) = priorities.get_mut(idx) {
-                                                if (folder_checked && *slot == FilePriority::Skip)
-                                                    || (!folder_checked
-                                                        && *slot != FilePriority::Skip)
-                                                {
-                                                    *slot = next;
-                                                    updates.push((idx, next));
+    let file_headers = [
+        (FilesSortColumn::Name, "Name", false),
+        (FilesSortColumn::Size, "Size", true),
+        (FilesSortColumn::Done, "Done", true),
+        (FilesSortColumn::Progress, "%", false),
+        (FilesSortColumn::Priority, "Priority", false),
+    ];
+
+    theme::table_surface_frame(dark).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.scope(|ui| {
+            theme::configure_table_visuals(ui, dark);
+            let table_clip_right = ui.clip_rect().right();
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .vscroll(false)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .sense(Sense::click())
+                .column(Column::initial(320.0).at_least(150.0).clip(true))
+                .column(Column::initial(84.0).at_least(64.0).clip(true))
+                .column(Column::initial(84.0).at_least(64.0).clip(true))
+                .column(Column::initial(104.0).at_least(78.0).clip(true))
+                .column(Column::initial(96.0).at_least(80.0).clip(true))
+                .header(22.0, |mut header| {
+                    for (idx, (col, title, right_align)) in file_headers.iter().enumerate() {
+                        let col = *col;
+                        let title = *title;
+                        let right_align = *right_align;
+                        header.col(|ui| {
+                            ui.spacing_mut().button_padding.x = 2.0;
+                            let is_sorted = *sort_col == col;
+                            let sort_icon = if *sort_asc {
+                                Icon::SortAsc
+                            } else {
+                                Icon::SortDesc
+                            };
+                            let clicked = if right_align {
+                                let left_pad = 2.0;
+                                let right_pad = theme::CELL_PAD_X - 2.0;
+                                let inner_w =
+                                    (ui.available_width() - left_pad - right_pad).max(0.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(left_pad);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner_w, ui.available_height()),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            let resp = ui
+                                                .selectable_label(
+                                                    false,
+                                                    RichText::new(title).strong(),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            if is_sorted {
+                                                icons::inline_icon(ui, sort_icon, 9.0, None);
+                                            }
+                                            resp.clicked()
+                                        },
+                                    )
+                                    .inner
+                                })
+                                .inner
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(theme::CELL_PAD_X - 2.0);
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    let resp = ui
+                                        .selectable_label(false, RichText::new(title).strong())
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if is_sorted {
+                                        icons::inline_icon(ui, sort_icon, 9.0, None);
+                                    }
+                                    resp.clicked()
+                                })
+                                .inner
+                            };
+                            let mut rect = ui.max_rect();
+                            if idx + 1 == file_headers.len() {
+                                rect.max.x = rect.max.x.max(table_clip_right);
+                            }
+                            theme::paint_header_bottom_border(ui, rect, dark);
+                            if clicked {
+                                clicked_sort = Some(col);
+                            }
+                        });
+                    }
+                })
+                .body(|mut body| {
+                    for item in &flat_rows {
+                        match item {
+                            FlatFileRow::Folder {
+                                depth,
+                                key,
+                                name,
+                                size,
+                                done_bytes,
+                                done_pct,
+                                child_indices,
+                                expanded,
+                            } => {
+                                let row_key = format!("dir:{key}");
+                                let is_sel = selected_row.as_deref() == Some(row_key.as_str());
+                                let all_checked = !child_indices.is_empty()
+                                    && child_indices.iter().all(|&i| {
+                                        priorities
+                                            .get(i)
+                                            .copied()
+                                            .unwrap_or(FilePriority::Normal)
+                                            .is_wanted()
+                                    });
+                                let mut folder_checked = all_checked;
+                                body.row(24.0, |mut row| {
+                                    row.set_selected(is_sel);
+                                    row.col(|ui| {
+                                        ui.add_space(theme::CELL_PAD_X + (*depth as f32) * 16.0);
+                                        if ui.checkbox(&mut folder_checked, "").changed() {
+                                            let next = if folder_checked {
+                                                FilePriority::Normal
+                                            } else {
+                                                FilePriority::Skip
+                                            };
+                                            for &idx in child_indices {
+                                                if let Some(slot) = priorities.get_mut(idx) {
+                                                    if (folder_checked
+                                                        && *slot == FilePriority::Skip)
+                                                        || (!folder_checked
+                                                            && *slot != FilePriority::Skip)
+                                                    {
+                                                        *slot = next;
+                                                        updates.push((idx, next));
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    let arrow = if *expanded { "▾" } else { "▸" };
-                                    let btn = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(format!("{arrow} {name}")).strong(),
-                                            )
-                                            .selectable(false)
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                    if btn.clicked() {
-                                        toggle_folder = Some((key.clone(), !expanded));
-                                    }
-                                });
-                                row.col(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add(
-                                            egui::Label::new(format_bytes(*size)).selectable(false),
-                                        );
-                                    });
-                                });
-                                row.col(|_ui| {});
-                                row.col(|_ui| {});
-                            });
-                        }
-                        FlatFileRow::File {
-                            depth,
-                            idx,
-                            name,
-                            rel_path,
-                            size,
-                            done_pct,
-                        } => {
-                            let mut prio = priorities
-                                .get(*idx)
-                                .copied()
-                                .unwrap_or(FilePriority::Normal);
-                            let is_skipped = prio == FilePriority::Skip;
-                            let mut checked = !is_skipped;
-                            let full_path = resolve_file_path(t, rel_path);
-                            body.row(22.0, |mut row| {
-                                row.col(|ui| {
-                                    ui.add_space((*depth as f32) * 16.0);
-                                    if ui.checkbox(&mut checked, "").changed() {
-                                        let next = if checked {
-                                            FilePriority::Normal
-                                        } else {
-                                            FilePriority::Skip
-                                        };
-                                        prio = next;
-                                        if let Some(slot) = priorities.get_mut(*idx) {
-                                            *slot = next;
-                                        }
-                                        updates.push((*idx, next));
-                                    }
-                                    let is_hovered =
-                                        ui.rect_contains_pointer(ui.available_rect_before_wrap());
-                                    let mut rt = RichText::new(name);
-                                    if is_skipped {
-                                        rt = rt.color(dim_color);
-                                    }
-                                    if is_hovered {
-                                        rt = rt.underline();
-                                    }
-                                    let lbl = ui
-                                        .add(
-                                            egui::Label::new(rt)
+                                        let arrow = if *expanded { "▾" } else { "▸" };
+                                        let fg = theme::cell_text_color(ui, is_sel);
+                                        let btn = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("{arrow} {name}"))
+                                                        .color(fg)
+                                                        .strong(),
+                                                )
                                                 .selectable(false)
                                                 .truncate()
                                                 .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if btn.clicked() {
+                                            selected_row = Some(row_key.clone());
+                                            toggle_folder = Some((key.clone(), !expanded));
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        theme::table_cell_right(ui, &format_bytes(*size), is_sel);
+                                    });
+                                    row.col(|ui| {
+                                        theme::table_cell_right(
+                                            ui,
+                                            &format_bytes(*done_bytes),
+                                            is_sel,
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        let bar = egui::ProgressBar::new(
+                                            (*done_pct / 100.0).clamp(0.0, 1.0),
                                         )
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(full_path.to_string_lossy());
-                                    if lbl.clicked() || lbl.double_clicked() {
-                                        open_file_path = Some(full_path.clone());
+                                        .text(format!("{done_pct:.1}%"))
+                                        .desired_height(15.0);
+                                        ui.add(bar);
+                                    });
+                                    row.col(|_ui| {});
+
+                                    let resp = row.response();
+                                    if resp.clicked() || resp.secondary_clicked() {
+                                        selected_row = Some(row_key.clone());
                                     }
-                                    lbl.context_menu(|ui| {
+                                });
+                            }
+                            FlatFileRow::File {
+                                depth,
+                                idx,
+                                name,
+                                rel_path,
+                                size,
+                                done_bytes,
+                                done_pct,
+                            } => {
+                                let row_key = format!("file:{idx}");
+                                let is_sel = selected_row.as_deref() == Some(row_key.as_str());
+                                let mut prio = priorities
+                                    .get(*idx)
+                                    .copied()
+                                    .unwrap_or(FilePriority::Normal);
+                                let is_skipped = prio == FilePriority::Skip;
+                                let mut checked = !is_skipped;
+                                let full_path = resolve_file_path(t, rel_path);
+                                body.row(24.0, |mut row| {
+                                    row.set_selected(is_sel);
+                                    row.col(|ui| {
+                                        ui.add_space(theme::CELL_PAD_X + (*depth as f32) * 16.0);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            let next = if checked {
+                                                FilePriority::Normal
+                                            } else {
+                                                FilePriority::Skip
+                                            };
+                                            prio = next;
+                                            if let Some(slot) = priorities.get_mut(*idx) {
+                                                *slot = next;
+                                            }
+                                            updates.push((*idx, next));
+                                        }
+                                        let is_hovered = ui
+                                            .rect_contains_pointer(ui.available_rect_before_wrap());
+                                        let text_color = if is_sel {
+                                            theme::SELECTION_FG
+                                        } else if is_skipped {
+                                            dim_color
+                                        } else {
+                                            ui.visuals().text_color()
+                                        };
+                                        let mut rt = RichText::new(name).color(text_color);
+                                        if is_hovered {
+                                            rt = rt.underline();
+                                        }
+                                        let lbl = ui
+                                            .add(
+                                                egui::Label::new(rt)
+                                                    .selectable(false)
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(full_path.to_string_lossy());
+                                        if lbl.clicked() || lbl.double_clicked() {
+                                            selected_row = Some(row_key.clone());
+                                            open_file_path = Some(full_path.clone());
+                                        }
+                                        lbl.context_menu(|ui| {
+                                            selected_row = Some(row_key.clone());
+                                            render_file_row_context_menu(
+                                                ui,
+                                                *idx,
+                                                &full_path,
+                                                &mut priorities,
+                                                &mut updates,
+                                                &mut open_file_path,
+                                                &mut open_folder_path,
+                                            );
+                                        });
+                                    });
+                                    row.col(|ui| {
+                                        let text_color = if is_sel {
+                                            theme::SELECTION_FG
+                                        } else if is_skipped {
+                                            dim_color
+                                        } else {
+                                            ui.visuals().text_color()
+                                        };
+                                        let inner_w = (ui.available_width()
+                                            - 2.0 * theme::CELL_PAD_X)
+                                            .max(0.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.add_space(theme::CELL_PAD_X);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(inner_w, ui.available_height()),
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format_bytes(*size))
+                                                                .color(text_color),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                                    row.col(|ui| {
+                                        let text_color = if is_sel {
+                                            theme::SELECTION_FG
+                                        } else if is_skipped {
+                                            dim_color
+                                        } else {
+                                            ui.visuals().text_color()
+                                        };
+                                        let inner_w = (ui.available_width()
+                                            - 2.0 * theme::CELL_PAD_X)
+                                            .max(0.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.add_space(theme::CELL_PAD_X);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(inner_w, ui.available_height()),
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format_bytes(
+                                                                *done_bytes,
+                                                            ))
+                                                            .color(text_color),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                                    row.col(|ui| {
+                                        let bar = egui::ProgressBar::new(
+                                            (*done_pct / 100.0).clamp(0.0, 1.0),
+                                        )
+                                        .text(format!("{done_pct:.1}%"))
+                                        .desired_height(15.0);
+                                        ui.add_enabled(!is_skipped, bar);
+                                    });
+                                    row.col(|ui| {
+                                        let prev_prio = prio;
+                                        egui::ComboBox::from_id_salt((
+                                            "file_prio_combo",
+                                            t.info_hash,
+                                            *idx,
+                                        ))
+                                        .width(78.0)
+                                        .selected_text(prio.as_str())
+                                        .show_ui(
+                                            ui,
+                                            |ui| {
+                                                for opt in [
+                                                    FilePriority::Skip,
+                                                    FilePriority::Normal,
+                                                    FilePriority::High,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut prio,
+                                                        opt,
+                                                        opt.as_str(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        if prio != prev_prio {
+                                            if let Some(slot) = priorities.get_mut(*idx) {
+                                                *slot = prio;
+                                            }
+                                            updates.push((*idx, prio));
+                                        }
+                                    });
+
+                                    let resp = row.response();
+                                    if resp.clicked() || resp.secondary_clicked() {
+                                        selected_row = Some(row_key.clone());
+                                    }
+                                    resp.context_menu(|ui| {
+                                        selected_row = Some(row_key.clone());
                                         render_file_row_context_menu(
                                             ui,
                                             *idx,
@@ -1099,65 +1532,23 @@ pub fn render_files_tree_tab(
                                         );
                                     });
                                 });
-                                row.col(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let mut rt = RichText::new(format_bytes(*size));
-                                        if is_skipped {
-                                            rt = rt.color(dim_color);
-                                        }
-                                        ui.add(egui::Label::new(rt).selectable(false));
-                                    });
-                                });
-                                row.col(|ui| {
-                                    let bar =
-                                        egui::ProgressBar::new((*done_pct / 100.0).clamp(0.0, 1.0))
-                                            .text(format!("{done_pct:.1}%"))
-                                            .desired_height(14.0);
-                                    ui.add_enabled(!is_skipped, bar);
-                                });
-                                row.col(|ui| {
-                                    let prev_prio = prio;
-                                    egui::ComboBox::from_id_salt((
-                                        "file_prio_combo",
-                                        t.info_hash,
-                                        *idx,
-                                    ))
-                                    .width(78.0)
-                                    .selected_text(prio.as_str())
-                                    .show_ui(ui, |ui| {
-                                        for opt in [
-                                            FilePriority::Skip,
-                                            FilePriority::Normal,
-                                            FilePriority::High,
-                                        ] {
-                                            ui.selectable_value(&mut prio, opt, opt.as_str());
-                                        }
-                                    });
-                                    if prio != prev_prio {
-                                        if let Some(slot) = priorities.get_mut(*idx) {
-                                            *slot = prio;
-                                        }
-                                        updates.push((*idx, prio));
-                                    }
-                                });
-
-                                let resp = row.response();
-                                resp.context_menu(|ui| {
-                                    render_file_row_context_menu(
-                                        ui,
-                                        *idx,
-                                        &full_path,
-                                        &mut priorities,
-                                        &mut updates,
-                                        &mut open_file_path,
-                                        &mut open_folder_path,
-                                    );
-                                });
-                            });
+                            }
                         }
                     }
-                }
-            });
+                });
+        });
+    });
+
+    if let Some(col) = clicked_sort {
+        toggle_files_sort(sort_col, sort_asc, col);
+    }
+
+    ui.data_mut(|d| {
+        if let Some(sel) = selected_row {
+            d.insert_temp(sel_id, sel);
+        } else {
+            d.remove_temp::<String>(sel_id);
+        }
     });
 
     if let Some((key, next_open)) = toggle_folder {
@@ -1929,5 +2320,131 @@ mod tests {
         .is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn files_sort_orders_all_columns_and_defaults_numeric_descending() {
+        use bt_core::{Bitfield, FileSnapshot, TorrentPriority, TorrentStatus};
+
+        let mut bf = Bitfield::new(4);
+        bf.set_piece(0); // covers file 0 (1000B) + first 500B of file 1 (2000B)
+        bf.set_piece(3); // covers file 2 (500B)
+
+        let snap = TorrentSnapshot {
+            info_hash: InfoHash::new([0x11; 20]),
+            name: "bundle".to_owned(),
+            save_dir: PathBuf::from("/tmp"),
+            save_path: PathBuf::from("/tmp/bundle"),
+            total_bytes: 3500,
+            downloaded_bytes: 2000,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            connected_peers: 0,
+            seeds: 0,
+            status: TorrentStatus::Downloading,
+            progress: 0.5,
+            priority: TorrentPriority::Normal,
+            label: None,
+            completed_pieces: 2,
+            num_pieces: 4,
+            piece_length: 1000,
+            pieces: bf,
+            elapsed_secs: 0,
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: vec![
+                FileSnapshot {
+                    path: "b_file.bin".to_owned(),
+                    size: 1000,
+                    selected: true,
+                    priority: FilePriority::Normal,
+                },
+                FileSnapshot {
+                    path: "a_file.bin".to_owned(),
+                    size: 2000,
+                    selected: false,
+                    priority: FilePriority::Skip,
+                },
+                FileSnapshot {
+                    path: "c_file.bin".to_owned(),
+                    size: 500,
+                    selected: true,
+                    priority: FilePriority::High,
+                },
+            ],
+            properties: TorrentProperties::default(),
+            sequential_download: false,
+            queue_position: 1,
+        };
+
+        let files = vec![
+            (
+                0usize,
+                "b_file.bin".to_owned(),
+                "b_file.bin".to_owned(),
+                1000u64,
+                0u64,
+            ),
+            (
+                1usize,
+                "a_file.bin".to_owned(),
+                "a_file.bin".to_owned(),
+                2000u64,
+                1000u64,
+            ),
+            (
+                2usize,
+                "c_file.bin".to_owned(),
+                "c_file.bin".to_owned(),
+                500u64,
+                3000u64,
+            ),
+        ];
+        let prios = vec![FilePriority::Normal, FilePriority::Skip, FilePriority::High];
+
+        assert_eq!(file_done_bytes(&snap, 0, 1000), 1000);
+        assert_eq!(file_done_bytes(&snap, 1000, 2000), 0); // pieces 1,2 not set
+        assert_eq!(file_done_bytes(&snap, 3000, 500), 500);
+
+        let mut col = FilesSortColumn::Name;
+        let mut asc = true;
+        assert_eq!(
+            sorted_file_indices(&snap, &files, &prios, col, asc),
+            vec![1, 0, 2]
+        );
+
+        toggle_files_sort(&mut col, &mut asc, FilesSortColumn::Size);
+        assert_eq!((col, asc), (FilesSortColumn::Size, false));
+        assert_eq!(
+            sorted_file_indices(&snap, &files, &prios, col, asc),
+            vec![1, 0, 2]
+        );
+
+        toggle_files_sort(&mut col, &mut asc, FilesSortColumn::Size);
+        assert_eq!((col, asc), (FilesSortColumn::Size, true));
+        assert_eq!(
+            sorted_file_indices(&snap, &files, &prios, col, asc),
+            vec![2, 0, 1]
+        );
+
+        toggle_files_sort(&mut col, &mut asc, FilesSortColumn::Done);
+        assert_eq!((col, asc), (FilesSortColumn::Done, false));
+        assert_eq!(
+            sorted_file_indices(&snap, &files, &prios, col, asc),
+            vec![0, 2, 1]
+        );
+
+        toggle_files_sort(&mut col, &mut asc, FilesSortColumn::Progress);
+        assert_eq!((col, asc), (FilesSortColumn::Progress, false));
+        let prog_order = sorted_file_indices(&snap, &files, &prios, col, asc);
+        assert_eq!(prog_order[2], 1); // 0% last
+
+        toggle_files_sort(&mut col, &mut asc, FilesSortColumn::Priority);
+        assert_eq!((col, asc), (FilesSortColumn::Priority, false));
+        assert_eq!(
+            sorted_file_indices(&snap, &files, &prios, col, asc),
+            vec![2, 0, 1]
+        );
     }
 }

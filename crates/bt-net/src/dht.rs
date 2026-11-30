@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout};
 
+use crate::WireCounters;
+
 const BOOTSTRAP_NODES: &[&str] = &[
     "router.bittorrent.com:6881",
     "dht.transmissionbt.com:6881",
@@ -59,6 +61,7 @@ pub struct DhtClient {
     seed_nodes: Arc<Vec<SocketAddr>>,
     tx_counter: Arc<AtomicU16>,
     pending_get_peers: PendingMap,
+    wire_counters: Arc<WireCounters>,
     _bg_task: Arc<AbortOnDrop>,
 }
 
@@ -112,12 +115,14 @@ impl DhtClient {
         );
         let tx_counter = Arc::new(AtomicU16::new(1));
         let pending_get_peers: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let wire_counters = Arc::new(WireCounters::new());
 
         let sock_bg = Arc::clone(&socket);
         let nodes_bg = Arc::clone(&nodes);
         let count_bg = Arc::clone(&node_count);
         let tx_bg = Arc::clone(&tx_counter);
         let pending_bg = Arc::clone(&pending_get_peers);
+        let wire_bg = Arc::clone(&wire_counters);
 
         let handle = tokio::spawn(async move {
             let mut queried: HashSet<SocketAddr> = HashSet::new();
@@ -127,7 +132,9 @@ impl DhtClient {
                 if addr.is_ipv4() {
                     let tx_id = next_tx_id(&tx_bg);
                     let pkt = encode_find_node(&tx_id, &node_id, &node_id);
-                    let _ = sock_bg.send_to(&pkt, addr).await;
+                    if let Ok(n) = sock_bg.send_to(&pkt, addr).await {
+                        wire_bg.record_tx(n as u64);
+                    }
                 }
             }
 
@@ -147,7 +154,9 @@ impl DhtClient {
             for &addr in &bootstrap_addrs {
                 let tx_id = next_tx_id(&tx_bg);
                 let pkt = encode_find_node(&tx_id, &node_id, &node_id);
-                let _ = sock_bg.send_to(&pkt, addr).await;
+                if let Ok(n) = sock_bg.send_to(&pkt, addr).await {
+                    wire_bg.record_tx(n as u64);
+                }
             }
 
             let mut recv_buf = vec![0u8; 4096];
@@ -158,6 +167,7 @@ impl DhtClient {
                 tokio::select! {
                     recv_res = sock_bg.recv_from(&mut recv_buf) => {
                         if let Ok((n, src)) = recv_res {
+                            wire_bg.record_rx(n as u64);
                             handle_krpc_packet(
                                 &recv_buf[..n],
                                 src,
@@ -166,6 +176,7 @@ impl DhtClient {
                                 &nodes_bg,
                                 &count_bg,
                                 &pending_bg,
+                                &wire_bg,
                             )
                             .await;
                         }
@@ -192,7 +203,7 @@ impl DhtClient {
                             for &addr in &bootstrap_addrs {
                                 let tx_id = next_tx_id(&tx_bg);
                                 let pkt = encode_find_node(&tx_id, &node_id, &node_id);
-                                let _ = sock_bg.send_to(&pkt, addr).await;
+                                if let Ok(n) = sock_bg.send_to(&pkt, addr).await { wire_bg.record_tx(n as u64); }
                             }
                         } else {
                             for addr in targets {
@@ -200,7 +211,7 @@ impl DhtClient {
                                 let tx_id = next_tx_id(&tx_bg);
                                 let target = random_target_near(&node_id, &tx_id);
                                 let pkt = encode_find_node(&tx_id, &node_id, &target);
-                                let _ = sock_bg.send_to(&pkt, addr).await;
+                                if let Ok(n) = sock_bg.send_to(&pkt, addr).await { wire_bg.record_tx(n as u64); }
                             }
                         }
                     }
@@ -216,6 +227,7 @@ impl DhtClient {
             seed_nodes: seed_nodes_arc,
             tx_counter,
             pending_get_peers,
+            wire_counters,
             _bg_task: Arc::new(AbortOnDrop(handle)),
         })
     }
@@ -223,6 +235,11 @@ impl DhtClient {
     /// Returns the number of discovered nodes currently in the DHT routing table.
     pub fn node_count(&self) -> usize {
         self.node_count.load(Ordering::Relaxed)
+    }
+
+    /// Drains and returns `(rx_bytes, tx_bytes)` of UDP DHT traffic since the last call.
+    pub fn take_wire_bytes(&self) -> (u64, u64) {
+        self.wire_counters.take()
     }
 
     /// Returns the number of persisted seed nodes provided at DHT startup.
@@ -308,7 +325,9 @@ impl DhtClient {
                 }
                 sent_tx_ids.push(tx_id.clone());
                 let pkt = encode_get_peers(&tx_id, &self.node_id, ih);
-                let _ = self.socket.send_to(&pkt, addr).await;
+                if let Ok(n) = self.socket.send_to(&pkt, addr).await {
+                    self.wire_counters.record_tx(n as u64);
+                }
             }
 
             let _ = timeout(Duration::from_millis(900), async {
@@ -380,7 +399,8 @@ impl DhtClient {
             }
             let tx_id = next_tx_id(&self.tx_counter);
             let pkt = encode_announce_peer(&tx_id, &self.node_id, ih, port, &node.token);
-            if self.socket.send_to(&pkt, node.addr).await.is_ok() {
+            if let Ok(n) = self.socket.send_to(&pkt, node.addr).await {
+                self.wire_counters.record_tx(n as u64);
                 sent += 1;
             }
         }
@@ -388,6 +408,7 @@ impl DhtClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_krpc_packet(
     data: &[u8],
     src: SocketAddr,
@@ -396,6 +417,7 @@ async fn handle_krpc_packet(
     nodes: &Arc<Mutex<HashMap<SocketAddr, NodeId>>>,
     node_count: &Arc<AtomicUsize>,
     pending: &PendingMap,
+    wire_counters: &WireCounters,
 ) {
     let Ok(val) = bt_core::bencode::decode(data) else {
         return;
@@ -416,7 +438,9 @@ async fn handle_krpc_packet(
             let q = dict.get(b"q".as_slice()).and_then(BencodeValue::as_str);
             if q == Some("ping") {
                 let resp = encode_ping_response(tx_id, our_id);
-                let _ = socket.send_to(&resp, src).await;
+                if let Ok(n) = socket.send_to(&resp, src).await {
+                    wire_counters.record_tx(n as u64);
+                }
             }
         }
         "r" => {

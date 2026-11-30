@@ -3,12 +3,15 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bt_core::{peer::HANDSHAKE_LEN, Handshake, InfoHash, PeerId, PeerMessage, PeerWireError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+use crate::WireCounters;
 
 const MAX_FRAME_LEN: usize = 2 * 1024 * 1024; // 2 MiB safety cap
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -69,6 +72,9 @@ pub struct PeerConnection {
     remote_peer_id: PeerId,
     remote_supports_extensions: bool,
     remote_addr: SocketAddr,
+    wire_counters: Option<Arc<WireCounters>>,
+    pending_overhead_rx: u64,
+    pending_overhead_tx: u64,
 }
 
 impl PeerConnection {
@@ -109,6 +115,9 @@ impl PeerConnection {
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
             remote_addr: addr,
+            wire_counters: None,
+            pending_overhead_rx: HANDSHAKE_LEN as u64,
+            pending_overhead_tx: HANDSHAKE_LEN as u64,
         })
     }
 
@@ -146,6 +155,9 @@ impl PeerConnection {
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
             remote_addr,
+            wire_counters: None,
+            pending_overhead_rx: HANDSHAKE_LEN as u64,
+            pending_overhead_tx: HANDSHAKE_LEN as u64,
         })
     }
 
@@ -184,6 +196,9 @@ impl PeerConnection {
                 remote_peer_id: remote_hs.peer_id,
                 remote_supports_extensions: remote_hs.supports_extensions(),
                 remote_addr,
+                wire_counters: None,
+                pending_overhead_rx: HANDSHAKE_LEN as u64,
+                pending_overhead_tx: HANDSHAKE_LEN as u64,
             },
             remote_hs.info_hash,
         ))
@@ -202,11 +217,41 @@ impl PeerConnection {
         self.remote_supports_extensions
     }
 
+    /// Attaches a shared [`WireCounters`] sink to record handshake and protocol overhead bytes.
+    pub fn attach_wire_counters(&mut self, counters: Arc<WireCounters>) {
+        if self.pending_overhead_rx > 0 {
+            counters.record_rx(self.pending_overhead_rx);
+            self.pending_overhead_rx = 0;
+        }
+        if self.pending_overhead_tx > 0 {
+            counters.record_tx(self.pending_overhead_tx);
+            self.pending_overhead_tx = 0;
+        }
+        self.wire_counters = Some(counters);
+    }
+
+    fn record_overhead_tx(&mut self, bytes: u64) {
+        if let Some(ref counters) = self.wire_counters {
+            counters.record_tx(bytes);
+        } else {
+            self.pending_overhead_tx = self.pending_overhead_tx.saturating_add(bytes);
+        }
+    }
+
+    fn record_overhead_rx(&mut self, bytes: u64) {
+        if let Some(ref counters) = self.wire_counters {
+            counters.record_rx(bytes);
+        } else {
+            self.pending_overhead_rx = self.pending_overhead_rx.saturating_add(bytes);
+        }
+    }
+
     /// Sends a length-prefixed [`PeerMessage`] over TCP and flushes immediately.
     pub async fn send(&mut self, msg: &PeerMessage) -> Result<(), PeerConnError> {
         let encoded = msg.encode();
         self.stream.write_all(&encoded).await?;
         self.stream.flush().await?;
+        self.record_overhead_tx(msg.overhead_len() as u64);
         Ok(())
     }
 
@@ -231,6 +276,7 @@ impl PeerConnection {
                 if self.read_buf.len() >= total_len {
                     let (msg, consumed) = PeerMessage::decode_frame(&self.read_buf[..total_len])?;
                     self.read_buf.drain(..consumed);
+                    self.record_overhead_rx(msg.overhead_len() as u64);
                     return Ok(msg);
                 }
             }

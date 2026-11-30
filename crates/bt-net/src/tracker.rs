@@ -15,6 +15,8 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
+use crate::WireCounters;
+
 /// BEP 15 UDP tracker protocol magic constant.
 const UDP_PROTOCOL_ID: u64 = 0x417_2710_1980;
 const UDP_ACTION_CONNECT: u32 = 0;
@@ -261,7 +263,11 @@ fn shared_tls_config() -> Result<Arc<ClientConfig>, TrackerError> {
     res.clone().map_err(TrackerError::Tls)
 }
 
-async fn exchange_http<S>(stream: &mut S, http_req: &[u8]) -> Result<Vec<u8>, TrackerError>
+async fn exchange_http<S>(
+    stream: &mut S,
+    http_req: &[u8],
+    counters: Option<&WireCounters>,
+) -> Result<Vec<u8>, TrackerError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -271,11 +277,16 @@ where
     })
     .await
     .map_err(|_| TrackerError::Timeout)??;
+    if let Some(c) = counters {
+        c.record_tx(http_req.len() as u64);
+    }
 
     let mut raw_resp = Vec::new();
-    timeout(TRACKER_TIMEOUT, stream.read_to_end(&mut raw_resp))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
+    let res = timeout(TRACKER_TIMEOUT, stream.read_to_end(&mut raw_resp)).await;
+    if let Some(c) = counters {
+        c.record_rx(raw_resp.len() as u64);
+    }
+    res.map_err(|_| TrackerError::Timeout)??;
     Ok(raw_resp)
 }
 
@@ -404,10 +415,27 @@ pub async fn scrape(
     tracker_url: &str,
     info_hash: InfoHash,
 ) -> Result<ScrapeResponse, TrackerError> {
+    scrape_inner(tracker_url, info_hash, None).await
+}
+
+/// Same as [`scrape`], additionally recording raw HTTP/UDP wire bytes into `counters`.
+pub async fn scrape_counted(
+    tracker_url: &str,
+    info_hash: InfoHash,
+    counters: &WireCounters,
+) -> Result<ScrapeResponse, TrackerError> {
+    scrape_inner(tracker_url, info_hash, Some(counters)).await
+}
+
+async fn scrape_inner(
+    tracker_url: &str,
+    info_hash: InfoHash,
+    counters: Option<&WireCounters>,
+) -> Result<ScrapeResponse, TrackerError> {
     if tracker_url.starts_with("http://") || tracker_url.starts_with("https://") {
-        http_scrape(tracker_url, info_hash).await
+        http_scrape_inner(tracker_url, info_hash, counters).await
     } else if tracker_url.starts_with("udp://") {
-        udp_scrape(tracker_url, info_hash).await
+        udp_scrape_inner(tracker_url, info_hash, counters).await
     } else {
         Err(TrackerError::UnsupportedScheme(tracker_url.to_owned()))
     }
@@ -418,9 +446,17 @@ pub async fn http_scrape(
     tracker_url: &str,
     info_hash: InfoHash,
 ) -> Result<ScrapeResponse, TrackerError> {
+    http_scrape_inner(tracker_url, info_hash, None).await
+}
+
+async fn http_scrape_inner(
+    tracker_url: &str,
+    info_hash: InfoHash,
+    counters: Option<&WireCounters>,
+) -> Result<ScrapeResponse, TrackerError> {
     let scrape_url = derive_http_scrape_url(tracker_url, info_hash)
         .ok_or_else(|| TrackerError::FailureReason("tracker does not support scrape".to_owned()))?;
-    let body = fetch_http_body(&scrape_url).await?;
+    let body = fetch_http_body(&scrape_url, counters).await?;
     ScrapeResponse::from_bencode(&body, info_hash)
 }
 
@@ -517,13 +553,30 @@ async fn udp_send_recv_with_retransmit(
     socket: &UdpSocket,
     req: &[u8],
     resp_buf: &mut [u8],
+    counters: Option<&WireCounters>,
 ) -> Result<usize, TrackerError> {
-    socket.send(req).await?;
+    let sent = socket.send(req).await?;
+    if let Some(c) = counters {
+        c.record_tx(sent as u64);
+    }
     match timeout(UDP_RETRANSMIT_INTERVAL, socket.recv(resp_buf)).await {
-        Ok(res) => Ok(res?),
+        Ok(res) => {
+            let n = res?;
+            if let Some(c) = counters {
+                c.record_rx(n as u64);
+            }
+            Ok(n)
+        }
         Err(_) => {
-            socket.send(req).await?;
-            Ok(socket.recv(resp_buf).await?)
+            let resent = socket.send(req).await?;
+            if let Some(c) = counters {
+                c.record_tx(resent as u64);
+            }
+            let n = socket.recv(resp_buf).await?;
+            if let Some(c) = counters {
+                c.record_rx(n as u64);
+            }
+            Ok(n)
         }
     }
 }
@@ -533,6 +586,14 @@ async fn udp_send_recv_with_retransmit(
 pub async fn udp_scrape(
     tracker_url: &str,
     info_hash: InfoHash,
+) -> Result<ScrapeResponse, TrackerError> {
+    udp_scrape_inner(tracker_url, info_hash, None).await
+}
+
+async fn udp_scrape_inner(
+    tracker_url: &str,
+    info_hash: InfoHash,
+    counters: Option<&WireCounters>,
 ) -> Result<ScrapeResponse, TrackerError> {
     let rest = tracker_url
         .strip_prefix("udp://")
@@ -545,11 +606,11 @@ pub async fn udp_scrape(
     for target in addrs {
         let attempt = timeout(UDP_PER_ADDR_TIMEOUT, async {
             let socket = bind_udp_for_target(target).await?;
-            let (connection_id, _tx_connect) = udp_connect(&socket).await?;
+            let (connection_id, _tx_connect) = udp_connect(&socket, counters).await?;
             let tx_scrape = next_transaction_id();
             let req = encode_udp_scrape_request(connection_id, tx_scrape, info_hash);
             let mut resp = [0u8; 256];
-            let n = udp_send_recv_with_retransmit(&socket, &req, &mut resp).await?;
+            let n = udp_send_recv_with_retransmit(&socket, &req, &mut resp, counters).await?;
             decode_udp_scrape_response(&resp[..n], tx_scrape)
         })
         .await;
@@ -567,10 +628,27 @@ pub async fn announce(
     tracker_url: &str,
     req: &AnnounceRequest,
 ) -> Result<AnnounceResponse, TrackerError> {
+    announce_inner(tracker_url, req, None).await
+}
+
+/// Same as [`announce`], additionally recording raw HTTP/UDP wire bytes into `counters`.
+pub async fn announce_counted(
+    tracker_url: &str,
+    req: &AnnounceRequest,
+    counters: &WireCounters,
+) -> Result<AnnounceResponse, TrackerError> {
+    announce_inner(tracker_url, req, Some(counters)).await
+}
+
+async fn announce_inner(
+    tracker_url: &str,
+    req: &AnnounceRequest,
+    counters: Option<&WireCounters>,
+) -> Result<AnnounceResponse, TrackerError> {
     if tracker_url.starts_with("http://") || tracker_url.starts_with("https://") {
-        http_announce(tracker_url, req).await
+        http_announce_inner(tracker_url, req, counters).await
     } else if tracker_url.starts_with("udp://") {
-        udp_announce(tracker_url, req).await
+        udp_announce_inner(tracker_url, req, counters).await
     } else {
         Err(TrackerError::UnsupportedScheme(tracker_url.to_owned()))
     }
@@ -582,12 +660,23 @@ pub async fn http_announce(
     tracker_url: &str,
     req: &AnnounceRequest,
 ) -> Result<AnnounceResponse, TrackerError> {
+    http_announce_inner(tracker_url, req, None).await
+}
+
+async fn http_announce_inner(
+    tracker_url: &str,
+    req: &AnnounceRequest,
+    counters: Option<&WireCounters>,
+) -> Result<AnnounceResponse, TrackerError> {
     let url = req.build_http_url(tracker_url);
-    let body = fetch_http_body(&url).await?;
+    let body = fetch_http_body(&url, counters).await?;
     AnnounceResponse::from_bencode(&body)
 }
 
-async fn fetch_http_body(initial_url: &str) -> Result<Vec<u8>, TrackerError> {
+async fn fetch_http_body(
+    initial_url: &str,
+    counters: Option<&WireCounters>,
+) -> Result<Vec<u8>, TrackerError> {
     let mut current_url = initial_url.to_owned();
 
     for hop in 0..=MAX_HTTP_REDIRECTS {
@@ -616,10 +705,10 @@ async fn fetch_http_body(initial_url: &str) -> Result<Vec<u8>, TrackerError> {
                 .await
                 .map_err(|_| TrackerError::Timeout)?
                 .map_err(|e| TrackerError::Tls(e.to_string()))?;
-            exchange_http(&mut tls_stream, http_req.as_bytes()).await?
+            exchange_http(&mut tls_stream, http_req.as_bytes(), counters).await?
         } else {
             let mut tcp = tcp;
-            exchange_http(&mut tcp, http_req.as_bytes()).await?
+            exchange_http(&mut tcp, http_req.as_bytes(), counters).await?
         };
 
         let header_end = raw_resp
@@ -763,11 +852,15 @@ pub fn decode_udp_announce_response(
     })
 }
 
-async fn udp_connect(socket: &UdpSocket) -> Result<(u64, u32), TrackerError> {
+async fn udp_connect(
+    socket: &UdpSocket,
+    counters: Option<&WireCounters>,
+) -> Result<(u64, u32), TrackerError> {
     let tx_connect = next_transaction_id();
     let connect_req = encode_udp_connect_request(tx_connect);
     let mut connect_resp = [0u8; 256];
-    let n = udp_send_recv_with_retransmit(socket, &connect_req, &mut connect_resp).await?;
+    let n =
+        udp_send_recv_with_retransmit(socket, &connect_req, &mut connect_resp, counters).await?;
     let connection_id = decode_udp_connect_response(&connect_resp[..n], tx_connect)?;
     Ok((connection_id, tx_connect))
 }
@@ -777,6 +870,14 @@ async fn udp_connect(socket: &UdpSocket) -> Result<(u64, u32), TrackerError> {
 pub async fn udp_announce(
     tracker_url: &str,
     req: &AnnounceRequest,
+) -> Result<AnnounceResponse, TrackerError> {
+    udp_announce_inner(tracker_url, req, None).await
+}
+
+async fn udp_announce_inner(
+    tracker_url: &str,
+    req: &AnnounceRequest,
+    counters: Option<&WireCounters>,
 ) -> Result<AnnounceResponse, TrackerError> {
     let rest = tracker_url
         .strip_prefix("udp://")
@@ -789,12 +890,13 @@ pub async fn udp_announce(
     for target in addrs {
         let attempt = timeout(UDP_PER_ADDR_TIMEOUT, async {
             let socket = bind_udp_for_target(target).await?;
-            let (connection_id, _tx_connect) = udp_connect(&socket).await?;
+            let (connection_id, _tx_connect) = udp_connect(&socket, counters).await?;
             let tx_announce = next_transaction_id();
             let key = next_transaction_id();
             let ann_req = encode_udp_announce_request(connection_id, tx_announce, key, req);
             let mut ann_resp = vec![0u8; 4096];
-            let n = udp_send_recv_with_retransmit(&socket, &ann_req, &mut ann_resp).await?;
+            let n =
+                udp_send_recv_with_retransmit(&socket, &ann_req, &mut ann_resp, counters).await?;
             decode_udp_announce_response(&ann_resp[..n], tx_announce)
         })
         .await;

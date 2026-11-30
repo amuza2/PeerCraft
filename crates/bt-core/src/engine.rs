@@ -331,6 +331,24 @@ pub struct EngineSnapshot {
     pub torrents: Vec<TorrentSnapshot>,
     /// Number of active nodes in the DHT routing table (0 if DHT is disabled).
     pub dht_nodes: usize,
+    /// Cumulative downloaded `PeerMessage::Piece` block payload bytes across the session.
+    pub payload_down_bytes: u64,
+    /// Cumulative uploaded `PeerMessage::Piece` block payload bytes across the session.
+    pub payload_up_bytes: u64,
+    /// Cumulative downloaded wire overhead bytes (handshakes, bitfields, Have, PEX, DHT,
+    /// trackers, and message framing headers).
+    pub overhead_down_bytes: u64,
+    /// Cumulative uploaded wire overhead bytes (handshakes, bitfields, Have, PEX, DHT,
+    /// trackers, and message framing headers).
+    pub overhead_up_bytes: u64,
+    /// Live global payload-only download rate (bytes/sec, strictly `PeerMessage::Piece` blocks).
+    pub payload_down_rate_bps: u64,
+    /// Live global payload-only upload rate (bytes/sec, strictly `PeerMessage::Piece` blocks).
+    pub payload_up_rate_bps: u64,
+    /// Live global wire overhead download rate (bytes/sec).
+    pub overhead_down_rate_bps: u64,
+    /// Live global wire overhead upload rate (bytes/sec).
+    pub overhead_up_rate_bps: u64,
 }
 
 /// Events emitted by the engine to observers (UI, logger, CLI).

@@ -226,6 +226,28 @@ impl PeerMessage {
         buf
     }
 
+    /// Total encoded wire length in bytes, including the 4-byte length prefix.
+    pub fn wire_len(&self) -> usize {
+        match self {
+            Self::KeepAlive => 4,
+            Self::Choke | Self::Unchoke | Self::Interested | Self::NotInterested => 5,
+            Self::Have(_) => 9,
+            Self::Bitfield(bits) => 5 + bits.len(),
+            Self::Request { .. } | Self::Cancel { .. } => 17,
+            Self::Piece { block, .. } => 13 + block.len(),
+            Self::Port(_) => 7,
+            Self::Extended { payload, .. } => 6 + payload.len(),
+        }
+    }
+
+    /// Wire protocol overhead bytes for this message (excluding `Piece` block payload).
+    pub fn overhead_len(&self) -> usize {
+        match self {
+            Self::Piece { .. } => 13,
+            _ => self.wire_len(),
+        }
+    }
+
     /// Decodes a single length-prefixed frame, returning `(message, bytes_consumed)`.
     pub fn decode_frame(buf: &[u8]) -> Result<(Self, usize), PeerWireError> {
         if buf.len() < 4 {

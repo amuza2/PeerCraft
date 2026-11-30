@@ -3,7 +3,9 @@
 //! Strictly pure UI: depends only on `bt-core`, `eframe`, `egui`, `egui_extras`, and `rfd`.
 //! Communicates with the engine and OS file utilities exclusively through [`EngineBridge`].
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -11,15 +13,20 @@ use std::time::{Duration, Instant};
 
 use bt_core::{
     AddTorrentOptions, CreateTorrentOptions, EngineCommand, EngineEvent, EngineSettings,
-    EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo, TorrentPriority, TorrentSnapshot,
-    TorrentStatus,
+    EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo, PeerSnapshot, TorrentPriority,
+    TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
-use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui::emath::GuiRounding as _;
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Direction, FontId, Layout, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2,
+};
 use egui_extras::{Column, TableBuilder};
 
 use crate::flags;
 use crate::format::{
     format_bytes, format_duration, format_eta, format_ratio, format_speed, format_speed_or_empty,
+    format_swarm_count,
 };
 use crate::icons::{self, Icon};
 use crate::launch::LaunchInput;
@@ -27,9 +34,10 @@ use crate::modals::{
     find_existing_target_paths, render_create_torrent_modal, render_existing_files_modal,
     render_files_tree_tab, render_preferences_modal, render_properties_modal,
     render_remove_confirm_modal, CreateTorrentAction, CreateTorrentDialog, CreateTorrentJob,
-    ExistingFilesAction, FilesTabAction, PrefsTab, PropertiesDialog, RemoveConfirmAction,
-    RemoveConfirmDialog,
+    ExistingFilesAction, FilesSortColumn, FilesTabAction, PrefsTab, PropertiesDialog,
+    RemoveConfirmAction, RemoveConfirmDialog,
 };
+use crate::theme;
 use crate::tray::{send_completion_notification, TrayCommand, TrayController};
 use crate::PeercraftUi;
 
@@ -97,6 +105,47 @@ enum SortColumn {
     Ratio,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackerSortColumn {
+    Name,
+    Status,
+    UpdateIn,
+    Seeds,
+    Peers,
+    Downloaded,
+}
+
+impl TrackerSortColumn {
+    const fn default_asc(self) -> bool {
+        matches!(self, Self::Name | Self::Status)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerSortColumn {
+    Ip,
+    Country,
+    Client,
+    Progress,
+    DownSpeed,
+    UpSpeed,
+}
+
+impl PeerSortColumn {
+    const fn default_asc(self) -> bool {
+        matches!(self, Self::Ip | Self::Country | Self::Client)
+    }
+}
+
+fn toggle_sort<C: Copy + PartialEq>(col: &mut C, asc: &mut bool, clicked: C, default_asc: bool) {
+    if *col == clicked {
+        *asc = !*asc;
+    } else {
+        *col = clicked;
+        *asc = default_asc;
+    }
+}
+
 struct LogEntry {
     pub torrent_id: Option<InfoHash>,
     pub message: String,
@@ -106,6 +155,8 @@ struct LogEntry {
 struct SpeedSample {
     down_bps: u64,
     up_bps: u64,
+    down_incl_overhead_bps: u64,
+    up_incl_overhead_bps: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +231,12 @@ pub struct PeercraftApp {
     // Sorting & search filter
     sort_col: SortColumn,
     sort_asc: bool,
+    trackers_sort_col: TrackerSortColumn,
+    trackers_sort_asc: bool,
+    peers_sort_col: PeerSortColumn,
+    peers_sort_asc: bool,
+    files_sort_col: FilesSortColumn,
+    files_sort_asc: bool,
     search_query: String,
     focus_search_requested: bool,
 
@@ -223,9 +280,7 @@ impl PeercraftApp {
         settings: EngineSettings,
         bridge: Box<dyn EngineBridge>,
     ) -> Self {
-        let mut visuals = egui::Visuals::light();
-        visuals.selection.bg_fill = Color32::from_rgb(0, 120, 215);
-        cc.egui_ctx.set_visuals(visuals);
+        cc.egui_ctx.set_visuals(theme::build_visuals(false));
 
         let dir_str = default_download_dir.to_string_lossy().into_owned();
         let mut logs = VecDeque::with_capacity(200);
@@ -256,6 +311,12 @@ impl PeercraftApp {
             detail_tab: DetailTab::Info,
             sort_col: SortColumn::Queue,
             sort_asc: true,
+            trackers_sort_col: TrackerSortColumn::Name,
+            trackers_sort_asc: true,
+            peers_sort_col: PeerSortColumn::Ip,
+            peers_sort_asc: true,
+            files_sort_col: FilesSortColumn::Name,
+            files_sort_asc: true,
             search_query: String::new(),
             focus_search_requested: false,
             add_dialog: None,
@@ -675,12 +736,11 @@ impl PeercraftApp {
 
         if self.last_sample_at.elapsed() >= Duration::from_secs(1) {
             self.last_sample_at = Instant::now();
-            let (down_bps, up_bps) = self.global_speeds();
+            let sample = speed_sample_from_snapshot(&self.ui.snapshot);
             if self.speed_history.len() == SPEED_HISTORY_CAPACITY {
                 self.speed_history.pop_front();
             }
-            self.speed_history
-                .push_back(SpeedSample { down_bps, up_bps });
+            self.speed_history.push_back(sample);
         }
     }
 
@@ -820,13 +880,7 @@ impl PeercraftApp {
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
-        let mut visuals = if self.dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.selection.bg_fill = Color32::from_rgb(0, 120, 215);
-        ctx.set_visuals(visuals);
+        ctx.set_visuals(theme::build_visuals(self.dark_mode));
     }
 
     fn render_menu_bar(&mut self, ctx: &egui::Context) {
@@ -947,6 +1001,7 @@ impl PeercraftApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
                         let theme_icon = if self.dark_mode {
                             Icon::ThemeLight
                         } else {
@@ -963,7 +1018,7 @@ impl PeercraftApp {
                         ui.push_id("toolbar_search_clear", |ui| {
                             let clear_resp = ui.add_visible(
                                 !self.search_query.is_empty(),
-                                egui::Button::new("×").min_size(Vec2::new(20.0, 20.0)),
+                                egui::Button::new("×").min_size(Vec2::new(20.0, 22.0)),
                             );
                             if !self.search_query.is_empty()
                                 && clear_resp.on_hover_text("Clear filter (Esc)").clicked()
@@ -971,12 +1026,21 @@ impl PeercraftApp {
                                 self.search_query.clear();
                             }
                         });
-                        let search_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .id(egui::Id::new("toolbar_search_filter"))
-                                .hint_text("Filter torrents...")
-                                .desired_width(180.0),
-                        );
+                        let search_resp = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(180.0, 22.0),
+                                Layout::centered_and_justified(Direction::LeftToRight),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.search_query)
+                                            .id(egui::Id::new("toolbar_search_filter"))
+                                            .hint_text("Filter torrents...")
+                                            .vertical_align(Align::Center)
+                                            .desired_width(180.0),
+                                    )
+                                },
+                            )
+                            .inner;
                         if self.focus_search_requested {
                             search_resp.request_focus();
                             self.focus_search_requested = false;
@@ -1018,17 +1082,13 @@ impl PeercraftApp {
                     (SidebarCategory::Inactive, Icon::CatInactive, "Inactive"),
                 ];
 
+                let dark = self.dark_mode;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for (cat, icon, label) in categories {
                     let count = self.category_count(cat);
                     let selected = self.category == cat && self.selected_label.is_none();
-                    let clicked = ui
-                        .horizontal(|ui| {
-                            icons::inline_icon(ui, icon, 14.0, None);
-                            ui.selectable_label(selected, format!("{label} ({count})"))
-                                .clicked()
-                        })
-                        .inner;
-                    if clicked {
+                    if theme::sidebar_filter_item(ui, icon, label, count, selected, dark).clicked()
+                    {
                         self.category = cat;
                         self.selected_label = None;
                     }
@@ -1053,15 +1113,18 @@ impl PeercraftApp {
                 egui::CollapsingHeader::new("Custom Labels")
                     .default_open(true)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         for lbl in &labels_snapshot {
                             let count = self.label_count(lbl);
                             let selected = self.selected_label.as_deref() == Some(lbl.as_str());
-                            let resp = ui
-                                .horizontal(|ui| {
-                                    icons::inline_icon(ui, Icon::CatLabels, 13.0, None);
-                                    ui.selectable_label(selected, format!("{lbl} ({count})"))
-                                })
-                                .inner;
+                            let resp = theme::sidebar_filter_item(
+                                ui,
+                                Icon::CatLabels,
+                                lbl,
+                                count,
+                                selected,
+                                dark,
+                            );
                             if resp.clicked() {
                                 self.selected_label = Some(lbl.clone());
                             }
@@ -1132,25 +1195,55 @@ impl PeercraftApp {
         };
         let active = peers > 0 || down_bps > 0 || up_bps > 0;
 
+        let dark = self.dark_mode;
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(22.0)
+            .exact_height(24.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let (icon, label) = if active {
                         (Icon::StatusConnected, "Connected")
                     } else {
                         (Icon::StatusIdle, "Idle")
                     };
                     icons::inline_icon(ui, icon, 11.0, None);
-                    ui.label(label);
-                    ui.separator();
-                    ui.label(format!("DHT: {dht_nodes} nodes"));
-                    ui.separator();
-                    ui.label(format!("Peers: {peers}"));
-                    ui.separator();
-                    ui.label(format!("D: {}", format_speed(down_bps)));
-                    ui.separator();
-                    ui.label(format!("U: {}", format_speed(up_bps)));
+                    ui.add(egui::Label::new(RichText::new(label).size(11.5)).selectable(false));
+                    theme::status_bar_divider(ui, dark);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("DHT: {dht_nodes} nodes"))
+                                .monospace()
+                                .size(11.5),
+                        )
+                        .selectable(false),
+                    );
+                    theme::status_bar_divider(ui, dark);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Peers: {peers}"))
+                                .monospace()
+                                .size(11.5),
+                        )
+                        .selectable(false),
+                    );
+                    theme::status_bar_divider(ui, dark);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("D: {:>10}", format_speed(down_bps)))
+                                .monospace()
+                                .size(11.5),
+                        )
+                        .selectable(false),
+                    );
+                    theme::status_bar_divider(ui, dark);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("U: {:>10}", format_speed(up_bps)))
+                                .monospace()
+                                .size(11.5),
+                        )
+                        .selectable(false),
+                    );
                 });
             });
     }
@@ -1170,6 +1263,7 @@ impl PeercraftApp {
         let mut open_file_req: Option<PathBuf> = None;
         let mut open_folder_req: Option<PathBuf> = None;
 
+        let dark = self.dark_mode;
         egui::TopBottomPanel::bottom("detail_pane")
             .resizable(true)
             .default_height(220.0)
@@ -1177,6 +1271,7 @@ impl PeercraftApp {
             .max_height(500.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     let tabs = [
                         (DetailTab::Info, Icon::TabInfo, "Info"),
                         (DetailTab::Trackers, Icon::TabTrackers, "Trackers"),
@@ -1188,14 +1283,7 @@ impl PeercraftApp {
                     ];
                     for (tab, icon, label) in tabs {
                         let is_active = self.detail_tab == tab;
-                        let clicked = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                icons::inline_icon(ui, icon, 13.0, None);
-                                ui.selectable_label(is_active, label).clicked()
-                            })
-                            .inner;
-                        if clicked {
+                        if theme::detail_tab_button(ui, icon, label, is_active, dark).clicked() {
                             self.detail_tab = tab;
                         }
                     }
@@ -1212,19 +1300,30 @@ impl PeercraftApp {
                             ui,
                             selected.as_ref(),
                             &mut self.selected_tracker_url,
+                            &mut self.trackers_sort_col,
+                            &mut self.trackers_sort_asc,
                             &mut peer_action,
                             &mut edit_trackers_for,
+                            dark,
                         ),
                         DetailTab::Peers => render_peers_tab(
                             ui,
                             selected.as_ref(),
                             &mut self.selected_peer_addr,
+                            &mut self.peers_sort_col,
+                            &mut self.peers_sort_asc,
                             &mut peer_action,
                             &mut copy_peer,
+                            dark,
                         ),
                         DetailTab::Pieces => render_pieces_tab(ui, selected.as_ref()),
                         DetailTab::Files => {
-                            if let Some(action) = render_files_tree_tab(ui, selected.as_ref()) {
+                            if let Some(action) = render_files_tree_tab(
+                                ui,
+                                selected.as_ref(),
+                                &mut self.files_sort_col,
+                                &mut self.files_sort_asc,
+                            ) {
                                 match action {
                                     FilesTabAction::UpdateSelection(cmd) => {
                                         peer_action = Some(cmd);
@@ -1238,7 +1337,7 @@ impl PeercraftApp {
                                 }
                             }
                         }
-                        DetailTab::Speed => render_speed_tab(ui, &self.speed_history),
+                        DetailTab::Speed => render_speed_tab(ui, &self.speed_history, dark),
                         DetailTab::Logger => render_logger_tab(
                             ui,
                             &self.logs,
@@ -1274,17 +1373,23 @@ impl PeercraftApp {
         let dark = self.dark_mode;
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            #[derive(Clone, Copy)]
+            enum ColAlign {
+                Center,
+                Left,
+                Right,
+            }
             let headers = [
-                (SortColumn::Queue, "#"),
-                (SortColumn::Name, "Name"),
-                (SortColumn::Size, "Size"),
-                (SortColumn::Status, "Status"),
-                (SortColumn::Seeds, "Seeds"),
-                (SortColumn::Peers, "Peers"),
-                (SortColumn::DownSpeed, "Down Speed"),
-                (SortColumn::UpSpeed, "Up Speed"),
-                (SortColumn::Eta, "ETA"),
-                (SortColumn::Ratio, "Ratio"),
+                (SortColumn::Queue, "#", ColAlign::Center),
+                (SortColumn::Name, "Name", ColAlign::Left),
+                (SortColumn::Size, "Size", ColAlign::Right),
+                (SortColumn::Status, "Status", ColAlign::Left),
+                (SortColumn::Seeds, "Seeds", ColAlign::Right),
+                (SortColumn::Peers, "Peers", ColAlign::Right),
+                (SortColumn::DownSpeed, "Down Speed", ColAlign::Right),
+                (SortColumn::UpSpeed, "Up Speed", ColAlign::Right),
+                (SortColumn::Eta, "ETA", ColAlign::Right),
+                (SortColumn::Ratio, "Ratio", ColAlign::Right),
             ];
 
             let mut clicked_sort: Option<SortColumn> = None;
@@ -1300,311 +1405,450 @@ impl PeercraftApp {
             let mut new_selection = self.selected_hash;
             let mut row_clicked = false;
             let panel_rect = ui.max_rect();
-            let divider_color = if dark {
-                Color32::from_gray(70)
-            } else {
-                Color32::from_gray(205)
-            };
+            let divider_color = theme::table_divider_color(dark);
 
             // Horizontal scrolling prevents clipping right-side columns on narrow windows.
-            egui::ScrollArea::horizontal()
-                .id_salt("torrent_table_hscroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // Suppress vertical column divider strokes on all columns except `#`.
-                    ui.scope(|ui| {
-                        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
-                        TableBuilder::new(ui)
-                            .striped(true)
-                            .resizable(true)
-                            .cell_layout(Layout::left_to_right(Align::Center))
-                            .sense(Sense::click())
-                            .column(Column::initial(30.0).at_least(24.0))
-                            .column(Column::initial(220.0).at_least(140.0))
-                            .column(Column::initial(78.0).at_least(55.0))
-                            .column(Column::initial(145.0).at_least(105.0))
-                            .column(Column::initial(48.0).at_least(36.0))
-                            .column(Column::initial(48.0).at_least(36.0))
-                            .column(Column::initial(84.0).at_least(65.0))
-                            .column(Column::initial(80.0).at_least(65.0))
-                            .column(Column::initial(64.0).at_least(48.0))
-                            .column(Column::initial(54.0).at_least(44.0))
-                            .header(22.0, |mut header| {
-                                for (idx, (col, title)) in headers.iter().enumerate() {
-                                    let col = *col;
-                                    let title = *title;
-                                    header.col(|ui| {
-                                        let clicked = ui
-                                            .horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 3.0;
-                                                let resp = ui.selectable_label(
-                                                    false,
-                                                    RichText::new(title).strong(),
-                                                );
-                                                if self.sort_col == col {
-                                                    let sort_icon = if self.sort_asc {
-                                                        Icon::SortAsc
-                                                    } else {
-                                                        Icon::SortDesc
-                                                    };
-                                                    icons::inline_icon(ui, sort_icon, 9.0, None);
+            theme::table_surface_frame(dark).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::horizontal()
+                    .id_salt("torrent_table_hscroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.scope(|ui| {
+                            theme::configure_table_visuals(ui, dark);
+                            let table_clip_right = ui.clip_rect().right();
+                            TableBuilder::new(ui)
+                                .striped(true)
+                                .resizable(true)
+                                .cell_layout(Layout::left_to_right(Align::Center))
+                                .sense(Sense::click())
+                                .column(Column::initial(32.0).at_least(28.0).clip(true))
+                                .column(Column::remainder().at_least(160.0).clip(true))
+                                .column(Column::initial(74.0).at_least(58.0).clip(true))
+                                .column(Column::initial(132.0).at_least(108.0).clip(true))
+                                .column(Column::initial(64.0).at_least(52.0).clip(true))
+                                .column(Column::initial(64.0).at_least(52.0).clip(true))
+                                .column(Column::initial(84.0).at_least(84.0).clip(true))
+                                .column(Column::initial(78.0).at_least(78.0).clip(true))
+                                .column(Column::initial(58.0).at_least(54.0).clip(true))
+                                .column(Column::initial(52.0).at_least(50.0).clip(true))
+                                .header(24.0, |mut header| {
+                                    for (idx, (col, title, align)) in headers.iter().enumerate() {
+                                        let col = *col;
+                                        let title = *title;
+                                        let align = *align;
+                                        header.col(|ui| {
+                                            ui.spacing_mut().button_padding.x = 2.0;
+                                            let is_sorted = self.sort_col == col;
+                                            let sort_icon = if self.sort_asc {
+                                                Icon::SortAsc
+                                            } else {
+                                                Icon::SortDesc
+                                            };
+                                            let clicked = match align {
+                                                ColAlign::Center => {
+                                                    ui.with_layout(
+                                                        Layout::centered_and_justified(
+                                                            Direction::LeftToRight,
+                                                        ),
+                                                        |ui| {
+                                                            ui.selectable_label(
+                                                                false,
+                                                                RichText::new(title).strong(),
+                                                            )
+                                                            .clicked()
+                                                        },
+                                                    )
+                                                    .inner
                                                 }
-                                                resp.clicked()
-                                            })
-                                            .inner;
-                                        if idx == 0 {
+                                                ColAlign::Left => {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_space(theme::CELL_PAD_X - 2.0);
+                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                        let resp = ui.selectable_label(
+                                                            false,
+                                                            RichText::new(title).strong(),
+                                                        );
+                                                        if is_sorted {
+                                                            icons::inline_icon(
+                                                                ui, sort_icon, 9.0, None,
+                                                            );
+                                                        }
+                                                        resp.clicked()
+                                                    })
+                                                    .inner
+                                                }
+                                                ColAlign::Right => {
+                                                    let left_pad = 2.0;
+                                                    let right_pad = theme::CELL_PAD_X - 2.0;
+                                                    let inner_w = (ui.available_width()
+                                                        - left_pad
+                                                        - right_pad)
+                                                        .max(0.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                                        ui.add_space(left_pad);
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(
+                                                                inner_w,
+                                                                ui.available_height(),
+                                                            ),
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    3.0;
+                                                                let resp = ui.selectable_label(
+                                                                    false,
+                                                                    RichText::new(title).strong(),
+                                                                );
+                                                                if is_sorted {
+                                                                    icons::inline_icon(
+                                                                        ui, sort_icon, 9.0, None,
+                                                                    );
+                                                                }
+                                                                resp.clicked()
+                                                            },
+                                                        )
+                                                        .inner
+                                                    })
+                                                    .inner
+                                                }
+                                            };
                                             let r = ui.max_rect();
-                                            ui.painter().vline(
-                                                r.right(),
-                                                r.y_range(),
-                                                Stroke::new(1.0_f32, divider_color),
-                                            );
-                                        }
-                                        if clicked {
-                                            clicked_sort = Some(col);
-                                        }
-                                    });
-                                }
-                            })
-                            .body(|mut body| {
-                                for t in &rows {
-                                    let is_selected = new_selection == Some(t.info_hash);
-                                    let q_num = if t.queue_position > 0 {
-                                        t.queue_position
-                                    } else {
-                                        self.queue_index(t.info_hash)
-                                    };
-                                    let selected_size = selected_total_bytes(t);
-                                    let remaining = selected_remaining_bytes(t);
-
-                                    body.row(22.0, |mut row| {
-                                        row.set_selected(is_selected);
-
-                                        // All cell labels use `.selectable(false)` so hovering never shows an I-beam cursor.
-                                        row.col(|ui| {
-                                            cell_label(ui, &q_num.to_string());
-                                            let r = ui.max_rect();
-                                            ui.painter().vline(
-                                                r.right(),
-                                                r.y_range(),
-                                                Stroke::new(1.0_f32, divider_color),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            ui.add(
-                                                egui::Label::new(&t.name)
-                                                    .selectable(false)
-                                                    .truncate(),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            cell_label(ui, &format_bytes(selected_size));
-                                        });
-                                        row.col(|ui| {
-                                            paint_status_bar(ui, t.progress, t.status, dark);
-                                        });
-                                        row.col(|ui| {
-                                            cell_label(ui, &t.seeds.to_string());
-                                        });
-                                        row.col(|ui| {
-                                            cell_label(ui, &t.connected_peers.to_string());
-                                        });
-                                        row.col(|ui| {
-                                            cell_label(
+                                            paint_header_cell_bottom_border(
                                                 ui,
-                                                &format_speed_or_empty(t.download_rate_bps),
+                                                r,
+                                                idx + 1 == headers.len(),
+                                                table_clip_right,
+                                                dark,
                                             );
-                                        });
-                                        row.col(|ui| {
-                                            cell_label(
-                                                ui,
-                                                &format_speed_or_empty(t.upload_rate_bps),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            cell_label(
-                                                ui,
-                                                &format_eta(remaining, t.download_rate_bps),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            cell_label(
-                                                ui,
-                                                &format_ratio(t.uploaded_bytes, t.downloaded_bytes),
-                                            );
-                                        });
-
-                                        let resp = row.response();
-                                        if resp.double_clicked() {
-                                            new_selection = Some(t.info_hash);
-                                            row_clicked = true;
-                                            open_folder_path =
-                                                Some(t.destination_folder_candidate());
-                                        } else if resp.clicked() || resp.secondary_clicked() {
-                                            new_selection = Some(t.info_hash);
-                                            row_clicked = true;
-                                        }
-                                        resp.context_menu(|ui| {
-                                            // Keep torrent selected while interacting with its context menu.
-                                            row_clicked = true;
-                                            if ui.button("Start").clicked() {
-                                                action_cmd =
-                                                    Some(EngineCommand::Resume(t.info_hash));
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("Pause").clicked() {
-                                                action_cmd =
-                                                    Some(EngineCommand::Pause(t.info_hash));
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("Stop").clicked() {
-                                                action_cmd = Some(EngineCommand::Stop(t.info_hash));
-                                                ui.close_menu();
-                                            }
-                                            ui.separator();
-                                            if ui.button("Update Tracker").clicked() {
-                                                action_cmd = Some(
-                                                    EngineCommand::AnnounceAllTrackers(t.info_hash),
+                                            if idx == 0 {
+                                                ui.painter().vline(
+                                                    r.right(),
+                                                    r.y_range(),
+                                                    Stroke::new(1.0_f32, divider_color),
                                                 );
-                                                ui.close_menu();
                                             }
-                                            let has_metadata = t.status
-                                                != TorrentStatus::FetchingMetadata
-                                                && t.num_pieces > 0;
-                                            if ui
-                                                .add_enabled(
-                                                    has_metadata,
-                                                    egui::Button::new("Force Recheck"),
-                                                )
-                                                .clicked()
-                                            {
-                                                action_cmd =
-                                                    Some(EngineCommand::ForceRecheck(t.info_hash));
-                                                ui.close_menu();
+                                            if clicked {
+                                                clicked_sort = Some(col);
                                             }
-                                            if ui.button("Move Location...").clicked() {
-                                                set_location_for =
-                                                    Some((t.info_hash, t.save_dir.clone()));
-                                                ui.close_menu();
-                                            }
-                                            let mut seq = t.sequential_download;
-                                            if ui
-                                                .checkbox(&mut seq, "Sequential download")
-                                                .changed()
-                                            {
-                                                action_cmd =
-                                                    Some(EngineCommand::SetSequentialDownload {
-                                                        info_hash: t.info_hash,
-                                                        enabled: seq,
-                                                    });
-                                                ui.close_menu();
-                                            }
-                                            ui.menu_button("Queue", |ui| {
-                                                if ui.button("Move Up").clicked() {
-                                                    action_cmd = Some(EngineCommand::MoveQueue {
-                                                        info_hash: t.info_hash,
-                                                        delta: -1,
-                                                    });
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Move Down").clicked() {
-                                                    action_cmd = Some(EngineCommand::MoveQueue {
-                                                        info_hash: t.info_hash,
-                                                        delta: 1,
-                                                    });
-                                                    ui.close_menu();
-                                                }
+                                        });
+                                    }
+                                })
+                                .body(|mut body| {
+                                    for t in &rows {
+                                        let is_selected = new_selection == Some(t.info_hash);
+                                        let q_num = if t.queue_position > 0 {
+                                            t.queue_position
+                                        } else {
+                                            self.queue_index(t.info_hash)
+                                        };
+                                        let selected_size = selected_total_bytes(t);
+                                        let remaining = selected_remaining_bytes(t);
+                                        let (conn_seeds, swarm_seeds) = torrent_seed_counts(t);
+                                        let (conn_peers, swarm_peers) = torrent_peer_counts(t);
+
+                                        body.row(24.0, |mut row| {
+                                            let row_idx = row.index();
+                                            let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
+                                            row.set_selected(is_selected);
+
+                                            // All cell labels use `.selectable(false)` so hovering never shows an I-beam cursor.
+                                            row.col(|ui| {
+                                                theme::table_cell_center(
+                                                    ui,
+                                                    &q_num.to_string(),
+                                                    is_selected,
+                                                );
+                                                let r = ui.max_rect();
+                                                let stroke_color = if is_selected {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 70,
+                                                    )
+                                                } else {
+                                                    divider_color
+                                                };
+                                                ui.painter().vline(
+                                                    r.right(),
+                                                    r.y_range(),
+                                                    Stroke::new(1.0_f32, stroke_color),
+                                                );
                                             });
-                                            ui.separator();
-                                            if ui.button("Open Destination Folder").clicked() {
+                                            row.col(|ui| {
+                                                theme::table_cell_left(ui, &t.name, is_selected);
+                                            });
+                                            row.col(|ui| {
+                                                theme::table_cell_right(
+                                                    ui,
+                                                    &format_bytes(selected_size),
+                                                    is_selected,
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.add_space(4.0);
+                                                    paint_status_bar(
+                                                        ui,
+                                                        t.progress,
+                                                        t.status,
+                                                        is_selected,
+                                                        dark,
+                                                    );
+                                                });
+                                            });
+                                            row.col(|ui| {
+                                                theme::table_cell_right(
+                                                    ui,
+                                                    &format_swarm_count(conn_seeds, swarm_seeds),
+                                                    is_selected,
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                theme::table_cell_right(
+                                                    ui,
+                                                    &format_swarm_count(conn_peers, swarm_peers),
+                                                    is_selected,
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                theme::table_cell_right(
+                                                    ui,
+                                                    &format_speed_or_empty(t.download_rate_bps),
+                                                    is_selected,
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                theme::table_cell_right(
+                                                    ui,
+                                                    &format_speed_or_empty(t.upload_rate_bps),
+                                                    is_selected,
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                theme::table_cell_right(
+                                                    ui,
+                                                    &format_eta(remaining, t.download_rate_bps),
+                                                    is_selected,
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                theme::table_cell_right(
+                                                    ui,
+                                                    &format_ratio(
+                                                        t.uploaded_bytes,
+                                                        t.downloaded_bytes,
+                                                    ),
+                                                    is_selected,
+                                                );
+                                                let row_clip = ui.clip_rect().with_max_x(
+                                                    table_clip_right.max(ui.clip_rect().right()),
+                                                );
+                                                tail_ctx = Some((
+                                                    ui.painter().with_clip_rect(row_clip),
+                                                    ui.spacing().item_spacing,
+                                                ));
+                                            });
+
+                                            let resp = row.response();
+                                            if let Some((tail_painter, item_spacing)) = tail_ctx {
+                                                paint_row_tail_extension(
+                                                    &tail_painter,
+                                                    resp.rect,
+                                                    item_spacing,
+                                                    table_clip_right,
+                                                    table_row_tail_fill(
+                                                        is_selected,
+                                                        resp.hovered(),
+                                                        row_idx,
+                                                        dark,
+                                                    ),
+                                                );
+                                            }
+                                            if resp.double_clicked() {
+                                                new_selection = Some(t.info_hash);
+                                                row_clicked = true;
                                                 open_folder_path =
                                                     Some(t.destination_folder_candidate());
-                                                ui.close_menu();
+                                            } else if resp.clicked() || resp.secondary_clicked() {
+                                                new_selection = Some(t.info_hash);
+                                                row_clicked = true;
                                             }
-                                            if ui.button("Torrent Details").clicked() {
-                                                open_details_for = Some(t.info_hash);
-                                                ui.close_menu();
-                                            }
-                                            ui.menu_button("Priority", |ui| {
-                                                for prio in [
-                                                    TorrentPriority::High,
-                                                    TorrentPriority::Normal,
-                                                    TorrentPriority::Low,
-                                                ] {
-                                                    let selected = t.priority == prio;
-                                                    if ui
-                                                        .selectable_label(selected, prio.as_str())
-                                                        .clicked()
-                                                    {
+                                            resp.context_menu(|ui| {
+                                                // Keep torrent selected while interacting with its context menu.
+                                                row_clicked = true;
+                                                if ui.button("Start").clicked() {
+                                                    action_cmd =
+                                                        Some(EngineCommand::Resume(t.info_hash));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Pause").clicked() {
+                                                    action_cmd =
+                                                        Some(EngineCommand::Pause(t.info_hash));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Stop").clicked() {
+                                                    action_cmd =
+                                                        Some(EngineCommand::Stop(t.info_hash));
+                                                    ui.close_menu();
+                                                }
+                                                ui.separator();
+                                                if ui.button("Update Tracker").clicked() {
+                                                    action_cmd =
+                                                        Some(EngineCommand::AnnounceAllTrackers(
+                                                            t.info_hash,
+                                                        ));
+                                                    ui.close_menu();
+                                                }
+                                                let has_metadata = t.status
+                                                    != TorrentStatus::FetchingMetadata
+                                                    && t.num_pieces > 0;
+                                                if ui
+                                                    .add_enabled(
+                                                        has_metadata,
+                                                        egui::Button::new("Force Recheck"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action_cmd = Some(EngineCommand::ForceRecheck(
+                                                        t.info_hash,
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Move Location...").clicked() {
+                                                    set_location_for =
+                                                        Some((t.info_hash, t.save_dir.clone()));
+                                                    ui.close_menu();
+                                                }
+                                                let mut seq = t.sequential_download;
+                                                if ui
+                                                    .checkbox(&mut seq, "Sequential download")
+                                                    .changed()
+                                                {
+                                                    action_cmd = Some(
+                                                        EngineCommand::SetSequentialDownload {
+                                                            info_hash: t.info_hash,
+                                                            enabled: seq,
+                                                        },
+                                                    );
+                                                    ui.close_menu();
+                                                }
+                                                ui.menu_button("Queue", |ui| {
+                                                    if ui.button("Move Up").clicked() {
                                                         action_cmd =
-                                                            Some(EngineCommand::SetPriority {
+                                                            Some(EngineCommand::MoveQueue {
                                                                 info_hash: t.info_hash,
-                                                                priority: prio,
+                                                                delta: -1,
                                                             });
                                                         ui.close_menu();
                                                     }
-                                                }
-                                            });
-                                            ui.menu_button("Labels", |ui| {
-                                                let is_none = t.label.is_none();
-                                                if ui.selectable_label(is_none, "(None)").clicked()
-                                                {
-                                                    action_cmd = Some(EngineCommand::SetLabel {
-                                                        info_hash: t.info_hash,
-                                                        label: None,
-                                                    });
+                                                    if ui.button("Move Down").clicked() {
+                                                        action_cmd =
+                                                            Some(EngineCommand::MoveQueue {
+                                                                info_hash: t.info_hash,
+                                                                delta: 1,
+                                                            });
+                                                        ui.close_menu();
+                                                    }
+                                                });
+                                                ui.separator();
+                                                if ui.button("Open Destination Folder").clicked() {
+                                                    open_folder_path =
+                                                        Some(t.destination_folder_candidate());
                                                     ui.close_menu();
                                                 }
-                                                for lbl in &self.settings.labels {
-                                                    let selected =
-                                                        t.label.as_deref() == Some(lbl.as_str());
-                                                    if ui.selectable_label(selected, lbl).clicked()
+                                                if ui.button("Torrent Details").clicked() {
+                                                    open_details_for = Some(t.info_hash);
+                                                    ui.close_menu();
+                                                }
+                                                ui.menu_button("Priority", |ui| {
+                                                    for prio in [
+                                                        TorrentPriority::High,
+                                                        TorrentPriority::Normal,
+                                                        TorrentPriority::Low,
+                                                    ] {
+                                                        let selected = t.priority == prio;
+                                                        if ui
+                                                            .selectable_label(
+                                                                selected,
+                                                                prio.as_str(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            action_cmd =
+                                                                Some(EngineCommand::SetPriority {
+                                                                    info_hash: t.info_hash,
+                                                                    priority: prio,
+                                                                });
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                });
+                                                ui.menu_button("Labels", |ui| {
+                                                    let is_none = t.label.is_none();
+                                                    if ui
+                                                        .selectable_label(is_none, "(None)")
+                                                        .clicked()
                                                     {
                                                         action_cmd =
                                                             Some(EngineCommand::SetLabel {
                                                                 info_hash: t.info_hash,
-                                                                label: Some(lbl.clone()),
+                                                                label: None,
                                                             });
                                                         ui.close_menu();
                                                     }
+                                                    for lbl in &self.settings.labels {
+                                                        let selected = t.label.as_deref()
+                                                            == Some(lbl.as_str());
+                                                        if ui
+                                                            .selectable_label(selected, lbl)
+                                                            .clicked()
+                                                        {
+                                                            action_cmd =
+                                                                Some(EngineCommand::SetLabel {
+                                                                    info_hash: t.info_hash,
+                                                                    label: Some(lbl.clone()),
+                                                                });
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                });
+                                                ui.separator();
+                                                if ui.button("Remove...").clicked() {
+                                                    request_remove =
+                                                        Some((t.info_hash, t.name.clone()));
+                                                    ui.close_menu();
+                                                }
+                                                ui.separator();
+                                                if ui.button("Copy magnet link").clicked() {
+                                                    copy_magnet_for = Some(t.info_hash);
+                                                    ui.close_menu();
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        has_metadata,
+                                                        egui::Button::new("Save .torrent file..."),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    save_torrent_for =
+                                                        Some((t.info_hash, t.name.clone()));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Info-Hash").clicked() {
+                                                    copy_hash = Some(t.info_hash.to_hex());
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Properties...").clicked() {
+                                                    open_properties_for = Some(t.clone());
+                                                    ui.close_menu();
                                                 }
                                             });
-                                            ui.separator();
-                                            if ui.button("Remove...").clicked() {
-                                                request_remove =
-                                                    Some((t.info_hash, t.name.clone()));
-                                                ui.close_menu();
-                                            }
-                                            ui.separator();
-                                            if ui.button("Copy magnet link").clicked() {
-                                                copy_magnet_for = Some(t.info_hash);
-                                                ui.close_menu();
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    has_metadata,
-                                                    egui::Button::new("Save .torrent file..."),
-                                                )
-                                                .clicked()
-                                            {
-                                                save_torrent_for =
-                                                    Some((t.info_hash, t.name.clone()));
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("Copy Info-Hash").clicked() {
-                                                copy_hash = Some(t.info_hash.to_hex());
-                                                ui.close_menu();
-                                            }
-                                            if ui.button("Properties...").clicked() {
-                                                open_properties_for = Some(t.clone());
-                                                ui.close_menu();
-                                            }
                                         });
-                                    });
-                                }
-                            });
+                                    }
+                                });
+                        });
                     });
-                });
+            });
 
             // Click empty space inside the torrent table area (below rows) to deselect.
             if !row_clicked
@@ -2373,8 +2617,25 @@ impl eframe::App for PeercraftApp {
     }
 }
 
-fn cell_label(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(text).selectable(false));
+/// Returns `(connected_seeds, swarm_seeds)` for the main torrent table.
+fn torrent_seed_counts(t: &TorrentSnapshot) -> (usize, usize) {
+    let connected_seeds = t
+        .peers
+        .iter()
+        .filter(|p| p.progress >= 1.0 - 1e-4)
+        .count()
+        .min(t.connected_peers);
+    let tracker_max = t.trackers.iter().map(|tr| tr.seeds).max().unwrap_or(0);
+    let swarm_seeds = t.seeds.max(tracker_max);
+    (connected_seeds, swarm_seeds)
+}
+
+/// Returns `(connected_leechers, swarm_peers)` for the main torrent table.
+fn torrent_peer_counts(t: &TorrentSnapshot) -> (usize, usize) {
+    let (connected_seeds, _) = torrent_seed_counts(t);
+    let connected_peers = t.connected_peers.saturating_sub(connected_seeds);
+    let swarm_peers = t.trackers.iter().map(|tr| tr.peers).max().unwrap_or(0);
+    (connected_peers, swarm_peers)
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -2474,48 +2735,123 @@ fn ratio_f64(t: &TorrentSnapshot) -> f64 {
     }
 }
 
-fn paint_status_bar(ui: &mut egui::Ui, progress: f32, status: TorrentStatus, dark: bool) {
-    let desired = Vec2::new(ui.available_width().max(90.0), 16.0);
+const STATUS_DOWNLOAD_TRACK_DARK: Color32 = Color32::from_rgb(43, 50, 60);
+
+fn downloading_pill_colors(dark: bool) -> (Color32, Color32) {
+    if dark {
+        (STATUS_DOWNLOAD_TRACK_DARK, Color32::WHITE)
+    } else {
+        (
+            theme::STATUS_DOWNLOAD_TRACK,
+            theme::STATUS_DOWNLOAD_TEXT_DARK,
+        )
+    }
+}
+
+fn paint_status_bar(
+    ui: &mut egui::Ui,
+    progress: f32,
+    status: TorrentStatus,
+    is_selected: bool,
+    dark: bool,
+) {
+    let pill_w = (ui.available_width() - 4.0).max(90.0);
+    let desired = Vec2::new(pill_w, 18.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
-
-    let bg = if dark {
-        Color32::from_gray(48)
-    } else {
-        Color32::from_gray(230)
-    };
-    let fill = match status {
-        TorrentStatus::Seeding => Color32::from_rgb(122, 193, 98),
-        TorrentStatus::Checking => Color32::from_rgb(230, 175, 55),
-        TorrentStatus::Queued => Color32::from_rgb(160, 165, 175),
-        TorrentStatus::Paused | TorrentStatus::Stopped => Color32::from_gray(150),
-        TorrentStatus::Error => Color32::from_rgb(210, 75, 75),
-        _ => Color32::from_rgb(112, 182, 246),
-    };
-
-    painter.rect_filled(rect, 2.0, bg);
-    let fill_w = rect.width() * progress.clamp(0.0, 1.0);
-    let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-    painter.rect_filled(fill_rect, 2.0, fill);
-    painter.rect_stroke(
-        rect,
-        2.0,
-        Stroke::new(1.0_f32, Color32::from_gray(160)),
-        StrokeKind::Inside,
-    );
+    let rounding = CornerRadius::same(2);
+    let clamped = progress.clamp(0.0, 1.0);
+    let font = FontId::proportional(11.0);
 
     let text = match status {
         TorrentStatus::Error => "Error".to_owned(),
         TorrentStatus::FetchingMetadata => "Metadata".to_owned(),
-        _ => format!("{} {:.1}%", status_label(status), progress * 100.0),
+        TorrentStatus::Seeding => format!("Seeding {:.1}%", (clamped * 100.0).max(100.0)),
+        _ => format!("{} {:.1}%", status_label(status), clamped * 100.0),
     };
-    let text_color = if dark { Color32::WHITE } else { Color32::BLACK };
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(11.0),
-        text_color,
+
+    match status {
+        TorrentStatus::Seeding => {
+            painter.rect_filled(rect, rounding, theme::STATUS_SEEDING_FILL);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                font,
+                Color32::WHITE,
+            );
+        }
+        TorrentStatus::Downloading => {
+            let (track_bg, unfilled_text_color) = downloading_pill_colors(dark);
+            painter.rect_filled(rect, rounding, track_bg);
+            let fill_w = rect.width() * clamped;
+            if fill_w > 0.0 {
+                let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+                painter.rect_filled(fill_rect, rounding, theme::STATUS_DOWNLOAD_FILL);
+            }
+            if dark {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    font,
+                    Color32::WHITE,
+                );
+            } else {
+                theme::paint_split_centered_text(
+                    painter,
+                    rect,
+                    rect.min.x + fill_w,
+                    &text,
+                    font,
+                    Color32::WHITE,
+                    unfilled_text_color,
+                );
+            }
+        }
+        TorrentStatus::Error => {
+            painter.rect_filled(rect, rounding, theme::STATUS_ERROR_FILL);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                font,
+                Color32::WHITE,
+            );
+        }
+        TorrentStatus::Stopped
+        | TorrentStatus::Paused
+        | TorrentStatus::Checking
+        | TorrentStatus::Queued
+        | TorrentStatus::FetchingMetadata => {
+            painter.rect_filled(rect, rounding, theme::STATUS_INACTIVE_FILL);
+            if clamped > 0.0 && clamped < 1.0 {
+                let fill_w = rect.width() * clamped;
+                let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+                painter.rect_filled(fill_rect, rounding, theme::STATUS_INACTIVE_PROGRESS_FILL);
+            }
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                font,
+                Color32::WHITE,
+            );
+        }
+    }
+
+    let border_color = if is_selected {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+    } else if dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 35)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 32)
+    };
+    painter.rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0_f32, border_color),
+        StrokeKind::Inside,
     );
 }
 
@@ -2642,12 +2978,117 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
         });
 }
 
+fn render_sortable_header_cell(
+    ui: &mut egui::Ui,
+    title: &str,
+    right_align: bool,
+    is_sorted: bool,
+    sort_asc: bool,
+) -> bool {
+    ui.spacing_mut().button_padding.x = 2.0;
+    let sort_icon = if sort_asc {
+        Icon::SortAsc
+    } else {
+        Icon::SortDesc
+    };
+    if right_align {
+        let left_pad = 2.0;
+        let right_pad = theme::CELL_PAD_X - 2.0;
+        let inner_w = (ui.available_width() - left_pad - right_pad).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(left_pad);
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, ui.available_height()),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let resp = ui
+                        .selectable_label(false, RichText::new(title).strong())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if is_sorted {
+                        icons::inline_icon(ui, sort_icon, 9.0, None);
+                    }
+                    resp.clicked()
+                },
+            )
+            .inner
+        })
+        .inner
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_space(theme::CELL_PAD_X - 2.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let resp = ui
+                .selectable_label(false, RichText::new(title).strong())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if is_sorted {
+                icons::inline_icon(ui, sort_icon, 9.0, None);
+            }
+            resp.clicked()
+        })
+        .inner
+    }
+}
+
+fn sort_trackers(trackers: &mut [&TrackerSnapshot], sort_col: TrackerSortColumn, sort_asc: bool) {
+    trackers.sort_by(|a, b| {
+        let ord = match sort_col {
+            TrackerSortColumn::Name => a.url.to_lowercase().cmp(&b.url.to_lowercase()),
+            TrackerSortColumn::Status => a.status.to_lowercase().cmp(&b.status.to_lowercase()),
+            TrackerSortColumn::UpdateIn => a.update_in_secs.cmp(&b.update_in_secs),
+            TrackerSortColumn::Seeds => a.seeds.cmp(&b.seeds),
+            TrackerSortColumn::Peers => a.peers.cmp(&b.peers),
+            TrackerSortColumn::Downloaded => a.downloaded.cmp(&b.downloaded),
+        }
+        .then_with(|| a.url.to_lowercase().cmp(&b.url.to_lowercase()));
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+}
+
+fn compare_peer_addr(a: &str, b: &str) -> CmpOrdering {
+    match (a.parse::<SocketAddr>(), b.parse::<SocketAddr>()) {
+        (Ok(sa), Ok(sb)) => sa
+            .ip()
+            .cmp(&sb.ip())
+            .then_with(|| sa.port().cmp(&sb.port())),
+        _ => a.cmp(b),
+    }
+}
+
+fn sort_peers(peers: &mut [&PeerSnapshot], sort_col: PeerSortColumn, sort_asc: bool) {
+    peers.sort_by(|a, b| {
+        let ord = match sort_col {
+            PeerSortColumn::Ip => compare_peer_addr(&a.addr, &b.addr),
+            PeerSortColumn::Country => a.country.to_lowercase().cmp(&b.country.to_lowercase()),
+            PeerSortColumn::Client => a.client.to_lowercase().cmp(&b.client.to_lowercase()),
+            PeerSortColumn::Progress => a.progress.total_cmp(&b.progress),
+            PeerSortColumn::DownSpeed => a.download_rate_bps.cmp(&b.download_rate_bps),
+            PeerSortColumn::UpSpeed => a.upload_rate_bps.cmp(&b.upload_rate_bps),
+        }
+        .then_with(|| compare_peer_addr(&a.addr, &b.addr));
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_trackers_tab(
     ui: &mut egui::Ui,
     selected: Option<&TorrentSnapshot>,
     selected_tracker_url: &mut Option<String>,
+    sort_col: &mut TrackerSortColumn,
+    sort_asc: &mut bool,
     tracker_action: &mut Option<EngineCommand>,
     edit_trackers_for: &mut Option<TorrentSnapshot>,
+    dark: bool,
 ) {
     let Some(t) = selected else {
         ui.label("Select a torrent to view trackers.");
@@ -2658,167 +3099,224 @@ fn render_trackers_tab(
         return;
     }
 
-    ui.scope(|ui| {
-        // Remove all per-column vertical divider lines and inner vertical scrollbars;
-        // the outer detail pane ScrollArea provides the single global right-edge scrollbar.
-        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
-        TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .vscroll(false)
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .sense(Sense::click())
-            .column(Column::initial(280.0).at_least(150.0))
-            .column(Column::initial(150.0).at_least(90.0))
-            .column(Column::initial(84.0).at_least(65.0))
-            .column(Column::initial(64.0).at_least(48.0))
-            .column(Column::initial(64.0).at_least(48.0))
-            .column(Column::initial(84.0).at_least(60.0))
-            .header(20.0, |mut header| {
-                for (title, right_align) in [
-                    ("Name", false),
-                    ("Status", false),
-                    ("Update In", false),
-                    ("Seeds", true),
-                    ("Peers", true),
-                    ("Downloaded", true),
-                ] {
-                    header.col(|ui| {
-                        if right_align {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(title).strong())
-                                        .selectable(false),
-                                );
-                            });
-                        } else {
-                            ui.add(
-                                egui::Label::new(RichText::new(title).strong()).selectable(false),
+    let mut trackers: Vec<&TrackerSnapshot> = t.trackers.iter().collect();
+    sort_trackers(&mut trackers, *sort_col, *sort_asc);
+    let mut clicked_sort: Option<TrackerSortColumn> = None;
+
+    theme::table_surface_frame(dark).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.scope(|ui| {
+            // Remove all per-column vertical divider lines and inner vertical scrollbars;
+            // the outer detail pane ScrollArea provides the single global right-edge scrollbar.
+            theme::configure_table_visuals(ui, dark);
+            let table_clip_right = ui.clip_rect().right();
+            let tracker_headers = [
+                (TrackerSortColumn::Name, "Name", false),
+                (TrackerSortColumn::Status, "Status", false),
+                (TrackerSortColumn::UpdateIn, "Update In", true),
+                (TrackerSortColumn::Seeds, "Seeds", true),
+                (TrackerSortColumn::Peers, "Peers", true),
+                (TrackerSortColumn::Downloaded, "Downloaded", true),
+            ];
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .vscroll(false)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .sense(Sense::click())
+                .column(Column::initial(280.0).at_least(150.0).clip(true))
+                .column(Column::initial(260.0).at_least(220.0).clip(true))
+                .column(Column::initial(92.0).at_least(68.0).clip(true))
+                .column(Column::initial(68.0).at_least(52.0).clip(true))
+                .column(Column::initial(68.0).at_least(52.0).clip(true))
+                .column(Column::initial(92.0).at_least(68.0).clip(true))
+                .header(22.0, |mut header| {
+                    for (idx, (col, title, right_align)) in tracker_headers.iter().enumerate() {
+                        let col = *col;
+                        let title = *title;
+                        let right_align = *right_align;
+                        header.col(|ui| {
+                            if render_sortable_header_cell(
+                                ui,
+                                title,
+                                right_align,
+                                *sort_col == col,
+                                *sort_asc,
+                            ) {
+                                clicked_sort = Some(col);
+                            }
+                            paint_header_cell_bottom_border(
+                                ui,
+                                ui.max_rect(),
+                                idx + 1 == tracker_headers.len(),
+                                table_clip_right,
+                                dark,
                             );
-                        }
-                    });
-                }
-            })
-            .body(|mut body| {
-                for tr in &t.trackers {
-                    let is_sel = selected_tracker_url.as_deref() == Some(tr.url.as_str());
+                        });
+                    }
+                })
+                .body(|mut body| {
+                    for tr in &trackers {
+                        let is_sel = selected_tracker_url.as_deref() == Some(tr.url.as_str());
 
-                    body.row(20.0, |mut row| {
-                        row.set_selected(is_sel);
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(&tr.url).selectable(false).truncate())
-                                .on_hover_text(&tr.url);
-                        });
-                        row.col(|ui| {
-                            let color = if tr.is_error {
-                                Color32::from_rgb(205, 65, 65)
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            ui.add(
-                                egui::Label::new(RichText::new(&tr.status).color(color))
-                                    .selectable(false)
-                                    .truncate(),
-                            )
-                            .on_hover_text(&tr.status);
-                        });
-                        row.col(|ui| {
-                            let txt = if tr.update_in_secs == 0 {
-                                String::new()
-                            } else {
-                                format_duration(tr.update_in_secs)
-                            };
-                            cell_label(ui, &txt);
-                        });
-                        row.col(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                cell_label(ui, &tr.seeds.to_string());
+                        body.row(24.0, |mut row| {
+                            let row_idx = row.index();
+                            let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
+                            row.set_selected(is_sel);
+                            row.col(|ui| {
+                                theme::table_cell_left(ui, &tr.url, is_sel).on_hover_text(&tr.url);
                             });
-                        });
-                        row.col(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                cell_label(ui, &tr.peers.to_string());
+                            row.col(|ui| {
+                                let color = if is_sel {
+                                    theme::SELECTION_FG
+                                } else if tr.is_error {
+                                    Color32::from_rgb(205, 65, 65)
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let inner_w =
+                                    (ui.available_width() - 2.0 * theme::CELL_PAD_X).max(0.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(theme::CELL_PAD_X);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner_w, ui.available_height()),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&tr.status).color(color),
+                                                )
+                                                .selectable(false)
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&tr.status);
+                                        },
+                                    );
+                                });
                             });
-                        });
-                        row.col(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                cell_label(ui, &tr.downloaded.to_string());
+                            row.col(|ui| {
+                                let txt = if tr.update_in_secs == 0 {
+                                    String::new()
+                                } else {
+                                    format_duration(tr.update_in_secs)
+                                };
+                                theme::table_cell_right(ui, &txt, is_sel);
                             });
-                        });
+                            row.col(|ui| {
+                                theme::table_cell_right(ui, &tr.seeds.to_string(), is_sel);
+                            });
+                            row.col(|ui| {
+                                theme::table_cell_right(ui, &tr.peers.to_string(), is_sel);
+                            });
+                            row.col(|ui| {
+                                theme::table_cell_right(ui, &tr.downloaded.to_string(), is_sel);
+                                let row_clip = ui
+                                    .clip_rect()
+                                    .with_max_x(table_clip_right.max(ui.clip_rect().right()));
+                                tail_ctx = Some((
+                                    ui.painter().with_clip_rect(row_clip),
+                                    ui.spacing().item_spacing,
+                                ));
+                            });
 
-                        let resp = row.response();
-                        if resp.clicked() || resp.secondary_clicked() {
-                            *selected_tracker_url = Some(tr.url.clone());
-                        }
-                        resp.context_menu(|ui| {
-                            if ui
-                                .add_enabled(!tr.announcing, egui::Button::new("Update Tracker"))
-                                .clicked()
-                            {
-                                *tracker_action = Some(EngineCommand::AnnounceTracker {
-                                    info_hash: t.info_hash,
-                                    url: tr.url.clone(),
-                                });
-                                ui.close_menu();
+                            let resp = row.response();
+                            if let Some((tail_painter, item_spacing)) = tail_ctx {
+                                paint_row_tail_extension(
+                                    &tail_painter,
+                                    resp.rect,
+                                    item_spacing,
+                                    table_clip_right,
+                                    table_row_tail_fill(is_sel, resp.hovered(), row_idx, dark),
+                                );
                             }
-                            if ui.button("Remove Tracker").clicked() {
-                                *tracker_action = Some(EngineCommand::RemoveTracker {
-                                    info_hash: t.info_hash,
-                                    url: tr.url.clone(),
-                                });
-                                ui.close_menu();
+                            if resp.clicked() || resp.secondary_clicked() {
+                                *selected_tracker_url = Some(tr.url.clone());
                             }
-                            ui.separator();
-                            if ui.button("Add Tracker...").clicked() {
-                                *edit_trackers_for = Some(t.clone());
-                                ui.close_menu();
-                            }
-                            let mut use_dht = t.properties.enable_dht;
-                            if ui.checkbox(&mut use_dht, "Use DHT").changed() {
-                                let mut props = t.properties.clone();
-                                props.enable_dht = use_dht;
-                                *tracker_action = Some(EngineCommand::UpdateTorrentProperties {
-                                    info_hash: t.info_hash,
-                                    properties: Box::new(props),
-                                });
-                                ui.close_menu();
-                            }
-                            let mut use_lpd = t.properties.enable_lpd;
-                            if ui
-                                .checkbox(&mut use_lpd, "Use Local Peer Discovery")
-                                .changed()
-                            {
-                                let mut props = t.properties.clone();
-                                props.enable_lpd = use_lpd;
-                                *tracker_action = Some(EngineCommand::UpdateTorrentProperties {
-                                    info_hash: t.info_hash,
-                                    properties: Box::new(props),
-                                });
-                                ui.close_menu();
-                            }
-                            let mut use_pex = t.properties.enable_pex;
-                            if ui.checkbox(&mut use_pex, "Use Peer Exchange").changed() {
-                                let mut props = t.properties.clone();
-                                props.enable_pex = use_pex;
-                                *tracker_action = Some(EngineCommand::UpdateTorrentProperties {
-                                    info_hash: t.info_hash,
-                                    properties: Box::new(props),
-                                });
-                                ui.close_menu();
-                            }
+                            resp.context_menu(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !tr.announcing,
+                                        egui::Button::new("Update Tracker"),
+                                    )
+                                    .clicked()
+                                {
+                                    *tracker_action = Some(EngineCommand::AnnounceTracker {
+                                        info_hash: t.info_hash,
+                                        url: tr.url.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Remove Tracker").clicked() {
+                                    *tracker_action = Some(EngineCommand::RemoveTracker {
+                                        info_hash: t.info_hash,
+                                        url: tr.url.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Add Tracker...").clicked() {
+                                    *edit_trackers_for = Some(t.clone());
+                                    ui.close_menu();
+                                }
+                                let mut use_dht = t.properties.enable_dht;
+                                if ui.checkbox(&mut use_dht, "Use DHT").changed() {
+                                    let mut props = t.properties.clone();
+                                    props.enable_dht = use_dht;
+                                    *tracker_action =
+                                        Some(EngineCommand::UpdateTorrentProperties {
+                                            info_hash: t.info_hash,
+                                            properties: Box::new(props),
+                                        });
+                                    ui.close_menu();
+                                }
+                                let mut use_lpd = t.properties.enable_lpd;
+                                if ui
+                                    .checkbox(&mut use_lpd, "Use Local Peer Discovery")
+                                    .changed()
+                                {
+                                    let mut props = t.properties.clone();
+                                    props.enable_lpd = use_lpd;
+                                    *tracker_action =
+                                        Some(EngineCommand::UpdateTorrentProperties {
+                                            info_hash: t.info_hash,
+                                            properties: Box::new(props),
+                                        });
+                                    ui.close_menu();
+                                }
+                                let mut use_pex = t.properties.enable_pex;
+                                if ui.checkbox(&mut use_pex, "Use Peer Exchange").changed() {
+                                    let mut props = t.properties.clone();
+                                    props.enable_pex = use_pex;
+                                    *tracker_action =
+                                        Some(EngineCommand::UpdateTorrentProperties {
+                                            info_hash: t.info_hash,
+                                            properties: Box::new(props),
+                                        });
+                                    ui.close_menu();
+                                }
+                            });
                         });
-                    });
-                }
-            });
+                    }
+                });
+        });
     });
+
+    if let Some(col) = clicked_sort {
+        toggle_sort(sort_col, sort_asc, col, col.default_asc());
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_peers_tab(
     ui: &mut egui::Ui,
     selected: Option<&TorrentSnapshot>,
     selected_peer_addr: &mut Option<String>,
+    sort_col: &mut PeerSortColumn,
+    sort_asc: &mut bool,
     peer_action: &mut Option<EngineCommand>,
     copy_peer: &mut Option<String>,
+    dark: bool,
 ) {
     let Some(t) = selected else {
         ui.label("Select a torrent to view connected peers.");
@@ -2829,74 +3327,148 @@ fn render_peers_tab(
         return;
     }
 
-    TableBuilder::new(ui)
-        .striped(true)
-        .resizable(true)
-        .cell_layout(Layout::left_to_right(Align::Center))
-        .sense(Sense::click())
-        .column(Column::initial(145.0).at_least(100.0))
-        .column(Column::initial(54.0).at_least(40.0))
-        .column(Column::initial(160.0).at_least(100.0))
-        .column(Column::initial(56.0).at_least(44.0))
-        .column(Column::initial(86.0).at_least(65.0))
-        .column(Column::initial(86.0).at_least(65.0))
-        .header(20.0, |mut header| {
-            for title in ["IP", "Country", "Client", "%", "Down Speed", "Up Speed"] {
-                header.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new(title).strong()).selectable(false));
-                });
-            }
-        })
-        .body(|mut body| {
-            for p in &t.peers {
-                let is_sel = selected_peer_addr.as_deref() == Some(p.addr.as_str());
-                body.row(20.0, |mut row| {
-                    row.set_selected(is_sel);
-                    row.col(|ui| {
-                        cell_label(ui, &p.addr);
-                    });
-                    row.col(|ui| {
-                        let full_name = flags::country_name(&p.country);
-                        flags::inline_flag(ui, &p.country).on_hover_text(full_name);
-                    });
-                    row.col(|ui| {
-                        ui.add(egui::Label::new(&p.client).selectable(false).truncate());
-                    });
-                    row.col(|ui| {
-                        cell_label(ui, &format!("{:.1}%", p.progress * 100.0));
-                    });
-                    row.col(|ui| {
-                        cell_label(ui, &format_speed_or_empty(p.download_rate_bps));
-                    });
-                    row.col(|ui| {
-                        cell_label(ui, &format_speed_or_empty(p.upload_rate_bps));
-                    });
+    let mut peers: Vec<&PeerSnapshot> = t.peers.iter().collect();
+    sort_peers(&mut peers, *sort_col, *sort_asc);
+    let mut clicked_sort: Option<PeerSortColumn> = None;
 
-                    let resp = row.response();
-                    if resp.clicked() || resp.secondary_clicked() {
-                        *selected_peer_addr = Some(p.addr.clone());
+    theme::table_surface_frame(dark).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.scope(|ui| {
+            theme::configure_table_visuals(ui, dark);
+            let table_clip_right = ui.clip_rect().right();
+            let peer_headers = [
+                (PeerSortColumn::Ip, "IP", false),
+                (PeerSortColumn::Country, "Country", false),
+                (PeerSortColumn::Client, "Client", false),
+                (PeerSortColumn::Progress, "%", true),
+                (PeerSortColumn::DownSpeed, "Down Speed", true),
+                (PeerSortColumn::UpSpeed, "Up Speed", true),
+            ];
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .vscroll(false)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .sense(Sense::click())
+                .column(Column::initial(155.0).at_least(105.0).clip(true))
+                .column(Column::initial(64.0).at_least(52.0).clip(true))
+                .column(Column::initial(165.0).at_least(100.0).clip(true))
+                .column(Column::initial(64.0).at_least(50.0).clip(true))
+                .column(Column::initial(104.0).at_least(86.0).clip(true))
+                .column(Column::initial(92.0).at_least(80.0).clip(true))
+                .header(22.0, |mut header| {
+                    for (idx, (col, title, right_align)) in peer_headers.iter().enumerate() {
+                        let col = *col;
+                        let title = *title;
+                        let right_align = *right_align;
+                        header.col(|ui| {
+                            if render_sortable_header_cell(
+                                ui,
+                                title,
+                                right_align,
+                                *sort_col == col,
+                                *sort_asc,
+                            ) {
+                                clicked_sort = Some(col);
+                            }
+                            paint_header_cell_bottom_border(
+                                ui,
+                                ui.max_rect(),
+                                idx + 1 == peer_headers.len(),
+                                table_clip_right,
+                                dark,
+                            );
+                        });
                     }
-                    resp.context_menu(|ui| {
-                        if ui.button("Disconnect Peer").clicked() {
-                            *peer_action = Some(EngineCommand::DisconnectPeer {
-                                info_hash: t.info_hash,
-                                addr: p.addr.clone(),
+                })
+                .body(|mut body| {
+                    for p in &peers {
+                        let is_sel = selected_peer_addr.as_deref() == Some(p.addr.as_str());
+                        body.row(24.0, |mut row| {
+                            let row_idx = row.index();
+                            let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
+                            row.set_selected(is_sel);
+                            row.col(|ui| {
+                                theme::table_cell_left(ui, &p.addr, is_sel);
                             });
-                            ui.close_menu();
-                        }
-                        if ui.button("Ignore / Ban IP").clicked() {
-                            *peer_action = Some(EngineCommand::BanPeerIp { ip: p.addr.clone() });
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Copy IP:Port").clicked() {
-                            *copy_peer = Some(p.addr.clone());
-                            ui.close_menu();
-                        }
-                    });
+                            row.col(|ui| {
+                                ui.add_space(theme::CELL_PAD_X);
+                                let full_name = flags::country_name(&p.country);
+                                flags::inline_flag(ui, &p.country).on_hover_text(full_name);
+                            });
+                            row.col(|ui| {
+                                theme::table_cell_left(ui, &p.client, is_sel);
+                            });
+                            row.col(|ui| {
+                                theme::table_cell_right(
+                                    ui,
+                                    &format!("{:.1}%", p.progress * 100.0),
+                                    is_sel,
+                                );
+                            });
+                            row.col(|ui| {
+                                theme::table_cell_right(
+                                    ui,
+                                    &format_speed_or_empty(p.download_rate_bps),
+                                    is_sel,
+                                );
+                            });
+                            row.col(|ui| {
+                                theme::table_cell_right(
+                                    ui,
+                                    &format_speed_or_empty(p.upload_rate_bps),
+                                    is_sel,
+                                );
+                                let row_clip = ui
+                                    .clip_rect()
+                                    .with_max_x(table_clip_right.max(ui.clip_rect().right()));
+                                tail_ctx = Some((
+                                    ui.painter().with_clip_rect(row_clip),
+                                    ui.spacing().item_spacing,
+                                ));
+                            });
+
+                            let resp = row.response();
+                            if let Some((tail_painter, item_spacing)) = tail_ctx {
+                                paint_row_tail_extension(
+                                    &tail_painter,
+                                    resp.rect,
+                                    item_spacing,
+                                    table_clip_right,
+                                    table_row_tail_fill(is_sel, resp.hovered(), row_idx, dark),
+                                );
+                            }
+                            if resp.clicked() || resp.secondary_clicked() {
+                                *selected_peer_addr = Some(p.addr.clone());
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Disconnect Peer").clicked() {
+                                    *peer_action = Some(EngineCommand::DisconnectPeer {
+                                        info_hash: t.info_hash,
+                                        addr: p.addr.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Ignore / Ban IP").clicked() {
+                                    *peer_action =
+                                        Some(EngineCommand::BanPeerIp { ip: p.addr.clone() });
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Copy IP:Port").clicked() {
+                                    *copy_peer = Some(p.addr.clone());
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    }
                 });
-            }
         });
+    });
+
+    if let Some(col) = clicked_sort {
+        toggle_sort(sort_col, sort_asc, col, col.default_asc());
+    }
 }
 
 fn render_pieces_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
@@ -2914,82 +3486,230 @@ fn render_pieces_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
     paint_pieces_bar(ui, t);
 }
 
-fn render_speed_tab(ui: &mut egui::Ui, history: &VecDeque<SpeedSample>) {
+const MIN_SPEED_Y_CEILING_BPS: f32 = 10.0 * 1024.0;
+
+fn speed_plot_y_ceiling(history: &VecDeque<SpeedSample>) -> f32 {
+    let peak_bps = history
+        .iter()
+        .map(|s| {
+            s.down_bps
+                .max(s.up_bps)
+                .max(s.down_incl_overhead_bps)
+                .max(s.up_incl_overhead_bps)
+        })
+        .max()
+        .unwrap_or(0) as f32;
+    peak_bps.max(MIN_SPEED_Y_CEILING_BPS)
+}
+
+fn table_row_tail_fill(is_selected: bool, is_hovered: bool, row_idx: usize, dark: bool) -> Color32 {
+    if is_selected {
+        theme::SELECTION_BG
+    } else if is_hovered {
+        theme::table_hover_bg(dark)
+    } else if row_idx.is_multiple_of(2) {
+        theme::table_row_odd(dark)
+    } else {
+        theme::table_row_even(dark)
+    }
+}
+
+fn paint_row_tail_extension(
+    tail_painter: &egui::Painter,
+    row_rect: Rect,
+    item_spacing: Vec2,
+    table_clip_right: f32,
+    fill: Color32,
+) {
+    let gapless_row = row_rect.expand2(0.5 * item_spacing).round_ui();
+    let full_row_rect = gapless_row.with_max_x(table_clip_right.max(gapless_row.right()));
+    if full_row_rect.max.x <= gapless_row.max.x {
+        return;
+    }
+    let tail_rect = Rect::from_min_max(
+        Pos2::new(gapless_row.max.x, full_row_rect.min.y),
+        full_row_rect.max,
+    );
+    tail_painter.rect_filled(tail_rect, CornerRadius::ZERO, fill);
+}
+
+fn paint_header_cell_bottom_border(
+    ui: &egui::Ui,
+    cell_rect: Rect,
+    is_last_col: bool,
+    table_clip_right: f32,
+    dark: bool,
+) {
+    let half_gap = 0.5 * ui.spacing().item_spacing.x;
+    let max_x = if is_last_col {
+        table_clip_right.max(cell_rect.right() + half_gap)
+    } else {
+        cell_rect.right() + half_gap
+    };
+    let extended = Rect::from_min_max(
+        Pos2::new(cell_rect.left() - half_gap, cell_rect.top()),
+        Pos2::new(max_x, cell_rect.bottom()),
+    );
+    let clip = ui
+        .clip_rect()
+        .with_max_x(table_clip_right.max(ui.clip_rect().right()));
+    ui.painter().with_clip_rect(clip).hline(
+        extended.x_range(),
+        extended.bottom(),
+        Stroke::new(1.0_f32, theme::table_divider_color(dark)),
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpeedGraphPalette {
+    bg: Color32,
+    border: Color32,
+    grid: Color32,
+    label_text: Color32,
+    down: Color32,
+    down_overhead: Color32,
+    up: Color32,
+    up_overhead: Color32,
+}
+
+/// Builds a [`SpeedSample`] whose `Download` / `Upload` payload series match
+/// the verified per-torrent rates shown in the torrent list, while
+/// `Download (incl. overhead)` / `Upload (incl. overhead)` include unverified
+/// socket bytes and wire protocol overhead.
+fn speed_sample_from_snapshot(snap: &EngineSnapshot) -> SpeedSample {
+    let down_bps: u64 = snap
+        .torrents
+        .iter()
+        .map(|t| t.download_rate_bps)
+        .fold(0u64, u64::saturating_add);
+    let up_bps: u64 = snap
+        .torrents
+        .iter()
+        .map(|t| t.upload_rate_bps)
+        .fold(0u64, u64::saturating_add);
+    let down_incl_overhead_bps = snap
+        .payload_down_rate_bps
+        .max(down_bps)
+        .saturating_add(snap.overhead_down_rate_bps);
+    let up_incl_overhead_bps = snap
+        .payload_up_rate_bps
+        .max(up_bps)
+        .saturating_add(snap.overhead_up_rate_bps);
+    SpeedSample {
+        down_bps,
+        up_bps,
+        down_incl_overhead_bps,
+        up_incl_overhead_bps,
+    }
+}
+
+fn speed_graph_palette(dark: bool) -> SpeedGraphPalette {
+    if dark {
+        SpeedGraphPalette {
+            bg: Color32::from_rgb(24, 28, 34),
+            border: Color32::from_gray(90),
+            grid: Color32::from_gray(55),
+            label_text: Color32::from_gray(200),
+            down: Color32::from_rgb(76, 175, 80),
+            down_overhead: Color32::from_rgba_unmultiplied(76, 175, 80, 110),
+            up: Color32::from_rgb(239, 83, 80),
+            up_overhead: Color32::from_rgba_unmultiplied(239, 83, 80, 110),
+        }
+    } else {
+        SpeedGraphPalette {
+            bg: Color32::from_rgb(248, 250, 252),
+            border: Color32::from_rgb(226, 232, 240),
+            grid: Color32::from_rgb(235, 239, 245),
+            label_text: Color32::from_rgb(71, 85, 105),
+            down: Color32::from_rgb(46, 154, 64),
+            down_overhead: Color32::from_rgba_unmultiplied(46, 154, 64, 130),
+            up: Color32::from_rgb(220, 68, 65),
+            up_overhead: Color32::from_rgba_unmultiplied(220, 68, 65, 130),
+        }
+    }
+}
+
+fn render_speed_tab(ui: &mut egui::Ui, history: &VecDeque<SpeedSample>, dark: bool) {
     let desired = Vec2::new(ui.available_width().max(200.0), 130.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
+    let palette = speed_graph_palette(dark);
 
-    painter.rect_filled(rect, 2.0, Color32::from_rgb(24, 28, 34));
+    painter.rect_filled(rect, 3.0, palette.bg);
     painter.rect_stroke(
         rect,
-        2.0,
-        Stroke::new(1.0_f32, Color32::from_gray(90)),
+        3.0,
+        Stroke::new(1.0_f32, palette.border),
         StrokeKind::Inside,
     );
 
-    let max_bps = history
-        .iter()
-        .map(|s| s.down_bps.max(s.up_bps))
-        .max()
-        .unwrap_or(0)
-        .max(1024);
+    let y_ceiling = speed_plot_y_ceiling(history);
+    let grid_width = if dark { 0.5_f32 } else { 1.0_f32 };
 
     for i in 1..4 {
         let y = rect.min.y + rect.height() * (i as f32 / 4.0);
         painter.line_segment(
-            [Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)],
-            Stroke::new(0.5_f32, Color32::from_gray(55)),
+            [
+                Pos2::new(rect.min.x + 1.0, y),
+                Pos2::new(rect.max.x - 1.0, y),
+            ],
+            Stroke::new(grid_width, palette.grid),
         );
     }
 
     if history.len() >= 2 {
         let step_x = rect.width() / (SPEED_HISTORY_CAPACITY.saturating_sub(1).max(1)) as f32;
         let offset = SPEED_HISTORY_CAPACITY.saturating_sub(history.len());
-
-        let down_pts: Vec<Pos2> = history
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let x = rect.min.x + (offset + i) as f32 * step_x;
-                let norm = (s.down_bps as f32 / max_bps as f32).clamp(0.0, 1.0);
-                let y = rect.max.y - norm * (rect.height() - 12.0) - 4.0;
-                Pos2::new(x, y)
-            })
-            .collect();
-        let up_pts: Vec<Pos2> = history
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let x = rect.min.x + (offset + i) as f32 * step_x;
-                let norm = (s.up_bps as f32 / max_bps as f32).clamp(0.0, 1.0);
-                let y = rect.max.y - norm * (rect.height() - 12.0) - 4.0;
-                Pos2::new(x, y)
-            })
-            .collect();
+        let plot_series = |extract: fn(&SpeedSample) -> u64| -> Vec<Pos2> {
+            history
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let x = rect.min.x + (offset + i) as f32 * step_x;
+                    let norm = (extract(s) as f32 / y_ceiling).clamp(0.0, 1.0);
+                    let y = rect.max.y - norm * (rect.height() - 12.0) - 4.0;
+                    Pos2::new(x, y)
+                })
+                .collect()
+        };
 
         painter.add(egui::Shape::line(
-            down_pts,
-            Stroke::new(1.8_f32, Color32::from_rgb(76, 175, 80)),
+            plot_series(|s| s.down_incl_overhead_bps),
+            Stroke::new(1.2_f32, palette.down_overhead),
         ));
         painter.add(egui::Shape::line(
-            up_pts,
-            Stroke::new(1.5_f32, Color32::from_rgb(239, 83, 80)),
+            plot_series(|s| s.up_incl_overhead_bps),
+            Stroke::new(1.2_f32, palette.up_overhead),
+        ));
+        painter.add(egui::Shape::line(
+            plot_series(|s| s.down_bps),
+            Stroke::new(1.8_f32, palette.down),
+        ));
+        painter.add(egui::Shape::line(
+            plot_series(|s| s.up_bps),
+            Stroke::new(1.5_f32, palette.up),
         ));
     }
 
     painter.text(
         Pos2::new(rect.min.x + 6.0, rect.min.y + 4.0),
         egui::Align2::LEFT_TOP,
-        format!("Peak: {}", format_speed(max_bps)),
+        format!("Peak: {}", format_speed(y_ceiling.round() as u64)),
         egui::FontId::proportional(11.0),
-        Color32::from_gray(200),
+        palette.label_text,
     );
     ui.horizontal(|ui| {
-        icons::inline_icon(ui, Icon::Stop, 10.0, Some(Color32::from_rgb(76, 175, 80)));
+        icons::inline_icon(ui, Icon::Stop, 10.0, Some(palette.down));
         ui.label("Download");
         ui.add_space(8.0);
-        icons::inline_icon(ui, Icon::Stop, 10.0, Some(Color32::from_rgb(239, 83, 80)));
+        icons::inline_icon(ui, Icon::Stop, 10.0, Some(palette.down_overhead));
+        ui.label("Download (incl. overhead)");
+        ui.add_space(8.0);
+        icons::inline_icon(ui, Icon::Stop, 10.0, Some(palette.up));
         ui.label("Upload");
+        ui.add_space(8.0);
+        icons::inline_icon(ui, Icon::Stop, 10.0, Some(palette.up_overhead));
+        ui.label("Upload (incl. overhead)");
     });
 }
 
@@ -3084,7 +3804,23 @@ fn format_event(ev: &EngineEvent) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::matches_search_query;
+    use std::collections::VecDeque;
+
+    use bt_core::{
+        Bitfield, EngineSnapshot, InfoHash, PeerSnapshot, TorrentPriority, TorrentProperties,
+        TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+    };
+
+    use egui::Color32;
+
+    use crate::theme;
+
+    use super::{
+        downloading_pill_colors, format_swarm_count, matches_search_query, sort_peers,
+        sort_trackers, speed_graph_palette, speed_plot_y_ceiling, speed_sample_from_snapshot,
+        table_row_tail_fill, toggle_sort, torrent_peer_counts, torrent_seed_counts, PeerSortColumn,
+        SpeedSample, TrackerSortColumn, MIN_SPEED_Y_CEILING_BPS,
+    };
 
     #[test]
     fn search_filter_matches_name_and_label_case_insensitively() {
@@ -3115,5 +3851,403 @@ mod tests {
             "fedora"
         ));
         assert!(!matches_search_query("Ubuntu-24.04.iso", None, "linux"));
+    }
+
+    #[test]
+    fn speed_plot_enforces_ten_kib_minimum_y_ceiling() {
+        let mut history = VecDeque::new();
+        assert_eq!(speed_plot_y_ceiling(&history), MIN_SPEED_Y_CEILING_BPS);
+
+        // Idle keep-alive/handshake burst under 2 kB/s stays floored at 10 KiB/s
+        // so it renders near the bottom baseline (< 20% height).
+        history.push_back(SpeedSample {
+            down_bps: 0,
+            up_bps: 0,
+            down_incl_overhead_bps: 1_500,
+            up_incl_overhead_bps: 800,
+        });
+        assert_eq!(speed_plot_y_ceiling(&history), 10.0 * 1024.0);
+
+        // Active transfer above 10 KiB/s expands the Y-axis ceiling to the peak rate.
+        history.push_back(SpeedSample {
+            down_bps: 256 * 1024,
+            up_bps: 12 * 1024,
+            down_incl_overhead_bps: 260 * 1024,
+            up_incl_overhead_bps: 14 * 1024,
+        });
+        assert_eq!(speed_plot_y_ceiling(&history), (260 * 1024) as f32);
+    }
+
+    #[test]
+    fn formats_connected_and_swarm_counts_for_seeds_and_peers() {
+        let mut snap = TorrentSnapshot {
+            info_hash: InfoHash::new([0xAA; 20]),
+            name: "sample.iso".to_owned(),
+            status: TorrentStatus::Downloading,
+            priority: TorrentPriority::Normal,
+            label: None,
+            total_bytes: 1024,
+            downloaded_bytes: 256,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            connected_peers: 6,
+            seeds: 10,
+            progress: 0.25,
+            save_dir: std::path::PathBuf::from("/tmp"),
+            save_path: std::path::PathBuf::from("/tmp/sample.iso"),
+            piece_length: 1024,
+            num_pieces: 1,
+            completed_pieces: 0,
+            pieces: Bitfield::new(1),
+            elapsed_secs: 10,
+            trackers: vec![TrackerSnapshot {
+                tier: 0,
+                url: "http://tracker.example/announce".to_owned(),
+                status: "working".to_owned(),
+                update_in_secs: 60,
+                seeds: 10,
+                peers: 112,
+                downloaded: 50,
+                announcing: false,
+                is_error: false,
+            }],
+            peers: (0..6)
+                .map(|i| PeerSnapshot {
+                    addr: format!("198.51.100.{}:6881", i + 1),
+                    country: "US".to_owned(),
+                    client: "PeerCraft".to_owned(),
+                    progress: 1.0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                })
+                .collect(),
+            files: Vec::new(),
+            properties: TorrentProperties::default(),
+            sequential_download: false,
+            queue_position: 1,
+        };
+
+        let (cs, ss) = torrent_seed_counts(&snap);
+        let (cp, sp) = torrent_peer_counts(&snap);
+        assert_eq!(format_swarm_count(cs, ss), "6 (10)");
+        assert_eq!(format_swarm_count(cp, sp), "0 (112)");
+
+        // Fallback cleanly when swarm counts are 0.
+        snap.seeds = 0;
+        snap.trackers.clear();
+        let (cs2, ss2) = torrent_seed_counts(&snap);
+        let (cp2, sp2) = torrent_peer_counts(&snap);
+        assert_eq!(format_swarm_count(cs2, ss2), "6");
+        assert_eq!(format_swarm_count(cp2, sp2), "0");
+    }
+
+    #[test]
+    fn speed_graph_uses_light_canvas_palette_in_light_mode() {
+        let light = speed_graph_palette(false);
+        assert_eq!(light.bg, Color32::from_rgb(248, 250, 252));
+        assert_eq!(light.border, Color32::from_rgb(226, 232, 240));
+        assert_eq!(light.grid, Color32::from_rgb(235, 239, 245));
+        assert_eq!(light.label_text, Color32::from_rgb(71, 85, 105));
+
+        let dark = speed_graph_palette(true);
+        assert_eq!(dark.bg, Color32::from_rgb(24, 28, 34));
+    }
+
+    #[test]
+    fn table_row_tail_fill_prioritizes_selection_hover_and_zebra_striping() {
+        assert_eq!(
+            table_row_tail_fill(true, false, 1, false),
+            theme::SELECTION_BG
+        );
+        assert_eq!(
+            table_row_tail_fill(true, true, 0, false),
+            theme::SELECTION_BG
+        );
+        assert_eq!(
+            table_row_tail_fill(false, true, 1, false),
+            theme::table_hover_bg(false)
+        );
+        assert_eq!(
+            table_row_tail_fill(false, false, 0, false),
+            theme::table_row_odd(false)
+        );
+        assert_eq!(
+            table_row_tail_fill(false, false, 1, false),
+            theme::table_row_even(false)
+        );
+        assert_eq!(
+            table_row_tail_fill(false, false, 0, true),
+            theme::table_row_odd(true)
+        );
+        assert_eq!(
+            table_row_tail_fill(false, false, 1, true),
+            theme::table_row_even(true)
+        );
+    }
+
+    #[test]
+    fn downloading_pill_uses_dark_slate_track_and_white_text_in_dark_mode() {
+        let (dark_track, dark_text) = downloading_pill_colors(true);
+        assert_eq!(dark_track, Color32::from_rgb(43, 50, 60));
+        assert_eq!(dark_text, Color32::WHITE);
+
+        let (light_track, light_text) = downloading_pill_colors(false);
+        assert_eq!(light_track, theme::STATUS_DOWNLOAD_TRACK);
+        assert_eq!(light_text, theme::STATUS_DOWNLOAD_TEXT_DARK);
+    }
+
+    #[test]
+    fn trackers_sort_orders_all_columns_and_defaults_numeric_descending() {
+        let trackers = [
+            TrackerSnapshot {
+                tier: 0,
+                url: "udp://beta.example:6969".to_owned(),
+                status: "working".to_owned(),
+                update_in_secs: 120,
+                seeds: 5,
+                peers: 40,
+                downloaded: 200,
+                announcing: false,
+                is_error: false,
+            },
+            TrackerSnapshot {
+                tier: 1,
+                url: "http://alpha.example/announce".to_owned(),
+                status: "error: timeout".to_owned(),
+                update_in_secs: 30,
+                seeds: 25,
+                peers: 10,
+                downloaded: 50,
+                announcing: false,
+                is_error: true,
+            },
+            TrackerSnapshot {
+                tier: 2,
+                url: "udp://gamma.example:6969".to_owned(),
+                status: "announcing".to_owned(),
+                update_in_secs: 300,
+                seeds: 12,
+                peers: 80,
+                downloaded: 500,
+                announcing: true,
+                is_error: false,
+            },
+        ];
+
+        let mut col = TrackerSortColumn::Name;
+        let mut asc = true;
+
+        // Clicking a numeric column defaults to descending.
+        toggle_sort(
+            &mut col,
+            &mut asc,
+            TrackerSortColumn::Seeds,
+            TrackerSortColumn::Seeds.default_asc(),
+        );
+        assert_eq!(col, TrackerSortColumn::Seeds);
+        assert!(!asc);
+        let mut refs: Vec<&TrackerSnapshot> = trackers.iter().collect();
+        sort_trackers(&mut refs, col, asc);
+        assert_eq!(
+            refs.iter().map(|t| t.seeds).collect::<Vec<_>>(),
+            vec![25, 12, 5]
+        );
+
+        // Clicking the same active column toggles to ascending.
+        toggle_sort(
+            &mut col,
+            &mut asc,
+            TrackerSortColumn::Seeds,
+            TrackerSortColumn::Seeds.default_asc(),
+        );
+        assert!(asc);
+        sort_trackers(&mut refs, col, asc);
+        assert_eq!(
+            refs.iter().map(|t| t.seeds).collect::<Vec<_>>(),
+            vec![5, 12, 25]
+        );
+
+        // Text columns default to ascending.
+        toggle_sort(
+            &mut col,
+            &mut asc,
+            TrackerSortColumn::Status,
+            TrackerSortColumn::Status.default_asc(),
+        );
+        assert!(asc);
+        sort_trackers(&mut refs, col, asc);
+        assert_eq!(
+            refs.iter().map(|t| t.status.as_str()).collect::<Vec<_>>(),
+            vec!["announcing", "error: timeout", "working"]
+        );
+
+        // Verify remaining numeric columns sort properly in descending order.
+        sort_trackers(&mut refs, TrackerSortColumn::UpdateIn, false);
+        assert_eq!(
+            refs.iter().map(|t| t.update_in_secs).collect::<Vec<_>>(),
+            vec![300, 120, 30]
+        );
+        sort_trackers(&mut refs, TrackerSortColumn::Peers, false);
+        assert_eq!(
+            refs.iter().map(|t| t.peers).collect::<Vec<_>>(),
+            vec![80, 40, 10]
+        );
+        sort_trackers(&mut refs, TrackerSortColumn::Downloaded, false);
+        assert_eq!(
+            refs.iter().map(|t| t.downloaded).collect::<Vec<_>>(),
+            vec![500, 200, 50]
+        );
+    }
+
+    #[test]
+    fn peers_sort_orders_all_columns_and_defaults_numeric_descending() {
+        let peers = [
+            PeerSnapshot {
+                addr: "198.51.100.10:6881".to_owned(),
+                country: "US".to_owned(),
+                client: "qBittorrent 4.6".to_owned(),
+                progress: 0.45,
+                download_rate_bps: 120_000,
+                upload_rate_bps: 5_000,
+            },
+            PeerSnapshot {
+                addr: "198.51.100.2:51413".to_owned(),
+                country: "DE".to_owned(),
+                client: "Transmission 4.0".to_owned(),
+                progress: 1.0,
+                download_rate_bps: 0,
+                upload_rate_bps: 64_000,
+            },
+            PeerSnapshot {
+                addr: "10.0.0.5:6881".to_owned(),
+                country: "FR".to_owned(),
+                client: "Deluge 2.1".to_owned(),
+                progress: 0.10,
+                download_rate_bps: 512_000,
+                upload_rate_bps: 12_000,
+            },
+        ];
+
+        let mut col = PeerSortColumn::Ip;
+        let mut asc = true;
+        let mut refs: Vec<&PeerSnapshot> = peers.iter().collect();
+
+        // Numeric IP ordering puts 10.0.0.5 < 198.51.100.2 < 198.51.100.10.
+        sort_peers(&mut refs, col, asc);
+        assert_eq!(
+            refs.iter().map(|p| p.addr.as_str()).collect::<Vec<_>>(),
+            vec!["10.0.0.5:6881", "198.51.100.2:51413", "198.51.100.10:6881"]
+        );
+
+        // Clicking DownSpeed defaults to descending.
+        toggle_sort(
+            &mut col,
+            &mut asc,
+            PeerSortColumn::DownSpeed,
+            PeerSortColumn::DownSpeed.default_asc(),
+        );
+        assert_eq!(col, PeerSortColumn::DownSpeed);
+        assert!(!asc);
+        sort_peers(&mut refs, col, asc);
+        assert_eq!(
+            refs.iter().map(|p| p.download_rate_bps).collect::<Vec<_>>(),
+            vec![512_000, 120_000, 0]
+        );
+
+        // Country / Client default to ascending.
+        toggle_sort(
+            &mut col,
+            &mut asc,
+            PeerSortColumn::Country,
+            PeerSortColumn::Country.default_asc(),
+        );
+        assert!(asc);
+        sort_peers(&mut refs, col, asc);
+        assert_eq!(
+            refs.iter().map(|p| p.country.as_str()).collect::<Vec<_>>(),
+            vec!["DE", "FR", "US"]
+        );
+
+        sort_peers(&mut refs, PeerSortColumn::Client, true);
+        assert_eq!(
+            refs.iter().map(|p| p.client.as_str()).collect::<Vec<_>>(),
+            vec!["Deluge 2.1", "qBittorrent 4.6", "Transmission 4.0"]
+        );
+        sort_peers(&mut refs, PeerSortColumn::Progress, false);
+        assert_eq!(
+            refs.iter().map(|p| p.progress).collect::<Vec<_>>(),
+            vec![1.0, 0.45, 0.10]
+        );
+        sort_peers(&mut refs, PeerSortColumn::UpSpeed, false);
+        assert_eq!(
+            refs.iter().map(|p| p.upload_rate_bps).collect::<Vec<_>>(),
+            vec![64_000, 12_000, 5_000]
+        );
+    }
+
+    #[test]
+    fn speed_sample_aligns_payload_with_verified_torrent_rates_and_isolates_overhead() {
+        let idle_torrent = TorrentSnapshot {
+            info_hash: InfoHash::new([0x11; 20]),
+            name: "sample.iso".to_owned(),
+            status: TorrentStatus::Downloading,
+            priority: TorrentPriority::Normal,
+            label: None,
+            total_bytes: 1024,
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            connected_peers: 2,
+            seeds: 1,
+            progress: 0.0,
+            save_dir: std::path::PathBuf::from("/tmp"),
+            save_path: std::path::PathBuf::from("/tmp/sample.iso"),
+            piece_length: 1024,
+            num_pieces: 1,
+            completed_pieces: 0,
+            pieces: Bitfield::new(1),
+            elapsed_secs: 5,
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: Vec::new(),
+            properties: TorrentProperties::default(),
+            sequential_download: false,
+            queue_position: 1,
+        };
+
+        // Unverified / rejected socket traffic shows up only on overhead, never on payload Download.
+        let snap = EngineSnapshot {
+            torrents: vec![idle_torrent.clone()],
+            payload_down_rate_bps: 0,
+            payload_up_rate_bps: 0,
+            overhead_down_rate_bps: 480_000,
+            overhead_up_rate_bps: 2_400,
+            ..EngineSnapshot::default()
+        };
+        let sample = speed_sample_from_snapshot(&snap);
+        assert_eq!(sample.down_bps, 0);
+        assert_eq!(sample.up_bps, 0);
+        assert_eq!(sample.down_incl_overhead_bps, 480_000);
+        assert_eq!(sample.up_incl_overhead_bps, 2_400);
+
+        // Verified download rate appears on both payload Download and incl. overhead.
+        let mut active = idle_torrent;
+        active.download_rate_bps = 1_500_000;
+        active.upload_rate_bps = 80_000;
+        let snap_active = EngineSnapshot {
+            torrents: vec![active],
+            payload_down_rate_bps: 1_500_000,
+            payload_up_rate_bps: 80_000,
+            overhead_down_rate_bps: 12_000,
+            overhead_up_rate_bps: 4_000,
+            ..EngineSnapshot::default()
+        };
+        let sample_active = speed_sample_from_snapshot(&snap_active);
+        assert_eq!(sample_active.down_bps, 1_500_000);
+        assert_eq!(sample_active.up_bps, 80_000);
+        assert_eq!(sample_active.down_incl_overhead_bps, 1_512_000);
+        assert_eq!(sample_active.up_incl_overhead_bps, 84_000);
     }
 }

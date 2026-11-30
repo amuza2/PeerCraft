@@ -2,14 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
     bencode, BencodeValue, EngineSettings, FilePriority, TorrentPriority, TorrentStatus,
 };
 
-/// Full persisted session state in `session.bencode` (torrents + warm DHT seed nodes + dead tracker backoff).
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Full persisted session state in `session.bencode` (torrents + warm DHT seed nodes + dead tracker / bad peer backoff).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionState {
     pub torrents: Vec<SavedTorrent>,
@@ -17,6 +24,8 @@ pub struct SessionState {
     pub dht_nodes: Vec<SocketAddr>,
     /// Persisted `(tracker_url, backoff_until_unix_secs)` entries so dead/NXDOMAIN hosts are skipped on restart.
     pub dead_trackers: Vec<(String, u64)>,
+    /// Persisted `(peer_ip, strike_count, cooldown_until_unix_secs)` entries so repeat corrupt peers stay in exponential backoff across restarts.
+    pub bad_peer_cooldowns: Vec<(IpAddr, u32, u64)>,
 }
 
 /// One persisted torrent entry in `session.bencode`.
@@ -95,16 +104,18 @@ pub fn save_session(path: &Path, entries: &[SavedTorrent]) -> Result<(), std::io
             torrents: entries.to_vec(),
             dht_nodes: Vec::new(),
             dead_trackers: Vec::new(),
+            bad_peer_cooldowns: Vec::new(),
         },
     )
 }
 
-/// Persists both torrents and warm DHT node addresses atomically to `path`.
+/// Persists torrents, warm DHT node addresses, dead tracker backoffs, and active bad-peer cooldowns atomically to `path`.
 pub fn save_session_state(path: &Path, state: &SessionState) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
+    let now_secs = now_unix_secs();
     let list = encode_torrents(&state.torrents);
     let mut root = BTreeMap::new();
     root.insert(b"torrents".to_vec(), BencodeValue::List(list));
@@ -129,6 +140,24 @@ pub fn save_session_state(path: &Path, state: &SessionState) -> Result<(), std::
             })
             .collect();
         root.insert(b"dead_trackers".to_vec(), BencodeValue::List(dead));
+    }
+    let active_bad_peers: Vec<BencodeValue> = state
+        .bad_peer_cooldowns
+        .iter()
+        .filter(|(_, strikes, until)| *strikes > 0 && *until > now_secs)
+        .map(|(ip, strikes, until)| {
+            BencodeValue::List(vec![
+                BencodeValue::Bytes(ip.to_string().into_bytes()),
+                BencodeValue::Int(i64::from(*strikes)),
+                BencodeValue::Int(*until as i64),
+            ])
+        })
+        .collect();
+    if !active_bad_peers.is_empty() {
+        root.insert(
+            b"bad_peer_cooldowns".to_vec(),
+            BencodeValue::List(active_bad_peers),
+        );
     }
 
     let encoded = BencodeValue::Dict(root).encode();
@@ -241,8 +270,8 @@ pub fn load_session(path: &Path) -> Vec<SavedTorrent> {
     load_session_state(path).torrents
 }
 
-/// Loads full session state (torrents + warm DHT nodes) from `path`.
-/// Backwards-compatible with legacy list-only `session.bencode` files (defaults `dht_nodes` to empty).
+/// Loads full session state (torrents + warm DHT nodes + active backoffs) from `path`.
+/// Backwards-compatible with legacy list-only and older dict `session.bencode` files.
 pub fn load_session_state(path: &Path) -> SessionState {
     let Ok(bytes) = fs::read(path) else {
         return SessionState::default();
@@ -254,6 +283,7 @@ pub fn load_session_state(path: &Path) -> SessionState {
     let (items, dht_nodes) = if let Some(list) = val.as_list() {
         (list, Vec::new())
     } else if let Some(root) = val.as_dict() {
+        let now_secs = now_unix_secs();
         let list = root
             .get(b"torrents".as_slice())
             .and_then(BencodeValue::as_list)
@@ -284,10 +314,34 @@ pub fn load_session_state(path: &Path) -> SessionState {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let bad_peer_cooldowns = root
+            .get(b"bad_peer_cooldowns".as_slice())
+            .and_then(BencodeValue::as_list)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|entry| {
+                        let items = entry.as_list()?;
+                        let ip = items.first()?.as_str()?.parse::<IpAddr>().ok()?;
+                        let strikes_i64 = items.get(1)?.as_int()?;
+                        let until_i64 = items.get(2)?.as_int()?;
+                        if strikes_i64 <= 0 || until_i64 <= 0 {
+                            return None;
+                        }
+                        let strikes = u32::try_from(strikes_i64).ok()?;
+                        let until = until_i64 as u64;
+                        if until <= now_secs {
+                            return None;
+                        }
+                        Some((ip, strikes, until))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         return SessionState {
             torrents: decode_torrents(&list),
             dht_nodes: nodes,
             dead_trackers,
+            bad_peer_cooldowns,
         };
     } else {
         return SessionState::default();
@@ -297,6 +351,7 @@ pub fn load_session_state(path: &Path) -> SessionState {
         torrents: decode_torrents(items),
         dht_nodes,
         dead_trackers: Vec::new(),
+        bad_peer_cooldowns: Vec::new(),
     }
 }
 
@@ -520,24 +575,101 @@ mod tests {
             "1.2.3.4:6881".parse().unwrap(),
             "5.6.7.8:51413".parse().unwrap(),
         ];
+        let future_until = now_unix_secs().saturating_add(3600);
         let state = SessionState {
             torrents: Vec::new(),
             dht_nodes: nodes.clone(),
-            dead_trackers: vec![("udp://dead.example:6969/announce".to_owned(), 2_000_000_000)],
+            dead_trackers: vec![("udp://dead.example:6969/announce".to_owned(), future_until)],
+            bad_peer_cooldowns: vec![("198.51.100.7".parse().unwrap(), 2, future_until)],
         };
         save_session_state(&path, &state).unwrap();
         let loaded = load_session_state(&path);
         assert_eq!(loaded.dht_nodes, nodes);
         assert_eq!(loaded.dead_trackers, state.dead_trackers);
+        assert_eq!(loaded.bad_peer_cooldowns, state.bad_peer_cooldowns);
         assert!(loaded.torrents.is_empty());
 
-        // Legacy list-format session file without `dht_nodes` must load with empty `dht_nodes`.
+        // Legacy list-format session file without dict wrapper must load with empty tables.
         let legacy_bytes = BencodeValue::List(Vec::new()).encode();
         fs::write(&path, legacy_bytes).unwrap();
         let legacy = load_session_state(&path);
         assert!(legacy.dht_nodes.is_empty());
         assert!(legacy.dead_trackers.is_empty());
+        assert!(legacy.bad_peer_cooldowns.is_empty());
         assert!(legacy.torrents.is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_bad_peer_cooldowns_prunes_expired_on_save_and_load() {
+        let path = std::env::temp_dir().join(format!(
+            "peercraft-session-bad-peers-{}.bencode",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let now = now_unix_secs();
+        let active_ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let expired_ip: IpAddr = "203.0.113.11".parse().unwrap();
+        let active_until = now.saturating_add(1800);
+        let expired_until = now.saturating_sub(10);
+
+        let state = SessionState {
+            torrents: Vec::new(),
+            dht_nodes: Vec::new(),
+            dead_trackers: Vec::new(),
+            bad_peer_cooldowns: vec![(active_ip, 3, active_until), (expired_ip, 1, expired_until)],
+        };
+        save_session_state(&path, &state).unwrap();
+
+        // Expired entry must be pruned on save (not present in bencoded file).
+        let raw = fs::read(&path).unwrap();
+        let decoded = bencode::decode(&raw).unwrap();
+        let saved_list = decoded
+            .as_dict()
+            .and_then(|d| d.get(b"bad_peer_cooldowns".as_slice()))
+            .and_then(BencodeValue::as_list)
+            .expect("active bad peer saved");
+        assert_eq!(saved_list.len(), 1);
+
+        let loaded = load_session_state(&path);
+        assert_eq!(
+            loaded.bad_peer_cooldowns,
+            vec![(active_ip, 3, active_until)]
+        );
+
+        // Manually write a session file containing an expired entry and confirm load prunes it.
+        let mut root = BTreeMap::new();
+        root.insert(b"torrents".to_vec(), BencodeValue::List(Vec::new()));
+        root.insert(
+            b"bad_peer_cooldowns".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(expired_ip.to_string().into_bytes()),
+                    BencodeValue::Int(2),
+                    BencodeValue::Int(expired_until as i64),
+                ]),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(active_ip.to_string().into_bytes()),
+                    BencodeValue::Int(2),
+                    BencodeValue::Int(active_until as i64),
+                ]),
+            ]),
+        );
+        fs::write(&path, BencodeValue::Dict(root).encode()).unwrap();
+        let pruned_on_load = load_session_state(&path);
+        assert_eq!(
+            pruned_on_load.bad_peer_cooldowns,
+            vec![(active_ip, 2, active_until)]
+        );
+
+        // Older dict format without `bad_peer_cooldowns` key loads cleanly.
+        let mut legacy_dict = BTreeMap::new();
+        legacy_dict.insert(b"torrents".to_vec(), BencodeValue::List(Vec::new()));
+        fs::write(&path, BencodeValue::Dict(legacy_dict).encode()).unwrap();
+        let legacy = load_session_state(&path);
+        assert!(legacy.bad_peer_cooldowns.is_empty());
 
         let _ = fs::remove_file(&path);
     }

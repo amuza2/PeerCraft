@@ -3,10 +3,14 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bt_core::{EngineEvent, InfoHash, Metainfo, PeerId};
-use bt_net::{announce, fetch_metadata, AnnounceEvent, AnnounceRequest, DhtClient};
+use bt_net::{
+    announce_counted, fetch_metadata_counted, AnnounceEvent, AnnounceRequest, DhtClient,
+    WireCounters,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -59,6 +63,7 @@ pub(crate) fn spawn_metadata_fetcher(
     peer_id: PeerId,
     listen_port: u16,
     dht: Option<DhtClient>,
+    wire_counters: Arc<WireCounters>,
     outcome_tx: mpsc::Sender<MetadataOutcome>,
     event_tx: broadcast::Sender<EngineEvent>,
 ) -> JoinHandle<()> {
@@ -69,6 +74,7 @@ pub(crate) fn spawn_metadata_fetcher(
             peer_id,
             listen_port,
             dht,
+            wire_counters,
             true,
             &event_tx,
         )
@@ -88,12 +94,14 @@ pub(crate) fn spawn_metadata_fetcher(
 /// Announces to all magnet trackers concurrently (and queries BEP 5 DHT when active,
 /// including for trackerless magnets) and immediately dials discovered peers in parallel
 /// to download and verify the BEP 9 `info` dictionary (bounded for modal preview).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch(
     info_hash: InfoHash,
     trackers: &[String],
     peer_id: PeerId,
     listen_port: u16,
     dht: Option<DhtClient>,
+    wire_counters: Arc<WireCounters>,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Result<(Metainfo, Vec<u8>), String> {
     fetch_inner(
@@ -102,18 +110,21 @@ pub(crate) async fn fetch(
         peer_id,
         listen_port,
         dht,
+        wire_counters,
         false,
         event_tx,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_inner(
     info_hash: InfoHash,
     trackers: &[String],
     peer_id: PeerId,
     listen_port: u16,
     dht: Option<DhtClient>,
+    wire_counters: Arc<WireCounters>,
     persistent_dht_retry: bool,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Result<(Metainfo, Vec<u8>), String> {
@@ -137,13 +148,14 @@ async fn fetch_inner(
     for url in trackers {
         let url_owned = url.clone();
         let req_clone = req.clone();
+        let wire = Arc::clone(&wire_counters);
         log_event(
             event_tx,
             info_hash,
             format!("[tracker] announcing to {url_owned}"),
         );
         tracker_set.spawn(async move {
-            let res = announce(&url_owned, &req_clone).await;
+            let res = announce_counted(&url_owned, &req_clone, &wire).await;
             (url_owned, res)
         });
     }
@@ -203,7 +215,13 @@ async fn fetch_inner(
             let Some(addr) = pending_peers.pop_front() else {
                 break;
             };
-            peer_set.spawn(async move { (addr, fetch_metadata(addr, info_hash, peer_id).await) });
+            let wire = Arc::clone(&wire_counters);
+            peer_set.spawn(async move {
+                (
+                    addr,
+                    fetch_metadata_counted(addr, info_hash, peer_id, wire).await,
+                )
+            });
         }
 
         if tracker_set.is_empty() && peer_set.is_empty() && dht_done {

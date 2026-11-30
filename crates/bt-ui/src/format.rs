@@ -78,6 +78,16 @@ pub fn format_ratio(uploaded: u64, downloaded: u64) -> String {
     }
 }
 
+/// Formats a swarm count column (`Seeds` or `Peers`) as `connected (swarm)` when
+/// a non-zero swarm total is known, falling back to `connected` when `swarm == 0`.
+pub fn format_swarm_count(connected: usize, swarm: usize) -> String {
+    if swarm > 0 {
+        format!("{connected} ({swarm})")
+    } else {
+        connected.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +107,9 @@ mod tests {
         assert_eq!(format_duration(2283), "38m 3s");
         assert_eq!(format_eta(1000, 0), "∞");
         assert_eq!(format_ratio(500, 1000), "0.500");
+        assert_eq!(format_swarm_count(6, 10), "6 (10)");
+        assert_eq!(format_swarm_count(0, 112), "0 (112)");
+        assert_eq!(format_swarm_count(4, 0), "4");
+        assert_eq!(format_swarm_count(0, 0), "0");
     }
 }
