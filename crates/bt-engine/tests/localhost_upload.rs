@@ -277,8 +277,8 @@ async fn localhost_inbound_peer_receives_immediate_have_while_downloading_and_up
     .await
     .unwrap();
 
-    // Must receive Have(0) within 2 seconds (fails before fix because run_seeding_session blocks 10s on conn.recv()!).
-    let have_msg = timeout(Duration::from_secs(2), async {
+    // Must receive Have(0) well before the 10s recv stall (allows the 2.5s PreferUtp -> TCP fallback).
+    let have_msg = timeout(Duration::from_secs(5), async {
         loop {
             match leecher.recv().await.expect("leecher recv") {
                 PeerMessage::Extended { .. } => continue,

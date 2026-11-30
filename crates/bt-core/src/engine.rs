@@ -233,6 +233,7 @@ pub struct PeerSnapshot {
     pub addr: String,
     pub country: String,
     pub client: String,
+    pub transport: String,
     pub progress: f32,
     pub download_rate_bps: u64,
     pub upload_rate_bps: u64,

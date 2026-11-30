@@ -1,17 +1,84 @@
-//! Async TCP peer wire connection (BEP 3 handshake + framed messages).
+//! Async peer wire connection over TCP or BEP 29 uTP (BEP 3 handshake + framed messages).
 
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bt_core::{peer::HANDSHAKE_LEN, Handshake, InfoHash, PeerId, PeerMessage, PeerWireError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::utp::{UtpMux, UtpStream};
 use crate::WireCounters;
+
+/// Unified async byte stream abstracting TCP and BEP 29 uTP transports.
+pub enum PeerStream {
+    Tcp(TcpStream),
+    Utp(UtpStream),
+}
+
+impl PeerStream {
+    /// Returns the short transport identifier (`"TCP"` or `"uTP"`).
+    pub const fn transport_kind(&self) -> &'static str {
+        match self {
+            Self::Tcp(_) => "TCP",
+            Self::Utp(_) => "uTP",
+        }
+    }
+
+    /// Returns the remote peer's socket address.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(s) => s.peer_addr(),
+            Self::Utp(s) => Ok(s.peer_addr()),
+        }
+    }
+}
+
+impl AsyncRead for PeerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Utp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, data),
+            Self::Utp(s) => Pin::new(s).poll_write(cx, data),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Utp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Utp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 const MAX_FRAME_LEN: usize = 2 * 1024 * 1024; // 2 MiB safety cap
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -65,9 +132,9 @@ impl From<PeerWireError> for PeerConnError {
     }
 }
 
-/// An established BEP 3 TCP connection to a remote peer.
+/// An established BEP 3 peer wire connection running over TCP or BEP 29 uTP.
 pub struct PeerConnection {
-    stream: TcpStream,
+    stream: PeerStream,
     read_buf: Vec<u8>,
     remote_peer_id: PeerId,
     remote_supports_extensions: bool,
@@ -78,16 +145,43 @@ pub struct PeerConnection {
 }
 
 impl PeerConnection {
-    /// Connects to `addr` and performs the BEP 3 client-side handshake.
+    /// Connects over TCP to `addr` and performs the BEP 3 client-side handshake.
     pub async fn connect(
         addr: SocketAddr,
         info_hash: InfoHash,
         our_peer_id: PeerId,
     ) -> Result<Self, PeerConnError> {
-        let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| PeerConnError::Timeout)??;
+        Self::connect_stream(PeerStream::Tcp(stream), addr, info_hash, our_peer_id).await
+    }
 
+    /// Connects over BEP 29 uTP via `mux` and performs the BEP 3 client-side handshake.
+    pub async fn connect_utp(
+        mux: &UtpMux,
+        addr: SocketAddr,
+        info_hash: InfoHash,
+        our_peer_id: PeerId,
+        connect_timeout: Duration,
+    ) -> Result<Self, PeerConnError> {
+        let stream = mux.connect(addr, connect_timeout).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                PeerConnError::Timeout
+            } else {
+                PeerConnError::Io(e)
+            }
+        })?;
+        Self::connect_stream(PeerStream::Utp(stream), addr, info_hash, our_peer_id).await
+    }
+
+    /// Performs the BEP 3 client-side handshake over an already-established [`PeerStream`].
+    pub async fn connect_stream(
+        mut stream: PeerStream,
+        remote_addr: SocketAddr,
+        info_hash: InfoHash,
+        our_peer_id: PeerId,
+    ) -> Result<Self, PeerConnError> {
         let hs = Handshake::new(info_hash, our_peer_id);
         timeout(HANDSHAKE_TIMEOUT, async {
             stream.write_all(&hs.encode()).await?;
@@ -114,7 +208,7 @@ impl PeerConnection {
             read_buf: Vec::with_capacity(32 * 1024),
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
-            remote_addr: addr,
+            remote_addr,
             wire_counters: None,
             pending_overhead_rx: HANDSHAKE_LEN as u64,
             pending_overhead_tx: HANDSHAKE_LEN as u64,
@@ -123,7 +217,16 @@ impl PeerConnection {
 
     /// Accepts an inbound TCP stream and performs the BEP 3 server-side handshake.
     pub async fn accept(
-        mut stream: TcpStream,
+        stream: TcpStream,
+        expected_info_hash: InfoHash,
+        our_peer_id: PeerId,
+    ) -> Result<Self, PeerConnError> {
+        Self::accept_stream(PeerStream::Tcp(stream), expected_info_hash, our_peer_id).await
+    }
+
+    /// Accepts an inbound [`PeerStream`] (TCP or uTP) and performs the BEP 3 server-side handshake.
+    pub async fn accept_stream(
+        mut stream: PeerStream,
         expected_info_hash: InfoHash,
         our_peer_id: PeerId,
     ) -> Result<Self, PeerConnError> {
@@ -163,7 +266,19 @@ impl PeerConnection {
 
     /// Accepts an inbound TCP stream for any active torrent recognized by `has_torrent`.
     pub async fn accept_with_lookup<F>(
-        mut stream: TcpStream,
+        stream: TcpStream,
+        has_torrent: F,
+        our_peer_id: PeerId,
+    ) -> Result<(Self, InfoHash), PeerConnError>
+    where
+        F: FnOnce(InfoHash) -> bool,
+    {
+        Self::accept_stream_with_lookup(PeerStream::Tcp(stream), has_torrent, our_peer_id).await
+    }
+
+    /// Accepts an inbound [`PeerStream`] (TCP or uTP) for any active torrent recognized by `has_torrent`.
+    pub async fn accept_stream_with_lookup<F>(
+        mut stream: PeerStream,
         has_torrent: F,
         our_peer_id: PeerId,
     ) -> Result<(Self, InfoHash), PeerConnError>
@@ -210,6 +325,11 @@ impl PeerConnection {
 
     pub const fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
+    }
+
+    /// Returns the underlying transport name (`"TCP"` or `"uTP"`).
+    pub const fn transport_kind(&self) -> &'static str {
+        self.stream.transport_kind()
     }
 
     /// Returns `true` if the remote handshake advertised BEP 10 extension support.

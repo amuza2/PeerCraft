@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
     bencode, BencodeValue, EngineSettings, FilePriority, TorrentPriority, TorrentStatus,
+    TransportMode,
 };
 
 fn now_unix_secs() -> u64 {
@@ -26,6 +27,8 @@ pub struct SessionState {
     pub dead_trackers: Vec<(String, u64)>,
     /// Persisted `(peer_ip, strike_count, cooldown_until_unix_secs)` entries so repeat corrupt peers stay in exponential backoff across restarts.
     pub bad_peer_cooldowns: Vec<(IpAddr, u32, u64)>,
+    /// Optional persisted peer transport preference (`prefer_utp`, `prefer_tcp`, `tcp_only`, `utp_only`).
+    pub transport_mode: Option<TransportMode>,
 }
 
 /// One persisted torrent entry in `session.bencode`.
@@ -105,6 +108,7 @@ pub fn save_session(path: &Path, entries: &[SavedTorrent]) -> Result<(), std::io
             dht_nodes: Vec::new(),
             dead_trackers: Vec::new(),
             bad_peer_cooldowns: Vec::new(),
+            transport_mode: None,
         },
     )
 }
@@ -157,6 +161,12 @@ pub fn save_session_state(path: &Path, state: &SessionState) -> Result<(), std::
         root.insert(
             b"bad_peer_cooldowns".to_vec(),
             BencodeValue::List(active_bad_peers),
+        );
+    }
+    if let Some(mode) = state.transport_mode {
+        root.insert(
+            b"transport_mode".to_vec(),
+            BencodeValue::Bytes(mode.as_str().as_bytes().to_vec()),
         );
     }
 
@@ -337,11 +347,16 @@ pub fn load_session_state(path: &Path) -> SessionState {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let transport_mode = root
+            .get(b"transport_mode".as_slice())
+            .and_then(BencodeValue::as_str)
+            .map(TransportMode::from_str_lossy);
         return SessionState {
             torrents: decode_torrents(&list),
             dht_nodes: nodes,
             dead_trackers,
             bad_peer_cooldowns,
+            transport_mode,
         };
     } else {
         return SessionState::default();
@@ -352,6 +367,7 @@ pub fn load_session_state(path: &Path) -> SessionState {
         dht_nodes,
         dead_trackers: Vec::new(),
         bad_peer_cooldowns: Vec::new(),
+        transport_mode: None,
     }
 }
 
@@ -581,12 +597,14 @@ mod tests {
             dht_nodes: nodes.clone(),
             dead_trackers: vec![("udp://dead.example:6969/announce".to_owned(), future_until)],
             bad_peer_cooldowns: vec![("198.51.100.7".parse().unwrap(), 2, future_until)],
+            transport_mode: Some(TransportMode::PreferTcp),
         };
         save_session_state(&path, &state).unwrap();
         let loaded = load_session_state(&path);
         assert_eq!(loaded.dht_nodes, nodes);
         assert_eq!(loaded.dead_trackers, state.dead_trackers);
         assert_eq!(loaded.bad_peer_cooldowns, state.bad_peer_cooldowns);
+        assert_eq!(loaded.transport_mode, Some(TransportMode::PreferTcp));
         assert!(loaded.torrents.is_empty());
 
         // Legacy list-format session file without dict wrapper must load with empty tables.
@@ -596,6 +614,7 @@ mod tests {
         assert!(legacy.dht_nodes.is_empty());
         assert!(legacy.dead_trackers.is_empty());
         assert!(legacy.bad_peer_cooldowns.is_empty());
+        assert_eq!(legacy.transport_mode, None);
         assert!(legacy.torrents.is_empty());
 
         let _ = fs::remove_file(&path);
@@ -620,6 +639,7 @@ mod tests {
             dht_nodes: Vec::new(),
             dead_trackers: Vec::new(),
             bad_peer_cooldowns: vec![(active_ip, 3, active_until), (expired_ip, 1, expired_until)],
+            transport_mode: None,
         };
         save_session_state(&path, &state).unwrap();
 
@@ -670,6 +690,7 @@ mod tests {
         fs::write(&path, BencodeValue::Dict(legacy_dict).encode()).unwrap();
         let legacy = load_session_state(&path);
         assert!(legacy.bad_peer_cooldowns.is_empty());
+        assert_eq!(legacy.transport_mode, None);
 
         let _ = fs::remove_file(&path);
     }

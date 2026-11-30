@@ -28,11 +28,12 @@ use bt_core::{
     EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority, FileSnapshot, InfoHash,
     MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState, PiecePicker, SpeedWindow,
     TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
-    DEFAULT_BLOCK_SIZE,
+    TransportMode, DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
     announce, announce_counted, map_inbound_port, scrape_counted, AnnounceEvent, AnnounceRequest,
-    DhtClient, PeerConnError, PeerConnection, WireCounters,
+    DhtClient, LsdAnnouncement, LsdSocket, PeerConnError, PeerConnection, PeerStream, UtpMux,
+    UtpStream, WireCounters, LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_PORT,
 };
 use bt_storage::{FilePieceStore, PieceStore};
 use tokio::net::TcpListener;
@@ -78,6 +79,7 @@ const SESSION_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 const SPEED_WINDOW_MS: u64 = 3_000;
 const PIPELINE_DEPTH: usize = 24;
 const MAX_UPLOAD_BLOCK_LEN: usize = 128 * 1024;
+const UTP_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 type SharedRegistry = Arc<Mutex<HashMap<InfoHash, Arc<Mutex<SharedDownloadState>>>>>;
 type BannedIps = Arc<Mutex<HashSet<IpAddr>>>;
@@ -264,6 +266,8 @@ struct EngineResources {
     down_limiter: TokenBucketLimiter,
     up_limiter: TokenBucketLimiter,
     traffic: SharedTraffic,
+    lsd_announce_tx: mpsc::Sender<InfoHash>,
+    utp_mux: Option<UtpMux>,
 }
 
 /// RAII guard for engine-wide active peer connections (`max_global_connections`).
@@ -318,6 +322,7 @@ pub struct EngineHandle {
     snapshot_rx: watch::Receiver<EngineSnapshot>,
     event_tx: broadcast::Sender<EngineEvent>,
     listen_addr: Option<SocketAddr>,
+    utp_listen_addr: Option<SocketAddr>,
     peer_id: PeerId,
     dht: SharedDht,
     registry: SharedRegistry,
@@ -372,6 +377,11 @@ impl EngineHandle {
     /// Returns the bound TCP listener address for inbound seeding connections, if bound.
     pub const fn listen_addr(&self) -> Option<SocketAddr> {
         self.listen_addr
+    }
+
+    /// Returns the bound UDP listener address for BEP 29 uTP peer connections, if bound.
+    pub const fn utp_listen_addr(&self) -> Option<SocketAddr> {
+        self.utp_listen_addr
     }
 
     /// Replaces the engine's active BEP 5 DHT client (useful for custom bootstrap or tests).
@@ -503,6 +513,8 @@ struct SharedDownloadState {
     torrent_down_limiter: TokenBucketLimiter,
     torrent_up_limiter: TokenBucketLimiter,
     traffic: SharedTraffic,
+    lsd_announce_tx: mpsc::Sender<InfoHash>,
+    utp_mux: Option<UtpMux>,
     run_generation: u64,
     cancel_tx: watch::Sender<bool>,
 }
@@ -711,6 +723,39 @@ impl TorrentEngine {
             .as_ref()
             .map(|p| load_settings(p))
             .unwrap_or_default();
+        let traffic = Arc::new(EngineTraffic::new());
+        let (utp_mux, utp_accept_rx, utp_listen_addr) =
+            match std::net::UdpSocket::bind(("0.0.0.0", effective_port))
+                .or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", 0)))
+                .and_then(|std_udp| {
+                    std_udp.set_nonblocking(true)?;
+                    let udp = tokio::net::UdpSocket::from_std(std_udp)?;
+                    UtpMux::from_socket(Arc::new(udp), Some(traffic.wire()), None)
+                }) {
+                Ok((mux, accept_rx)) => {
+                    let bound = mux.local_addr();
+                    let _ = event_tx.send(EngineEvent::Log {
+                        info_hash: None,
+                        message: format!(
+                            "[{}] [utp] listening on {bound} (BEP 29 uTP)",
+                            magnet::timestamp_hms()
+                        ),
+                    });
+                    (Some(mux), Some(accept_rx), Some(bound))
+                }
+                Err(err) => {
+                    let _ = event_tx.send(EngineEvent::Log {
+                        info_hash: None,
+                        message: format!(
+                            "[{}] [utp] failed to bind UDP socket on port {effective_port}: {err}",
+                            magnet::timestamp_hms()
+                        ),
+                    });
+                    (None, None, None)
+                }
+            };
+
+        let (lsd_announce_tx, lsd_announce_rx) = mpsc::channel::<InfoHash>(128);
         let engine_res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
             tracker_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TRACKER_ANNOUNCES)),
@@ -722,7 +767,9 @@ impl TorrentEngine {
             up_limiter: TokenBucketLimiter::new(
                 initial_settings.max_upload_kbps.saturating_mul(1024),
             ),
-            traffic: Arc::new(EngineTraffic::new()),
+            traffic,
+            lsd_announce_tx,
+            utp_mux,
         };
         let shared_settings: SharedSettings = Arc::new(Mutex::new(initial_settings));
 
@@ -762,6 +809,41 @@ impl TorrentEngine {
             }
         }
 
+        // Spawn incoming BEP 29 uTP listener alongside TCP
+        let utp_accept_task = utp_accept_rx.map(|accept_rx| {
+            let reg_in = Arc::clone(&registry);
+            let banned_in = Arc::clone(&banned_ips);
+            let settings_in = Arc::clone(&shared_settings);
+            let global_conns_in = Arc::clone(&engine_res.global_conns);
+            let traffic_in = Arc::clone(&engine_res.traffic);
+            let internal_in = internal_tx.clone();
+            let event_in = event_tx.clone();
+            tokio::spawn(async move {
+                run_inbound_utp_listener(
+                    accept_rx,
+                    peer_id,
+                    reg_in,
+                    banned_in,
+                    settings_in,
+                    global_conns_in,
+                    traffic_in,
+                    internal_in,
+                    event_in,
+                )
+                .await;
+            })
+        });
+
+        let lsd_task = tokio::spawn(run_lsd_service(
+            effective_port,
+            lsd_announce_rx,
+            Arc::clone(&registry),
+            Arc::clone(&banned_ips),
+            Arc::clone(&shared_settings),
+            Arc::clone(&engine_res.traffic),
+            event_tx.clone(),
+        ));
+
         let reg_coord = Arc::clone(&registry);
         let banned_coord = Arc::clone(&banned_ips);
         let settings_coord = Arc::clone(&shared_settings);
@@ -787,6 +869,13 @@ impl TorrentEngine {
                 for (ip, strikes, until) in initial_session.bad_peer_cooldowns {
                     if strikes > 0 && until > now_secs {
                         bad_peers.insert(ip, (strikes, until));
+                    }
+                }
+                if let Some(mode) = initial_session.transport_mode {
+                    if settings_path.as_ref().is_none_or(|p| !p.exists()) {
+                        let mut s = lock_settings(&settings_coord);
+                        s.transport_mode = mode;
+                        s.enable_utp = mode != TransportMode::TcpOnly;
                     }
                 }
             }
@@ -927,14 +1016,14 @@ impl TorrentEngine {
                 tokio::select! {
                     Some(()) = sigint_rx.recv() => {
                         if let Some(ref sp) = session_path {
-                            persist_torrents(sp, &torrents, &dht_coord, &res_coord);
+                            persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                         }
                     }
                     _ = autosave_tick.tick() => {
                         if let Some(ref sp) = session_path {
                             let has_bad_peers = !lock_bad_peer_cooldowns(&res_coord.bad_peer_cooldowns).is_empty();
                             if !torrents.is_empty() || current_dht_nodes(&dht_coord) > 0 || has_bad_peers {
-                                persist_torrents(sp, &torrents, &dht_coord, &res_coord);
+                                persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                             }
                         }
                     }
@@ -1356,8 +1445,9 @@ impl TorrentEngine {
                                     entry.snapshot.trackers = new_trackers.clone();
                                     entry.snapshot.properties = props.clone();
                                     if let Some(ref shared) = entry.shared {
-                                        {
+                                        let trigger_lsd = {
                                             let mut st = lock_state(shared);
+                                            let was_lpd = st.properties.enable_lpd;
                                             st.torrent_down_limiter.set_rate_bps(
                                                 props.max_download_kbps.saturating_mul(1024),
                                             );
@@ -1367,6 +1457,12 @@ impl TorrentEngine {
                                             st.meta.announce_list = dedup_tiers;
                                             st.trackers = new_trackers;
                                             st.properties = props;
+                                            !was_lpd && st.properties.enable_lpd
+                                        };
+                                        if trigger_lsd
+                                            && is_lpd_enabled_for_torrent(shared, &settings_coord)
+                                        {
+                                            let _ = res_coord.lsd_announce_tx.try_send(info_hash);
                                         }
                                         for url in added_urls {
                                             if let Some(handle) = spawn_single_tracker_announce(
@@ -2188,7 +2284,20 @@ impl TorrentEngine {
                                 }
                             }
                             EngineCommand::UpdateSettings(new_settings) => {
-                                let settings = *new_settings;
+                                let mut settings = *new_settings;
+                                let (prev_lpd, prev_transport_mode) = {
+                                    let cur = lock_settings(&settings_coord);
+                                    (cur.enable_lpd, cur.transport_mode)
+                                };
+                                if settings.transport_mode == TransportMode::TcpOnly {
+                                    settings.enable_utp = false;
+                                } else if !settings.enable_utp
+                                    && settings.transport_mode == prev_transport_mode
+                                {
+                                    settings.transport_mode = TransportMode::TcpOnly;
+                                } else {
+                                    settings.enable_utp = true;
+                                }
                                 let (upnp, nat_pmp, enable_dht, down_bps, up_bps) = (
                                     settings.enable_upnp,
                                     settings.enable_nat_pmp,
@@ -2199,7 +2308,22 @@ impl TorrentEngine {
                                 if let Some(ref sp) = settings_path {
                                     let _ = save_settings(sp, &settings);
                                 }
+                                let next_lpd = settings.enable_lpd;
+                                let transport_changed =
+                                    settings.transport_mode != prev_transport_mode;
                                 *lock_settings(&settings_coord) = settings;
+                                if transport_changed {
+                                    should_persist = true;
+                                }
+                                if !prev_lpd && next_lpd {
+                                    for (&ih, entry) in &torrents {
+                                        if let Some(ref shared) = entry.shared {
+                                            if is_lpd_enabled_for_torrent(shared, &settings_coord) {
+                                                let _ = res_coord.lsd_announce_tx.try_send(ih);
+                                            }
+                                        }
+                                    }
+                                }
                                 res_coord.down_limiter.set_rate_bps(down_bps);
                                 res_coord.up_limiter.set_rate_bps(up_bps);
                                 for entry in torrents.values() {
@@ -2580,12 +2704,19 @@ impl TorrentEngine {
                             }
                             EngineCommand::Shutdown => {
                                 if let Some(ref sp) = session_path {
-                                    persist_torrents(sp, &torrents, &dht_coord, &res_coord);
+                                    persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                                 }
                                 for (_, mut entry) in torrents.drain() {
                                     if let Some(task) = entry.task.take() {
                                         task.abort();
                                     }
+                                }
+                                lsd_task.abort();
+                                if let Some(ref task) = utp_accept_task {
+                                    task.abort();
+                                }
+                                if let Some(ref mux) = res_coord.utp_mux {
+                                    mux.shutdown();
                                 }
                                 lock_registry(&reg_coord).clear();
                                 publish_snapshot(&torrents, &snapshot_tx);
@@ -2610,7 +2741,7 @@ impl TorrentEngine {
                         }
                         if should_persist {
                             if let Some(ref sp) = session_path {
-                                persist_torrents(sp, &torrents, &dht_coord, &res_coord);
+                                persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                             }
                         }
                     }
@@ -2707,7 +2838,7 @@ impl TorrentEngine {
                                         &snapshot_tx,
                                     );
                                     if let Some(ref sp) = session_path {
-                                        persist_torrents(sp, &torrents, &dht_coord, &res_coord);
+                                        persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                                     }
                                 }
                             }
@@ -2799,7 +2930,7 @@ impl TorrentEngine {
                             }
                             if status_changed || pieces_changed {
                                 if let Some(ref sp) = session_path {
-                                    persist_torrents(sp, &torrents, &dht_coord, &res_coord);
+                                    persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                                 }
                             }
                         }
@@ -2814,6 +2945,7 @@ impl TorrentEngine {
             snapshot_rx,
             event_tx,
             listen_addr,
+            utp_listen_addr,
             peer_id,
             dht: shared_dht,
             registry,
@@ -2875,6 +3007,7 @@ fn persist_torrents(
     torrents: &HashMap<InfoHash, ManagedTorrent>,
     dht: &SharedDht,
     res: &EngineResources,
+    settings: &SharedSettings,
 ) {
     let entries: Vec<SavedTorrent> = torrents
         .values()
@@ -2943,6 +3076,7 @@ fn persist_torrents(
             dht_nodes,
             dead_trackers,
             bad_peer_cooldowns,
+            transport_mode: Some(lock_settings(settings).transport_mode),
         },
     );
 }
@@ -3118,6 +3252,8 @@ fn build_shared_state(
         torrent_down_limiter: TokenBucketLimiter::new(0),
         torrent_up_limiter: TokenBucketLimiter::new(0),
         traffic: res.traffic,
+        lsd_announce_tx: res.lsd_announce_tx,
+        utp_mux: res.utp_mux,
         run_generation: 1,
         cancel_tx,
     }))
@@ -4283,47 +4419,112 @@ async fn run_inbound_listener(
         let Ok((stream, addr)) = listener.accept().await else {
             continue;
         };
-        if lock_banned(&banned).contains(&addr.ip()) {
-            continue;
-        }
-        let max_global = lock_settings(&settings).max_global_connections;
-        let Some(conn_guard) = GlobalConnGuard::try_acquire(&global_conns, max_global) else {
+        if lock_settings(&settings).transport_mode == TransportMode::UtpOnly {
             drop(stream);
             continue;
+        }
+        spawn_inbound_peer_task(
+            PeerStream::Tcp(stream),
+            addr,
+            peer_id,
+            &registry,
+            &banned,
+            &settings,
+            &global_conns,
+            &traffic,
+            &internal_tx,
+            &event_tx,
+        );
+    }
+}
+
+/// Accepts incoming BEP 29 uTP peer connections for seeding active torrents.
+#[allow(clippy::too_many_arguments)]
+async fn run_inbound_utp_listener(
+    mut accept_rx: mpsc::Receiver<UtpStream>,
+    peer_id: PeerId,
+    registry: SharedRegistry,
+    banned: BannedIps,
+    settings: SharedSettings,
+    global_conns: SharedGlobalConns,
+    traffic: SharedTraffic,
+    internal_tx: mpsc::Sender<InternalUpdate>,
+    event_tx: broadcast::Sender<EngineEvent>,
+) {
+    while let Some(stream) = accept_rx.recv().await {
+        if lock_settings(&settings).transport_mode == TransportMode::TcpOnly {
+            drop(stream);
+            continue;
+        }
+        let addr = stream.peer_addr();
+        spawn_inbound_peer_task(
+            PeerStream::Utp(stream),
+            addr,
+            peer_id,
+            &registry,
+            &banned,
+            &settings,
+            &global_conns,
+            &traffic,
+            &internal_tx,
+            &event_tx,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_inbound_peer_task(
+    stream: PeerStream,
+    addr: SocketAddr,
+    peer_id: PeerId,
+    registry: &SharedRegistry,
+    banned: &BannedIps,
+    settings: &SharedSettings,
+    global_conns: &SharedGlobalConns,
+    traffic: &SharedTraffic,
+    internal_tx: &mpsc::Sender<InternalUpdate>,
+    event_tx: &broadcast::Sender<EngineEvent>,
+) {
+    if lock_banned(banned).contains(&addr.ip()) {
+        return;
+    }
+    let max_global = lock_settings(settings).max_global_connections;
+    let Some(conn_guard) = GlobalConnGuard::try_acquire(global_conns, max_global) else {
+        drop(stream);
+        return;
+    };
+    let reg = Arc::clone(registry);
+    let banned_peer = Arc::clone(banned);
+    let settings_peer = Arc::clone(settings);
+    let wire_peer = traffic.wire();
+    let internal_peer = internal_tx.clone();
+    let event_peer = event_tx.clone();
+    tokio::spawn(async move {
+        let _conn_guard = conn_guard;
+        let accepted = PeerConnection::accept_stream_with_lookup(
+            stream,
+            |hash| lock_registry(&reg).contains_key(&hash),
+            peer_id,
+        )
+        .await;
+        let Ok((mut conn, info_hash)) = accepted else {
+            return;
         };
-        let reg = Arc::clone(&registry);
-        let banned_peer = Arc::clone(&banned);
-        let settings_peer = Arc::clone(&settings);
-        let wire_peer = traffic.wire();
-        let internal_peer = internal_tx.clone();
-        let event_peer = event_tx.clone();
-        tokio::spawn(async move {
-            let _conn_guard = conn_guard;
-            let accepted = PeerConnection::accept_with_lookup(
-                stream,
-                |hash| lock_registry(&reg).contains_key(&hash),
-                peer_id,
+        conn.attach_wire_counters(wire_peer);
+        let shared = lock_registry(&reg).get(&info_hash).cloned();
+        if let Some(shared) = shared {
+            let _ = handle_inbound_seeding_peer(
+                conn,
+                info_hash,
+                shared,
+                banned_peer,
+                settings_peer,
+                internal_peer,
+                event_peer,
             )
             .await;
-            let Ok((mut conn, info_hash)) = accepted else {
-                return;
-            };
-            conn.attach_wire_counters(wire_peer);
-            let shared = lock_registry(&reg).get(&info_hash).cloned();
-            if let Some(shared) = shared {
-                let _ = handle_inbound_seeding_peer(
-                    conn,
-                    info_hash,
-                    shared,
-                    banned_peer,
-                    settings_peer,
-                    internal_peer,
-                    event_peer,
-                )
-                .await;
-            }
-        });
-    }
+        }
+    });
 }
 
 /// Handles an incoming `PeerMessage::Request` by reading only the requested block
@@ -4475,6 +4676,173 @@ fn is_pex_enabled(shared: &Arc<Mutex<SharedDownloadState>>, settings: &SharedSet
 fn is_dht_enabled_for_torrent(shared: &Arc<Mutex<SharedDownloadState>>) -> bool {
     let st = lock_state(shared);
     st.properties.enable_dht && !st.meta.info.private
+}
+
+fn is_lpd_enabled_for_torrent(
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    settings: &SharedSettings,
+) -> bool {
+    if !lock_settings(settings).enable_lpd {
+        return false;
+    }
+    let st = lock_state(shared);
+    st.properties.enable_lpd
+        && !st.meta.info.private
+        && matches!(
+            st.status,
+            TorrentStatus::Downloading | TorrentStatus::Seeding
+        )
+}
+
+/// Dispatches an incoming BEP 14 LSD announcement to matching active, non-private torrents.
+fn dispatch_lsd_announcement(
+    ann: &LsdAnnouncement,
+    registry: &SharedRegistry,
+    banned: &BannedIps,
+    settings: &SharedSettings,
+    event_tx: &broadcast::Sender<EngineEvent>,
+) -> usize {
+    if !lock_settings(settings).enable_lpd {
+        return 0;
+    }
+    if lock_banned(banned).contains(&ann.peer_addr.ip()) {
+        return 0;
+    }
+    let mut dispatched = 0usize;
+    for &ih in &ann.info_hashes {
+        let Some(shared) = lock_registry(registry).get(&ih).cloned() else {
+            continue;
+        };
+        if !is_lpd_enabled_for_torrent(&shared, settings) {
+            continue;
+        }
+        let (skip, tx) = {
+            let st = lock_state(&shared);
+            (
+                st.peers.contains_key(&ann.peer_addr) || st.is_on_bad_peer_cooldown(&ann.peer_addr),
+                st.peer_feed_tx.clone(),
+            )
+        };
+        if skip {
+            continue;
+        }
+        let _ = tx.send(ann.peer_addr);
+        let hex = ih.to_hex();
+        let short_hash = hex.get(..8).unwrap_or(&hex);
+        log_event(
+            event_tx,
+            ih,
+            format!(
+                "[lsd] discovered local peer {} ({short_hash})",
+                ann.peer_addr
+            ),
+        );
+        dispatched += 1;
+    }
+    dispatched
+}
+
+/// Background BEP 14 Local Peer Discovery broadcaster and multicast listener.
+async fn run_lsd_service(
+    listen_port: u16,
+    mut announce_rx: mpsc::Receiver<InfoHash>,
+    registry: SharedRegistry,
+    banned: BannedIps,
+    settings: SharedSettings,
+    traffic: SharedTraffic,
+    event_tx: broadcast::Sender<EngineEvent>,
+) {
+    let socket = match LsdSocket::bind() {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = event_tx.send(EngineEvent::Log {
+                info_hash: None,
+                message: format!(
+                    "[{}] [lsd] failed to bind UDP multicast 0.0.0.0:{LSD_PORT}: {err}",
+                    magnet::timestamp_hms()
+                ),
+            });
+            return;
+        }
+    };
+    let _ = event_tx.send(EngineEvent::Log {
+        info_hash: None,
+        message: format!(
+            "[{}] [lsd] listening on 239.192.152.143:{LSD_PORT} (BEP 14 Local Peer Discovery)",
+            magnet::timestamp_hms()
+        ),
+    });
+
+    let announce_port = if listen_port == 0 { 6881 } else { listen_port };
+    let mut periodic_tick = interval(LSD_ANNOUNCE_INTERVAL);
+    periodic_tick.tick().await; // consume immediate first tick; active torrents announce on start/resume
+    let mut pending: VecDeque<InfoHash> = VecDeque::new();
+    let mut last_sent_at: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_send_at = if pending.is_empty() {
+            None
+        } else {
+            match last_sent_at {
+                Some(prev) => Some(prev + LSD_MIN_SPACING),
+                None => Some(tokio::time::Instant::now()),
+            }
+        };
+
+        tokio::select! {
+            recv_res = socket.recv(Some(traffic.wire_ref())) => {
+                if let Ok(Some(ann)) = recv_res {
+                    dispatch_lsd_announcement(&ann, &registry, &banned, &settings, &event_tx);
+                }
+            }
+            maybe_ih = announce_rx.recv() => {
+                let Some(ih) = maybe_ih else {
+                    break;
+                };
+                if !pending.contains(&ih) {
+                    pending.push_back(ih);
+                }
+            }
+            _ = periodic_tick.tick() => {
+                if lock_settings(&settings).enable_lpd {
+                    let active: Vec<InfoHash> = {
+                        let reg = lock_registry(&registry);
+                        reg.iter()
+                            .filter_map(|(&ih, shared)| {
+                                is_lpd_enabled_for_torrent(shared, &settings).then_some(ih)
+                            })
+                            .collect()
+                    };
+                    for ih in active {
+                        if !pending.contains(&ih) {
+                            pending.push_back(ih);
+                        }
+                    }
+                }
+            }
+            _ = async {
+                if let Some(deadline) = next_send_at {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                while let Some(ih) = pending.pop_front() {
+                    let eligible = lock_registry(&registry)
+                        .get(&ih)
+                        .is_some_and(|shared| is_lpd_enabled_for_torrent(shared, &settings));
+                    if !eligible {
+                        continue;
+                    }
+                    let _ = socket
+                        .announce(announce_port, ih, Some(traffic.wire_ref()))
+                        .await;
+                    last_sent_at = Some(tokio::time::Instant::now());
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn local_metadata_size(shared: &Arc<Mutex<SharedDownloadState>>) -> Option<usize> {
@@ -4711,6 +5079,7 @@ async fn handle_inbound_seeding_peer(
     event_tx: broadcast::Sender<EngineEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr = conn.remote_addr();
+    let transport = conn.transport_kind().to_owned();
     let client_name = decode_peer_id(conn.remote_peer_id());
     let country = lookup_country(addr.ip()).to_owned();
     let (
@@ -4733,6 +5102,7 @@ async fn handle_inbound_seeding_peer(
                 addr: addr.to_string(),
                 country,
                 client: client_name.clone(),
+                transport: transport.clone(),
                 progress: 0.0,
                 download_rate_bps: 0,
                 upload_rate_bps: 0,
@@ -4750,11 +5120,12 @@ async fn handle_inbound_seeding_peer(
             choke_rx,
         )
     };
-    log_event(
-        &event_tx,
-        info_hash,
-        format!("[seed] inbound peer {addr} ({client_name}) connected"),
-    );
+    let inbound_log = if transport == "uTP" {
+        format!("[utp] accepted inbound peer {addr} ({client_name})")
+    } else {
+        format!("[seed] inbound peer {addr} ({client_name}) connected")
+    };
+    log_event(&event_tx, info_hash, inbound_log);
     emit_state_update_for_gen(&shared, info_hash, current_status, run_gen, &internal_tx);
 
     if has_any {
@@ -5095,6 +5466,10 @@ fn spawn_torrent_worker(
                 info_hash,
                 status: TorrentStatus::Seeding,
             });
+        }
+        if is_lpd_enabled_for_torrent(&shared, &settings) {
+            let tx = lock_state(&shared).lsd_announce_tx.clone();
+            let _ = tx.try_send(info_hash);
         }
 
         let req = AnnounceRequest {
@@ -6054,6 +6429,49 @@ async fn announce_event_to_trackers(
     aggregated
 }
 
+async fn dial_peer_with_mode(
+    addr: SocketAddr,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    transport_mode: TransportMode,
+    utp_mux: Option<&UtpMux>,
+) -> Result<PeerConnection, PeerConnError> {
+    match transport_mode {
+        TransportMode::PreferUtp => {
+            if let Some(mux) = utp_mux {
+                if let Ok(conn) =
+                    PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT)
+                        .await
+                {
+                    return Ok(conn);
+                }
+            }
+            PeerConnection::connect(addr, info_hash, peer_id).await
+        }
+        TransportMode::PreferTcp => match PeerConnection::connect(addr, info_hash, peer_id).await {
+            Ok(conn) => Ok(conn),
+            Err(tcp_err) => {
+                if let Some(mux) = utp_mux {
+                    PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT)
+                        .await
+                } else {
+                    Err(tcp_err)
+                }
+            }
+        },
+        TransportMode::TcpOnly => PeerConnection::connect(addr, info_hash, peer_id).await,
+        TransportMode::UtpOnly => {
+            let Some(mux) = utp_mux else {
+                return Err(PeerConnError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "uTP multiplexer is unavailable",
+                )));
+            };
+            PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT).await
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_peer_session(
     addr: SocketAddr,
@@ -6071,6 +6489,8 @@ async fn run_peer_session(
     if *cancel_rx.borrow() || lock_banned(&banned).contains(&addr.ip()) {
         return Ok(());
     }
+    let transport_mode = lock_settings(&settings).transport_mode;
+    let utp_mux = lock_state(&shared).utp_mux.clone();
     let mut conn = {
         let _dial_permit = tokio::select! {
             _ = cancel_rx.changed() => return Ok(()),
@@ -6081,7 +6501,7 @@ async fn run_peer_session(
         };
         tokio::select! {
             _ = cancel_rx.changed() => return Ok(()),
-            res = PeerConnection::connect(addr, info_hash, peer_id) => res?,
+            res = dial_peer_with_mode(addr, info_hash, peer_id, transport_mode, utp_mux.as_ref()) => res?,
         }
     };
     conn.attach_wire_counters(lock_state(&shared).traffic.wire());
@@ -6092,13 +6512,15 @@ async fn run_peer_session(
         lock_state(&shared).mark_seeder_cooldown(addr);
         return Ok(());
     }
+    let transport = conn.transport_kind().to_owned();
     let client_name = decode_peer_id(conn.remote_peer_id());
     let country = lookup_country(addr.ip()).to_owned();
-    log_event(
-        &event_tx,
-        info_hash,
-        format!("[peer] connected to {addr} ({country} / {client_name})"),
-    );
+    let connect_log = if transport == "uTP" {
+        format!("[utp] connected to {addr} ({country} / {client_name})")
+    } else {
+        format!("[peer] connected to {addr} ({country} / {client_name})")
+    };
+    log_event(&event_tx, info_hash, connect_log);
     let (num_pieces, our_bf_bytes, has_any, mut have_rx, mut priority_rx, cur_status, mut choke_rx) = {
         let mut st = lock_state(&shared);
         if st.run_generation != run_gen || st.is_stopped_or_paused() {
@@ -6110,6 +6532,7 @@ async fn run_peer_session(
                 addr: addr.to_string(),
                 country,
                 client: client_name,
+                transport,
                 progress: 0.0,
                 download_rate_bps: 0,
                 upload_rate_bps: 0,
@@ -8979,6 +9402,7 @@ mod tests {
         root.insert(b"info".to_vec(), BencodeValue::Dict(info));
         let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
 
+        let (lsd_tx, _lsd_rx) = mpsc::channel(8);
         let res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
             tracker_sem: Arc::new(Semaphore::new(4)),
@@ -8987,6 +9411,8 @@ mod tests {
             down_limiter: TokenBucketLimiter::new(0),
             up_limiter: TokenBucketLimiter::new(0),
             traffic: Arc::new(EngineTraffic::new()),
+            lsd_announce_tx: lsd_tx,
+            utp_mux: None,
         };
         let shared = build_shared_state(
             meta,
@@ -10299,5 +10725,498 @@ mod tests {
         assert_eq!(verified.payload_down_bytes, 64 * 1024);
         assert_eq!(verified.payload_down_rate_bps, raw_rate);
         assert_eq!(verified.overhead_down_rate_bps, 0);
+    }
+
+    #[test]
+    fn lsd_dispatch_enqueues_public_peer_and_strictly_blocks_private_torrents() {
+        let payload = vec![0x42u8; 16 * 1024];
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"public_lsd.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let public_meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let mut private_meta = public_meta.clone();
+        private_meta.info.private = true;
+        private_meta.info_hash = InfoHash::new([0x99; 20]);
+
+        let tmp_dir = std::env::temp_dir().join("peercraft_lsd_dispatch_unit");
+        let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let res = EngineResources {
+            global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(4)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
+            bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            down_limiter: TokenBucketLimiter::new(0),
+            up_limiter: TokenBucketLimiter::new(0),
+            traffic: Arc::new(EngineTraffic::new()),
+            lsd_announce_tx: lsd_tx,
+            utp_mux: None,
+        };
+
+        let public_shared = build_shared_state(
+            public_meta.clone(),
+            &tmp_dir,
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            res.clone(),
+        );
+        let private_shared = build_shared_state(
+            private_meta.clone(),
+            &tmp_dir,
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            res,
+        );
+
+        let mut pub_rx = lock_state(&public_shared).peer_feed_tx.subscribe();
+        let mut priv_rx = lock_state(&private_shared).peer_feed_tx.subscribe();
+
+        let registry: SharedRegistry = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut reg = lock_registry(&registry);
+            reg.insert(public_meta.info_hash, Arc::clone(&public_shared));
+            reg.insert(private_meta.info_hash, Arc::clone(&private_shared));
+        }
+        let banned: BannedIps = Arc::new(Mutex::new(HashSet::new()));
+        let settings: SharedSettings = Arc::new(Mutex::new(EngineSettings::default()));
+        let (event_tx, mut event_rx) = broadcast::channel(16);
+
+        assert!(is_lpd_enabled_for_torrent(&public_shared, &settings));
+        assert!(!is_lpd_enabled_for_torrent(&private_shared, &settings));
+
+        let discovered =
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 77)), 51413);
+        let ann = LsdAnnouncement {
+            peer_addr: discovered,
+            port: 51413,
+            info_hashes: vec![public_meta.info_hash, private_meta.info_hash],
+            cookie: Some("remote01".to_owned()),
+        };
+
+        let count = dispatch_lsd_announcement(&ann, &registry, &banned, &settings, &event_tx);
+        assert_eq!(count, 1, "only non-private torrent may accept LSD peers");
+        assert_eq!(pub_rx.try_recv().ok(), Some(discovered));
+        assert!(
+            priv_rx.try_recv().is_err(),
+            "private torrent must never receive LSD peer"
+        );
+
+        let ev = event_rx
+            .try_recv()
+            .expect("expected LSD discovery log event");
+        match ev {
+            EngineEvent::Log { info_hash, message } => {
+                assert_eq!(info_hash, Some(public_meta.info_hash));
+                let short = &public_meta.info_hash.to_hex()[..8];
+                assert!(
+                    message.contains(&format!(
+                        "[lsd] discovered local peer {discovered} ({short})"
+                    )),
+                    "unexpected log message: {message}"
+                );
+            }
+            other => panic!("expected EngineEvent::Log, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_utp_falls_back_to_tcp_when_peer_only_listens_on_tcp() {
+        let piece_len = 16_384usize;
+        let payload: Vec<u8> = (0..piece_len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+
+        // Mock seeder listens ONLY on TCP (no UDP socket on this port).
+        let seeder_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seeder_addr = seeder_listener.local_addr().unwrap();
+
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"tcp_fallback.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(format!("http://{tracker_addr}/announce").into_bytes()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = BencodeValue::Dict(root).encode();
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+
+        let tracker_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let SocketAddr::V4(v4) = seeder_addr else {
+                    panic!("expected ipv4");
+                };
+                let mut compact = Vec::with_capacity(6);
+                compact.extend_from_slice(&v4.ip().octets());
+                compact.extend_from_slice(&v4.port().to_be_bytes());
+
+                let mut dict = BTreeMap::new();
+                dict.insert(b"interval".to_vec(), BencodeValue::Int(60));
+                dict.insert(b"peers".to_vec(), BencodeValue::Bytes(compact));
+                let body = BencodeValue::Dict(dict).encode();
+                let resp = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let seeder_payload = payload.clone();
+        let seeder_task = tokio::spawn(async move {
+            let (stream, _) = seeder_listener.accept().await.unwrap();
+            let mut conn = PeerConnection::accept(stream, info_hash, *b"-PC0001-TCPONLY00001")
+                .await
+                .unwrap();
+            let mut bf = Bitfield::new(1);
+            bf.set_piece(0);
+            conn.send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            conn.send(&PeerMessage::Unchoke).await.unwrap();
+            while let Ok(msg) = conn.recv().await {
+                if let PeerMessage::Request {
+                    index: 0,
+                    begin,
+                    length,
+                } = msg
+                {
+                    let start = begin as usize;
+                    let end = start + (length as usize);
+                    conn.send(&PeerMessage::Piece {
+                        index: 0,
+                        begin,
+                        block: seeder_payload[start..end].to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("peercraft-utp-fallback-{}", info_hash.to_hex()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // Default EngineSettings::transport_mode is PreferUtp.
+        let engine = TorrentEngine::spawn(0);
+        let mut events = engine.subscribe_events();
+        let mut snaps = engine.snapshots();
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_tcp_snapshot = false;
+        timeout(Duration::from_secs(8), async {
+            loop {
+                tokio::select! {
+                    Ok(ev) = events.recv() => {
+                        if let EngineEvent::StatusChanged {
+                            info_hash: ih,
+                            status: TorrentStatus::Seeding,
+                        } = ev
+                        {
+                            if ih == info_hash {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(()) = snaps.changed() => {
+                        let snap = snaps.borrow().clone();
+                        if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                            if t.peers.iter().any(|p| p.transport == "TCP") {
+                                saw_tcp_snapshot = true;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("PreferUtp should fall back to TCP and finish downloading");
+
+        assert!(
+            saw_tcp_snapshot,
+            "connected fallback peer snapshot should report transport == \"TCP\""
+        );
+        assert_eq!(fs::read(tmp_dir.join("tcp_fallback.bin")).unwrap(), payload);
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        tracker_task.abort();
+        seeder_task.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn utp_outbound_download_and_inbound_seeding_report_utp_transport_and_log() {
+        let piece_len = 16_384usize;
+        let payload: Vec<u8> = (0..piece_len)
+            .map(|i| ((i * 53 + 11) % 251) as u8)
+            .collect();
+
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+
+        // Mock seeder listens ONLY on BEP 29 uTP (no TCP listener on this port).
+        let (seeder_mux, mut seeder_accept_rx) = UtpMux::bind("127.0.0.1:0").await.unwrap();
+        let seeder_addr = seeder_mux.local_addr();
+
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"utp_pure.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(format!("http://{tracker_addr}/announce").into_bytes()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = BencodeValue::Dict(root).encode();
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+
+        let tracker_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let SocketAddr::V4(v4) = seeder_addr else {
+                    panic!("expected ipv4");
+                };
+                let mut compact = Vec::with_capacity(6);
+                compact.extend_from_slice(&v4.ip().octets());
+                compact.extend_from_slice(&v4.port().to_be_bytes());
+
+                let mut dict = BTreeMap::new();
+                dict.insert(b"interval".to_vec(), BencodeValue::Int(60));
+                dict.insert(b"peers".to_vec(), BencodeValue::Bytes(compact));
+                let body = BencodeValue::Dict(dict).encode();
+                let resp = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let seeder_payload = payload.clone();
+        let seeder_task = tokio::spawn(async move {
+            let utp_stream = seeder_accept_rx.recv().await.expect("uTP inbound stream");
+            let mut conn = PeerConnection::accept_stream(
+                PeerStream::Utp(utp_stream),
+                info_hash,
+                *b"-PC0001-UTPSEED00001",
+            )
+            .await
+            .unwrap();
+            assert_eq!(conn.transport_kind(), "uTP");
+            let mut bf = Bitfield::new(1);
+            bf.set_piece(0);
+            conn.send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            conn.send(&PeerMessage::Unchoke).await.unwrap();
+            while let Ok(msg) = conn.recv().await {
+                if let PeerMessage::Request {
+                    index: 0,
+                    begin,
+                    length,
+                } = msg
+                {
+                    let start = begin as usize;
+                    let end = start + (length as usize);
+                    conn.send(&PeerMessage::Piece {
+                        index: 0,
+                        begin,
+                        block: seeder_payload[start..end].to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("peercraft-utp-e2e-{}", info_hash.to_hex()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let engine = TorrentEngine::spawn(0);
+        let engine_utp_addr = engine
+            .utp_listen_addr()
+            .expect("engine should bind BEP 29 uTP listener");
+        let mut events = engine.subscribe_events();
+        let mut snaps = engine.snapshots();
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut saw_utp_outbound_log = false;
+        let mut saw_utp_peer_snapshot = false;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    Ok(ev) = events.recv() => {
+                        match ev {
+                            EngineEvent::Log { info_hash: Some(ih), message }
+                                if ih == info_hash && message.contains("[utp] connected to") =>
+                            {
+                                saw_utp_outbound_log = true;
+                            }
+                            EngineEvent::StatusChanged {
+                                info_hash: ih,
+                                status: TorrentStatus::Seeding,
+                            } if ih == info_hash => break,
+                            _ => {}
+                        }
+                    }
+                    Ok(()) = snaps.changed() => {
+                        let snap = snaps.borrow().clone();
+                        if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                            if t.peers.iter().any(|p| p.transport == "uTP") {
+                                saw_utp_peer_snapshot = true;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("engine should download piece directly over uTP");
+
+        assert!(saw_utp_outbound_log, "expected [utp] outbound connect log");
+        assert!(
+            saw_utp_peer_snapshot,
+            "expected connected peer snapshot with transport == \"uTP\""
+        );
+        assert_eq!(fs::read(tmp_dir.join("utp_pure.bin")).unwrap(), payload);
+
+        // Now test inbound uTP seeding: a remote uTP leecher dials engine's UDP uTP port.
+        let (leecher_mux, _leecher_rx) = UtpMux::bind("127.0.0.1:0").await.unwrap();
+        let target_utp = SocketAddr::from(([127, 0, 0, 1], engine_utp_addr.port()));
+        let mut leecher_conn = PeerConnection::connect_utp(
+            &leecher_mux,
+            target_utp,
+            info_hash,
+            *b"-qB4650-UTPLEECH0001",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("inbound uTP handshake with seeding engine should succeed");
+        assert_eq!(leecher_conn.transport_kind(), "uTP");
+
+        // Receive Bitfield and send Interested -> Unchoke -> Request -> Piece over uTP.
+        let bf_msg = timeout(Duration::from_secs(3), leecher_conn.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(bf_msg, PeerMessage::Bitfield(_)));
+        leecher_conn.send(&PeerMessage::Interested).await.unwrap();
+        let unchoke = timeout(Duration::from_secs(3), async {
+            loop {
+                match leecher_conn.recv().await.unwrap() {
+                    PeerMessage::Extended { .. } => continue,
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(unchoke, PeerMessage::Unchoke);
+
+        leecher_conn
+            .send(&PeerMessage::Request {
+                index: 0,
+                begin: 0,
+                length: piece_len as u32,
+            })
+            .await
+            .unwrap();
+        let piece_msg = timeout(Duration::from_secs(3), leecher_conn.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            piece_msg,
+            PeerMessage::Piece {
+                index: 0,
+                begin: 0,
+                block: payload.clone(),
+            }
+        );
+
+        let mut saw_utp_inbound_log = false;
+        let _ = timeout(Duration::from_millis(500), async {
+            while let Ok(ev) = events.recv().await {
+                if let EngineEvent::Log {
+                    info_hash: Some(ih),
+                    message,
+                } = ev
+                {
+                    if ih == info_hash && message.contains("[utp] accepted inbound peer") {
+                        saw_utp_inbound_log = true;
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(saw_utp_inbound_log, "expected [utp] inbound accept log");
+
+        leecher_mux.shutdown();
+        seeder_mux.shutdown();
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        tracker_task.abort();
+        seeder_task.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

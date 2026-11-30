@@ -62,6 +62,45 @@ impl EncryptionMode {
     }
 }
 
+/// Peer transport protocol preference (BEP 29 uTP vs. TCP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportMode {
+    #[default]
+    PreferUtp,
+    PreferTcp,
+    TcpOnly,
+    UtpOnly,
+}
+
+impl TransportMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreferUtp => "PreferUtp",
+            Self::PreferTcp => "PreferTcp",
+            Self::TcpOnly => "TcpOnly",
+            Self::UtpOnly => "UtpOnly",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::PreferUtp => "Prefer uTP (UDP > TCP)",
+            Self::PreferTcp => "Prefer TCP (TCP > uTP)",
+            Self::TcpOnly => "TCP Only",
+            Self::UtpOnly => "uTP Only",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "PreferTcp" => Self::PreferTcp,
+            "TcpOnly" => Self::TcpOnly,
+            "UtpOnly" => Self::UtpOnly,
+            _ => Self::PreferUtp,
+        }
+    }
+}
+
 /// Global client preferences (Connection, Bandwidth, BitTorrent, and custom Labels).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSettings {
@@ -96,6 +135,7 @@ pub struct EngineSettings {
     pub enable_dht_new_torrents: bool,
     pub enable_lpd: bool,
     pub enable_utp: bool,
+    pub transport_mode: TransportMode,
     pub enable_udp_trackers: bool,
     pub enable_scrape: bool,
     pub enable_pex: bool,
@@ -139,6 +179,7 @@ impl Default for EngineSettings {
             enable_dht_new_torrents: true,
             enable_lpd: true,
             enable_utp: true,
+            transport_mode: TransportMode::PreferUtp,
             enable_udp_trackers: true,
             enable_scrape: true,
             enable_pex: true,
@@ -211,6 +252,7 @@ impl EngineSettings {
         );
         insert_bool(&mut d, "enable_lpd", self.enable_lpd);
         insert_bool(&mut d, "enable_utp", self.enable_utp);
+        insert_str(&mut d, "transport_mode", self.transport_mode.as_str());
         insert_bool(&mut d, "enable_udp_trackers", self.enable_udp_trackers);
         insert_bool(&mut d, "enable_scrape", self.enable_scrape);
         insert_bool(&mut d, "enable_pex", self.enable_pex);
@@ -321,6 +363,11 @@ impl EngineSettings {
         }
         if let Some(v) = get_bool(d, "enable_utp") {
             s.enable_utp = v;
+        }
+        if let Some(v) = get_str(d, "transport_mode") {
+            s.transport_mode = TransportMode::from_str_lossy(v);
+        } else if !s.enable_utp {
+            s.transport_mode = TransportMode::TcpOnly;
         }
         if let Some(v) = get_bool(d, "enable_udp_trackers") {
             s.enable_udp_trackers = v;

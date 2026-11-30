@@ -39,6 +39,6 @@ pub use piece::{
     blocks_for_piece, compute_piece_priorities, verify_piece, BlockSpec, PiecePicker,
     DEFAULT_BLOCK_SIZE,
 };
-pub use settings::{EncryptionMode, EngineSettings, ProxyType, TorrentProperties};
+pub use settings::{EncryptionMode, EngineSettings, ProxyType, TorrentProperties, TransportMode};
 pub use sha1::{sha1, InfoHash, InfoHashError, Sha1};
 pub use speed::SpeedWindow;

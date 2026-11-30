@@ -1,29 +1,38 @@
-//! `bt-net`: Async HTTP/UDP tracker clients, TCP peer wire connections, and BEP 9 metadata fetch.
+//! `bt-net`: Async HTTP/UDP tracker clients, TCP/uTP peer wire connections, BEP 14 LSD, BEP 14 LSD, and BEP 9 metadata fetch.
 //!
 //! Depends only on `bt-core` and `tokio`; never imports `bt-ui` or `bt-storage`.
 
 pub mod dht;
+pub mod lsd;
 pub mod metadata;
 pub mod peer_conn;
 pub mod port_map;
 pub mod tracker;
+pub mod utp;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use dht::{DhtClient, DhtTokenNode, GetPeersResult};
+pub use lsd::{
+    format_announce as format_lsd_announce, format_announce_multi as format_lsd_announce_multi,
+    generate_lsd_cookie, parse_announce as parse_lsd_announce, LsdAnnouncement, LsdError,
+    LsdSocket, LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_MULTICAST_ADDR_V4, LSD_MULTICAST_V4,
+    LSD_PORT,
+};
 pub use metadata::{fetch_metadata, fetch_metadata_counted, MetadataFetchError};
-pub use peer_conn::{PeerConnError, PeerConnection};
+pub use peer_conn::{PeerConnError, PeerConnection, PeerStream};
 pub use port_map::{map_inbound_port, MappedPort};
 pub use tracker::{
     announce, announce_counted, derive_http_scrape_url, http_announce, http_scrape, scrape,
     scrape_counted, udp_announce, udp_scrape, AnnounceEvent, AnnounceRequest, AnnounceResponse,
     ScrapeResponse, TrackerError,
 };
+pub use utp::{is_utp_packet, UtpMux, UtpStream};
 
 use bt_core::PeerMessage;
 
 /// Lock-free wire-byte accumulator for tracking raw socket overhead traffic
-/// (handshakes, bitfields, Have, PEX, DHT, trackers, and framing headers).
+/// (handshakes, bitfields, Have, PEX, DHT, LSD, uTP headers/control, trackers, and framing headers).
 #[derive(Debug, Default)]
 pub struct WireCounters {
     rx_bytes: AtomicU64,

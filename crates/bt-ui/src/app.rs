@@ -126,6 +126,7 @@ enum PeerSortColumn {
     Ip,
     Country,
     Client,
+    Proto,
     Progress,
     DownSpeed,
     UpSpeed,
@@ -133,7 +134,7 @@ enum PeerSortColumn {
 
 impl PeerSortColumn {
     const fn default_asc(self) -> bool {
-        matches!(self, Self::Ip | Self::Country | Self::Client)
+        matches!(self, Self::Ip | Self::Country | Self::Client | Self::Proto)
     }
 }
 
@@ -3066,6 +3067,7 @@ fn sort_peers(peers: &mut [&PeerSnapshot], sort_col: PeerSortColumn, sort_asc: b
             PeerSortColumn::Ip => compare_peer_addr(&a.addr, &b.addr),
             PeerSortColumn::Country => a.country.to_lowercase().cmp(&b.country.to_lowercase()),
             PeerSortColumn::Client => a.client.to_lowercase().cmp(&b.client.to_lowercase()),
+            PeerSortColumn::Proto => a.transport.to_lowercase().cmp(&b.transport.to_lowercase()),
             PeerSortColumn::Progress => a.progress.total_cmp(&b.progress),
             PeerSortColumn::DownSpeed => a.download_rate_bps.cmp(&b.download_rate_bps),
             PeerSortColumn::UpSpeed => a.upload_rate_bps.cmp(&b.upload_rate_bps),
@@ -3340,6 +3342,7 @@ fn render_peers_tab(
                 (PeerSortColumn::Ip, "IP", false),
                 (PeerSortColumn::Country, "Country", false),
                 (PeerSortColumn::Client, "Client", false),
+                (PeerSortColumn::Proto, "Proto", false),
                 (PeerSortColumn::Progress, "%", true),
                 (PeerSortColumn::DownSpeed, "Down Speed", true),
                 (PeerSortColumn::UpSpeed, "Up Speed", true),
@@ -3352,7 +3355,8 @@ fn render_peers_tab(
                 .sense(Sense::click())
                 .column(Column::initial(155.0).at_least(105.0).clip(true))
                 .column(Column::initial(64.0).at_least(52.0).clip(true))
-                .column(Column::initial(165.0).at_least(100.0).clip(true))
+                .column(Column::initial(155.0).at_least(100.0).clip(true))
+                .column(Column::initial(52.0).at_least(44.0).clip(true))
                 .column(Column::initial(64.0).at_least(50.0).clip(true))
                 .column(Column::initial(104.0).at_least(86.0).clip(true))
                 .column(Column::initial(92.0).at_least(80.0).clip(true))
@@ -3398,6 +3402,14 @@ fn render_peers_tab(
                             });
                             row.col(|ui| {
                                 theme::table_cell_left(ui, &p.client, is_sel);
+                            });
+                            row.col(|ui| {
+                                let proto = if p.transport.is_empty() {
+                                    "TCP"
+                                } else {
+                                    p.transport.as_str()
+                                };
+                                theme::table_cell_left(ui, proto, is_sel);
                             });
                             row.col(|ui| {
                                 theme::table_cell_right(
@@ -3917,6 +3929,7 @@ mod tests {
                     addr: format!("198.51.100.{}:6881", i + 1),
                     country: "US".to_owned(),
                     client: "PeerCraft".to_owned(),
+                    transport: "uTP".to_owned(),
                     progress: 1.0,
                     download_rate_bps: 0,
                     upload_rate_bps: 0,
@@ -4107,6 +4120,7 @@ mod tests {
                 addr: "198.51.100.10:6881".to_owned(),
                 country: "US".to_owned(),
                 client: "qBittorrent 4.6".to_owned(),
+                transport: "uTP".to_owned(),
                 progress: 0.45,
                 download_rate_bps: 120_000,
                 upload_rate_bps: 5_000,
@@ -4115,6 +4129,7 @@ mod tests {
                 addr: "198.51.100.2:51413".to_owned(),
                 country: "DE".to_owned(),
                 client: "Transmission 4.0".to_owned(),
+                transport: "TCP".to_owned(),
                 progress: 1.0,
                 download_rate_bps: 0,
                 upload_rate_bps: 64_000,
@@ -4123,6 +4138,7 @@ mod tests {
                 addr: "10.0.0.5:6881".to_owned(),
                 country: "FR".to_owned(),
                 client: "Deluge 2.1".to_owned(),
+                transport: "uTP".to_owned(),
                 progress: 0.10,
                 download_rate_bps: 512_000,
                 upload_rate_bps: 12_000,
@@ -4178,6 +4194,13 @@ mod tests {
         assert_eq!(
             refs.iter().map(|p| p.progress).collect::<Vec<_>>(),
             vec![1.0, 0.45, 0.10]
+        );
+        sort_peers(&mut refs, PeerSortColumn::Proto, true);
+        assert_eq!(
+            refs.iter()
+                .map(|p| p.transport.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TCP", "uTP", "uTP"]
         );
         sort_peers(&mut refs, PeerSortColumn::UpSpeed, false);
         assert_eq!(

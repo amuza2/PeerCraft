@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
     CreateTorrentOptions, EncryptionMode, EngineCommand, EngineSettings, FilePriority, InfoHash,
-    ProxyType, TorrentProperties, TorrentSnapshot, PIECE_SIZE_CHOICES,
+    ProxyType, TorrentProperties, TorrentSnapshot, TransportMode, PIECE_SIZE_CHOICES,
 };
 use egui::{
     Align, Color32, CursorIcon, Frame, Id, Layout, RichText, Sense, Vec2, ViewportBuilder,
@@ -439,10 +439,21 @@ fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
                 ui.end_row();
 
                 ui.checkbox(&mut settings.enable_lpd, "Enable Local Peer Discovery");
-                ui.checkbox(
-                    &mut settings.enable_utp,
-                    "Enable bandwidth management [uTP]",
-                );
+                if ui
+                    .checkbox(
+                        &mut settings.enable_utp,
+                        "Enable bandwidth management [uTP]",
+                    )
+                    .changed()
+                {
+                    if settings.enable_utp {
+                        if settings.transport_mode == TransportMode::TcpOnly {
+                            settings.transport_mode = TransportMode::PreferUtp;
+                        }
+                    } else {
+                        settings.transport_mode = TransportMode::TcpOnly;
+                    }
+                }
                 ui.end_row();
 
                 ui.checkbox(
@@ -462,6 +473,37 @@ fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
                 );
                 ui.end_row();
             });
+    });
+
+    ui.add_space(6.0);
+    Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Peer Transport").strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Transport mode:");
+            egui::ComboBox::from_id_salt("peer_transport_mode_combo")
+                .selected_text(settings.transport_mode.display_label())
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        TransportMode::PreferUtp,
+                        TransportMode::PreferTcp,
+                        TransportMode::TcpOnly,
+                        TransportMode::UtpOnly,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut settings.transport_mode,
+                                mode,
+                                mode.display_label(),
+                            )
+                            .changed()
+                        {
+                            settings.enable_utp = mode != TransportMode::TcpOnly;
+                        }
+                    }
+                });
+        });
     });
 
     ui.add_space(6.0);
