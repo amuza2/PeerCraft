@@ -13,6 +13,7 @@ pub enum Icon {
     // Toolbar
     AddTorrent,
     AddUrl,
+    CreateTorrent,
     Remove,
     Start,
     Pause,
@@ -96,13 +97,15 @@ pub fn inline_icon(ui: &mut Ui, icon: Icon, size: f32, color: Option<Color32>) {
 fn icon_accent_color(icon: Icon, default: Color32) -> Color32 {
     match icon {
         Icon::AddTorrent | Icon::Start | Icon::CatCompleted | Icon::StatusConnected => {
-            Color32::from_rgb(46, 160, 67)
+            crate::theme::STATUS_FINISHED_FILL
         }
-        Icon::Remove | Icon::Stop => Color32::from_rgb(200, 65, 65),
-        Icon::AddUrl | Icon::CatDownloading | Icon::TabInfo => Color32::from_rgb(38, 128, 224),
-        Icon::CatSeeding => Color32::from_rgb(66, 168, 72),
-        Icon::Pause => Color32::from_rgb(210, 145, 35),
-        Icon::StatusIdle => Color32::GRAY,
+        Icon::Remove | Icon::Stop => crate::theme::STATUS_ERROR_FILL,
+        Icon::AddUrl | Icon::CreateTorrent | Icon::CatDownloading | Icon::TabInfo => {
+            crate::theme::SELECTION_BG
+        }
+        Icon::CatSeeding => crate::theme::STATUS_SEEDING_FILL,
+        Icon::Pause => crate::theme::STATUS_CHECKING_FILL,
+        Icon::StatusIdle => Color32::from_gray(135),
         _ => default,
     }
 }
@@ -131,6 +134,14 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             );
             painter.rect_stroke(left, 3.0, thin, StrokeKind::Inside);
             painter.rect_stroke(right, 3.0, thin, StrokeKind::Inside);
+        }
+        Icon::CreateTorrent => {
+            // Document outline with small centered plus
+            let doc = Rect::from_center_size(c, Vec2::new(r * 1.45, r * 1.75));
+            painter.rect_stroke(doc, 1.5, thin, StrokeKind::Inside);
+            let pr = r * 0.4;
+            painter.line_segment([Pos2::new(c.x - pr, c.y), Pos2::new(c.x + pr, c.y)], thin);
+            painter.line_segment([Pos2::new(c.x, c.y - pr), Pos2::new(c.x, c.y + pr)], thin);
         }
         Icon::Remove => {
             let d = r * 0.75;

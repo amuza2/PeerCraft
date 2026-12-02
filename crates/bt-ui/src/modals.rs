@@ -12,8 +12,8 @@ use bt_core::{
     ProxyType, TorrentProperties, TorrentSnapshot, TransportMode, PIECE_SIZE_CHOICES,
 };
 use egui::{
-    Align, Color32, CursorIcon, Frame, Id, Layout, RichText, Sense, Vec2, ViewportBuilder,
-    ViewportId,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, RichText, Sense, Vec2,
+    ViewportBuilder, ViewportId,
 };
 use egui_extras::{Column, TableBuilder};
 
@@ -61,13 +61,14 @@ pub fn render_preferences_modal(
     let mut saved = false;
     let mut theme_changed = false;
     let mut close_now = false;
+    let dark = *dark_mode;
 
     let vp_id = ViewportId::from_hash_of("peercraft_preferences_viewport");
     let builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title("Preferences")
-        .with_inner_size([660.0, 480.0])
-        .with_min_inner_size([560.0, 400.0]);
+        .with_inner_size([680.0, 500.0])
+        .with_min_inner_size([580.0, 420.0]);
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         if vp_ctx.input(|i| i.viewport().close_requested())
@@ -76,33 +77,24 @@ pub fn render_preferences_modal(
             close_now = true;
         }
 
-        // Pinned footer bar with OK / Cancel / Apply
+        // Pinned 1px-bordered footer bar with OK / Cancel / Apply
         egui::TopBottomPanel::bottom("prefs_footer")
-            .exact_height(38.0)
+            .exact_height(40.0)
+            .frame(theme::modal_footer_frame(dark))
             .show(vp_ctx, |ui| {
+                theme::paint_top_hairline(ui, dark);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    if ui
-                        .add(egui::Button::new("Apply").min_size(Vec2::new(72.0, 24.0)))
-                        .clicked()
-                    {
-                        // Flush any in-progress DragValue / TextEdit edit in CentralPanel this frame.
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.add(theme::secondary_button("Apply")).clicked() {
                         if let Some(focused) = vp_ctx.memory(|m| m.focused()) {
                             vp_ctx.memory_mut(|m| m.surrender_focus(focused));
                         }
                         saved = true;
                     }
-                    if ui
-                        .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 24.0)))
-                        .clicked()
-                    {
+                    if ui.add(theme::secondary_button("Cancel")).clicked() {
                         close_now = true;
                     }
-                    if ui
-                        .add(egui::Button::new("OK").min_size(Vec2::new(72.0, 24.0)))
-                        .clicked()
-                    {
-                        // Flush any in-progress DragValue / TextEdit edit in CentralPanel this frame.
+                    if ui.add(theme::primary_button("OK")).clicked() {
                         if let Some(focused) = vp_ctx.memory(|m| m.focused()) {
                             vp_ctx.memory_mut(|m| m.surrender_focus(focused));
                         }
@@ -112,72 +104,107 @@ pub fn render_preferences_modal(
                 });
             });
 
-        // Left fixed-width category list (~150px) with solid blue highlight on active item
+        // Left fixed-width 1px-bordered white/dark category list with solid blue active highlight
         egui::SidePanel::left("prefs_categories")
-            .exact_width(150.0)
+            .exact_width(164.0)
             .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(theme::panel_bg(dark))
+                    .inner_margin(Margin {
+                        left: 10,
+                        right: 4,
+                        top: 10,
+                        bottom: 10,
+                    }),
+            )
             .show(vp_ctx, |ui| {
+                let list_h = (ui.available_height() - 32.0).max(150.0);
+                Frame::NONE
+                    .fill(theme::surface_bg(dark))
+                    .stroke(theme::hairline_stroke(dark))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(ui.available_width(), list_h));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for tab in [
+                            PrefsTab::General,
+                            PrefsTab::Connection,
+                            PrefsTab::Bandwidth,
+                            PrefsTab::BitTorrent,
+                            PrefsTab::Queueing,
+                        ] {
+                            let selected = *active_tab == tab;
+                            let width = ui.available_width().max(100.0);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+                            if selected {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(2), ACCENT_BLUE);
+                            } else if resp.hovered() {
+                                let hover = if dark {
+                                    theme::SIDEBAR_HOVER_DARK
+                                } else {
+                                    theme::SIDEBAR_HOVER_LIGHT
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(2), hover);
+                            }
+                            let text_color = if selected {
+                                Color32::WHITE
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            let text = if selected {
+                                RichText::new(tab.title()).color(text_color).strong()
+                            } else {
+                                RichText::new(tab.title()).color(text_color)
+                            };
+                            let text_rect = rect.shrink2(Vec2::new(8.0, 0.0));
+                            ui.put(
+                                text_rect,
+                                egui::Label::new(text).selectable(false).halign(Align::LEFT),
+                            );
+                            if resp.clicked() {
+                                *active_tab = tab;
+                            }
+                        }
+                    });
                 ui.add_space(6.0);
-                for tab in [
-                    PrefsTab::General,
-                    PrefsTab::Connection,
-                    PrefsTab::Bandwidth,
-                    PrefsTab::BitTorrent,
-                    PrefsTab::Queueing,
-                ] {
-                    let selected = *active_tab == tab;
-                    let fill = if selected {
-                        ACCENT_BLUE
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let text_color = if selected {
-                        Color32::WHITE
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    let btn = egui::Button::new(RichText::new(tab.title()).color(text_color))
-                        .fill(fill)
-                        .frame(false)
-                        .min_size(Vec2::new(ui.available_width(), 24.0));
-                    if ui.add(btn).clicked() {
-                        *active_tab = tab;
-                    }
-                }
-                ui.add_space(12.0);
-                ui.separator();
                 if ui.checkbox(dark_mode, "Dark Theme").changed() {
                     theme_changed = true;
                 }
             });
 
-        // Right panel with full-width blue header banner + aligned framed groups
-        egui::CentralPanel::default().show(vp_ctx, |ui| {
-            Frame::NONE
-                .fill(ACCENT_BLUE)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(active_tab.title())
-                            .color(Color32::WHITE)
-                            .strong()
-                            .size(15.0),
-                    );
-                });
-            ui.add_space(8.0);
+        // Right panel with colored section header banner + grid-aligned framed settings cards
+        egui::CentralPanel::default()
+            .frame(
+                Frame::NONE
+                    .fill(theme::panel_bg(dark))
+                    .inner_margin(Margin {
+                        left: 6,
+                        right: 10,
+                        top: 10,
+                        bottom: 10,
+                    }),
+            )
+            .show(vp_ctx, |ui| {
+                theme::modal_header_banner(ui, active_tab.title(), None);
+                ui.add_space(8.0);
 
-            egui::ScrollArea::vertical()
-                .id_salt(("prefs_page_scroll", *active_tab as u8))
-                .auto_shrink([false, false])
-                .show(ui, |ui| match *active_tab {
-                    PrefsTab::General => render_general_page(ui, settings),
-                    PrefsTab::Connection => render_connection_page(ui, settings, download_dir),
-                    PrefsTab::Bandwidth => render_bandwidth_page(ui, settings),
-                    PrefsTab::BitTorrent => render_bittorrent_page(ui, settings),
-                    PrefsTab::Queueing => render_queueing_page(ui, settings),
-                });
-        });
+                egui::ScrollArea::vertical()
+                    .id_salt(("prefs_page_scroll", *active_tab as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match *active_tab {
+                        PrefsTab::General => render_general_page(ui, settings, dark),
+                        PrefsTab::Connection => {
+                            render_connection_page(ui, settings, download_dir, dark)
+                        }
+                        PrefsTab::Bandwidth => render_bandwidth_page(ui, settings, dark),
+                        PrefsTab::BitTorrent => render_bittorrent_page(ui, settings, dark),
+                        PrefsTab::Queueing => render_queueing_page(ui, settings, dark),
+                    });
+            });
     });
 
     if saved {
@@ -189,11 +216,11 @@ pub fn render_preferences_modal(
     (saved, theme_changed)
 }
 
-fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
-    Frame::group(ui.style()).show(ui, |ui| {
+fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Behavior").strong());
-        ui.add_space(4.0);
+        theme::modal_section_title(ui, "Behavior", dark);
+        ui.spacing_mut().item_spacing.y = 6.0;
         ui.checkbox(
             &mut settings.close_to_tray,
             "Minimize to system tray when closing window",
@@ -209,63 +236,78 @@ fn render_connection_page(
     ui: &mut egui::Ui,
     settings: &mut EngineSettings,
     download_dir: &mut String,
+    dark: bool,
 ) {
-    Frame::group(ui.style()).show(ui, |ui| {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Listening Port").strong());
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Port used for incoming connections:");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Random port").clicked() {
-                    let nanos = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.subsec_nanos())
-                        .unwrap_or(12345);
-                    settings.listen_port = 10_000 + (nanos % 50_000) as u16;
-                }
-                ui.add_sized(
-                    [80.0, 20.0],
-                    egui::DragValue::new(&mut settings.listen_port).range(1024..=65535),
-                );
+        theme::modal_section_title(ui, "Listening Port", dark);
+        egui::Grid::new("prefs_listen_port_grid")
+            .num_columns(2)
+            .min_col_width(220.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Port used for incoming connections:");
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [84.0, 22.0],
+                        egui::DragValue::new(&mut settings.listen_port).range(1024..=65535),
+                    );
+                    if ui.button("Random port").clicked() {
+                        let nanos = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.subsec_nanos())
+                            .unwrap_or(12345);
+                        settings.listen_port = 10_000 + (nanos % 50_000) as u16;
+                    }
+                });
+                ui.end_row();
             });
-        });
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 5.0;
         ui.checkbox(&mut settings.enable_upnp, "Enable UPnP port mapping");
         ui.checkbox(&mut settings.enable_nat_pmp, "Enable NAT-PMP port mapping");
         ui.checkbox(&mut settings.randomize_port, "Randomize port each start");
     });
 
-    ui.add_space(6.0);
-    Frame::group(ui.style()).show(ui, |ui| {
+    ui.add_space(8.0);
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Default Download Folder").strong());
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(download_dir).desired_width(ui.available_width() - 84.0),
-            );
-            if ui.button("Browse...").clicked() {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Choose Default Download Folder")
-                    .pick_folder()
-                {
-                    *download_dir = folder.to_string_lossy().into_owned();
-                }
-            }
-        });
+        theme::modal_section_title(ui, "Default Download Folder", dark);
+        egui::Grid::new("prefs_download_dir_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Save location:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(download_dir)
+                            .desired_width((ui.available_width() - 88.0).max(140.0)),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(folder) = rfd::FileDialog::new()
+                            .set_title("Choose Default Download Folder")
+                            .pick_folder()
+                        {
+                            *download_dir = folder.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.end_row();
+            });
     });
 
-    ui.add_space(6.0);
-    Frame::group(ui.style()).show(ui, |ui| {
+    ui.add_space(8.0);
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Proxy Server").strong());
-        ui.add_space(4.0);
+        theme::modal_section_title(ui, "Proxy Server", dark);
         egui::Grid::new("proxy_grid")
             .num_columns(2)
-            .spacing([12.0, 4.0])
+            .min_col_width(92.0)
+            .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Type:");
                 egui::ComboBox::from_id_salt("proxy_type_combo")
+                    .width(140.0)
                     .selected_text(settings.proxy_type.as_str())
                     .show_ui(ui, |ui| {
                         for pt in [
@@ -280,14 +322,14 @@ fn render_connection_page(
                 ui.end_row();
 
                 let enabled = settings.proxy_type != ProxyType::None;
-                ui.label("Proxy:");
+                ui.add_enabled(enabled, egui::Label::new("Proxy:"));
                 ui.add_enabled(
                     enabled,
                     egui::TextEdit::singleline(&mut settings.proxy_host).desired_width(220.0),
                 );
                 ui.end_row();
 
-                ui.label("Port:");
+                ui.add_enabled(enabled, egui::Label::new("Port:"));
                 ui.add_enabled(
                     enabled,
                     egui::DragValue::new(&mut settings.proxy_port).range(1..=65535),
@@ -302,14 +344,14 @@ fn render_connection_page(
                 ui.end_row();
 
                 let auth_on = enabled && settings.proxy_auth;
-                ui.label("Username:");
+                ui.add_enabled(auth_on, egui::Label::new("Username:"));
                 ui.add_enabled(
                     auth_on,
                     egui::TextEdit::singleline(&mut settings.proxy_username).desired_width(220.0),
                 );
                 ui.end_row();
 
-                ui.label("Password:");
+                ui.add_enabled(auth_on, egui::Label::new("Password:"));
                 ui.add_enabled(
                     auth_on,
                     egui::TextEdit::singleline(&mut settings.proxy_password)
@@ -321,129 +363,147 @@ fn render_connection_page(
     });
 }
 
-fn aligned_u64_row(ui: &mut egui::Ui, label: &str, value: &mut u64, enabled: bool) {
-    ui.horizontal(|ui| {
-        ui.add_enabled(enabled, egui::Label::new(label));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_enabled(enabled, egui::DragValue::new(value).range(0..=1_000_000));
-        });
+fn grid_u64_row(ui: &mut egui::Ui, label: &str, value: &mut u64, enabled: bool) {
+    ui.add_enabled(enabled, egui::Label::new(label));
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.add_sized(
+            [84.0, 20.0],
+            egui::DragValue::new(value).range(0..=1_000_000),
+        );
     });
+    ui.end_row();
 }
 
-fn aligned_usize_row(ui: &mut egui::Ui, label: &str, value: &mut usize, min: usize, max: usize) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::DragValue::new(value).range(min..=max));
-        });
-    });
+fn grid_usize_row(ui: &mut egui::Ui, label: &str, value: &mut usize, min: usize, max: usize) {
+    ui.label(label);
+    ui.add_sized([84.0, 20.0], egui::DragValue::new(value).range(min..=max));
+    ui.end_row();
 }
 
-fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
-    Frame::group(ui.style()).show(ui, |ui| {
+fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Queue Settings").strong());
-        ui.add_space(4.0);
-        aligned_usize_row(
-            ui,
-            "Maximum number of active torrents (upload or download): [0: unlimited]",
-            &mut settings.max_active_torrents,
-            0,
-            1000,
-        );
-        aligned_usize_row(
-            ui,
-            "Maximum number of active downloads: [0: unlimited]",
-            &mut settings.max_active_downloads,
-            0,
-            1000,
-        );
-        aligned_usize_row(
-            ui,
-            "Maximum number of active seeds: [0: unlimited]",
-            &mut settings.max_active_seeds,
-            0,
-            1000,
-        );
-    });
-}
-
-fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
-    Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Global Upload Rate Limiting").strong());
-        ui.add_space(4.0);
-        aligned_u64_row(
-            ui,
-            "Maximum upload rate (kB/s): [0: unlimited]",
-            &mut settings.max_upload_kbps,
-            true,
-        );
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut settings.alt_upload_when_not_downloading,
-                "Alternate upload rate when not downloading (kB/s):",
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled(
-                    settings.alt_upload_when_not_downloading,
-                    egui::DragValue::new(&mut settings.alt_upload_kbps).range(0..=1_000_000),
-                )
-                .on_hover_text("0 = unlimited");
+        theme::modal_section_title(ui, "Queue Settings", dark);
+        egui::Grid::new("prefs_queueing_grid")
+            .num_columns(2)
+            .min_col_width(340.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                grid_usize_row(
+                    ui,
+                    "Maximum number of active torrents (upload or download): [0: unlimited]",
+                    &mut settings.max_active_torrents,
+                    0,
+                    1000,
+                );
+                grid_usize_row(
+                    ui,
+                    "Maximum number of active downloads: [0: unlimited]",
+                    &mut settings.max_active_downloads,
+                    0,
+                    1000,
+                );
+                grid_usize_row(
+                    ui,
+                    "Maximum number of active seeds: [0: unlimited]",
+                    &mut settings.max_active_seeds,
+                    0,
+                    1000,
+                );
             });
-        });
-    });
-
-    ui.add_space(6.0);
-    Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Global Download Rate Limiting").strong());
-        ui.add_space(4.0);
-        aligned_u64_row(
-            ui,
-            "Maximum download rate (kB/s): [0: unlimited]",
-            &mut settings.max_download_kbps,
-            true,
-        );
-    });
-
-    ui.add_space(6.0);
-    Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Number of Connections").strong());
-        ui.add_space(4.0);
-        aligned_usize_row(
-            ui,
-            "Global maximum number of connections:",
-            &mut settings.max_global_connections,
-            1,
-            2000,
-        );
-        aligned_usize_row(
-            ui,
-            "Maximum number of connected peers per torrent:",
-            &mut settings.max_peers_per_torrent,
-            1,
-            500,
-        );
-        aligned_usize_row(
-            ui,
-            "Number of upload slots per torrent:",
-            &mut settings.upload_slots_per_torrent,
-            1,
-            100,
-        );
     });
 }
 
-fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
-    Frame::group(ui.style()).show(ui, |ui| {
+fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Basic BitTorrent Features").strong());
-        ui.add_space(4.0);
+        theme::modal_section_title(ui, "Global Upload Rate Limiting", dark);
+        egui::Grid::new("prefs_bw_up_grid")
+            .num_columns(2)
+            .min_col_width(330.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                grid_u64_row(
+                    ui,
+                    "Maximum upload rate (kB/s): [0: unlimited]",
+                    &mut settings.max_upload_kbps,
+                    true,
+                );
+                ui.checkbox(
+                    &mut settings.alt_upload_when_not_downloading,
+                    "Alternate upload rate when not downloading (kB/s):",
+                );
+                ui.add_enabled_ui(settings.alt_upload_when_not_downloading, |ui| {
+                    ui.add_sized(
+                        [84.0, 20.0],
+                        egui::DragValue::new(&mut settings.alt_upload_kbps).range(0..=1_000_000),
+                    )
+                    .on_hover_text("0 = unlimited");
+                });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(8.0);
+    theme::modal_group_frame(dark).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::modal_section_title(ui, "Global Download Rate Limiting", dark);
+        egui::Grid::new("prefs_bw_down_grid")
+            .num_columns(2)
+            .min_col_width(330.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                grid_u64_row(
+                    ui,
+                    "Maximum download rate (kB/s): [0: unlimited]",
+                    &mut settings.max_download_kbps,
+                    true,
+                );
+            });
+    });
+
+    ui.add_space(8.0);
+    theme::modal_group_frame(dark).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::modal_section_title(ui, "Number of Connections", dark);
+        egui::Grid::new("prefs_bw_conn_grid")
+            .num_columns(2)
+            .min_col_width(330.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                grid_usize_row(
+                    ui,
+                    "Global maximum number of connections:",
+                    &mut settings.max_global_connections,
+                    1,
+                    2000,
+                );
+                grid_usize_row(
+                    ui,
+                    "Maximum number of connected peers per torrent:",
+                    &mut settings.max_peers_per_torrent,
+                    1,
+                    500,
+                );
+                grid_usize_row(
+                    ui,
+                    "Number of upload slots per torrent:",
+                    &mut settings.upload_slots_per_torrent,
+                    1,
+                    100,
+                );
+            });
+    });
+}
+
+fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+    theme::modal_group_frame(dark).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::modal_section_title(ui, "Basic BitTorrent Features", dark);
         egui::Grid::new("bt_features_grid")
             .num_columns(2)
-            .spacing([18.0, 4.0])
+            .min_col_width(210.0)
+            .spacing([16.0, 6.0])
             .show(ui, |ui| {
                 ui.checkbox(&mut settings.enable_dht, "Enable DHT Network");
                 ui.checkbox(
@@ -489,61 +549,77 @@ fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
             });
     });
 
-    ui.add_space(6.0);
-    Frame::group(ui.style()).show(ui, |ui| {
+    ui.add_space(8.0);
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Peer Transport").strong());
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Transport mode:");
-            egui::ComboBox::from_id_salt("peer_transport_mode_combo")
-                .selected_text(settings.transport_mode.display_label())
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        TransportMode::PreferUtp,
-                        TransportMode::PreferTcp,
-                        TransportMode::TcpOnly,
-                        TransportMode::UtpOnly,
-                    ] {
-                        if ui
-                            .selectable_value(
-                                &mut settings.transport_mode,
-                                mode,
-                                mode.display_label(),
-                            )
-                            .changed()
-                        {
-                            settings.enable_utp = mode != TransportMode::TcpOnly;
+        theme::modal_section_title(ui, "Peer Transport", dark);
+        egui::Grid::new("prefs_transport_grid")
+            .num_columns(2)
+            .min_col_width(110.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Transport mode:");
+                egui::ComboBox::from_id_salt("peer_transport_mode_combo")
+                    .width(200.0)
+                    .selected_text(settings.transport_mode.display_label())
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            TransportMode::PreferUtp,
+                            TransportMode::PreferTcp,
+                            TransportMode::TcpOnly,
+                            TransportMode::UtpOnly,
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut settings.transport_mode,
+                                    mode,
+                                    mode.display_label(),
+                                )
+                                .changed()
+                            {
+                                settings.enable_utp = mode != TransportMode::TcpOnly;
+                            }
                         }
-                    }
-                });
-        });
+                    });
+                ui.end_row();
+            });
     });
 
-    ui.add_space(6.0);
-    Frame::group(ui.style()).show(ui, |ui| {
+    ui.add_space(8.0);
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Protocol Encryption").strong());
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Outgoing:");
-            egui::ComboBox::from_id_salt("enc_mode_combo")
-                .selected_text(settings.encryption_mode.as_str())
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        EncryptionMode::Disabled,
-                        EncryptionMode::Enabled,
-                        EncryptionMode::Forced,
-                    ] {
-                        ui.selectable_value(&mut settings.encryption_mode, mode, mode.as_str());
-                    }
+        theme::modal_section_title(ui, "Protocol Encryption", dark);
+        egui::Grid::new("prefs_encryption_grid")
+            .num_columns(2)
+            .min_col_width(110.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Outgoing:");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("enc_mode_combo")
+                        .width(110.0)
+                        .selected_text(settings.encryption_mode.as_str())
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                EncryptionMode::Disabled,
+                                EncryptionMode::Enabled,
+                                EncryptionMode::Forced,
+                            ] {
+                                ui.selectable_value(
+                                    &mut settings.encryption_mode,
+                                    mode,
+                                    mode.as_str(),
+                                );
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut settings.allow_incoming_legacy,
+                        "Allow incoming legacy connections",
+                    );
                 });
-            ui.add_space(12.0);
-            ui.checkbox(
-                &mut settings.allow_incoming_legacy,
-                "Allow incoming legacy connections",
-            );
-        });
+                ui.end_row();
+            });
     });
 }
 
@@ -593,13 +669,14 @@ pub fn render_properties_modal(
 
     let mut confirmed = false;
     let mut cancelled = false;
+    let dark = ctx.style().visuals.dark_mode;
 
     let vp_id = ViewportId::from_hash_of(("peercraft_properties_viewport", dialog.info_hash));
     let builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title(format!("{} - Properties", dialog.torrent_name))
-        .with_inner_size([520.0, 540.0])
-        .with_min_inner_size([440.0, 440.0]);
+        .with_inner_size([540.0, 560.0])
+        .with_min_inner_size([460.0, 450.0]);
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         if vp_ctx.input(|i| i.viewport().close_requested())
@@ -608,32 +685,18 @@ pub fn render_properties_modal(
             cancelled = true;
         }
 
-        // Top General / Advanced tab bar
-        egui::TopBottomPanel::top("props_tabs")
-            .exact_height(28.0)
-            .show(vp_ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.selectable_value(&mut dialog.tab, PropsTab::General, "General");
-                    ui.selectable_value(&mut dialog.tab, PropsTab::Advanced, "Advanced");
-                });
-            });
-
-        // Pinned footer with OK / Cancel
+        // Pinned 1px-bordered footer with OK / Cancel
         egui::TopBottomPanel::bottom("props_footer")
-            .exact_height(38.0)
+            .exact_height(40.0)
+            .frame(theme::modal_footer_frame(dark))
             .show(vp_ctx, |ui| {
+                theme::paint_top_hairline(ui, dark);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    if ui
-                        .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 24.0)))
-                        .clicked()
-                    {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.add(theme::secondary_button("Cancel")).clicked() {
                         cancelled = true;
                     }
-                    if ui
-                        .add(egui::Button::new("OK").min_size(Vec2::new(72.0, 24.0)))
-                        .clicked()
-                    {
+                    if ui.add(theme::primary_button("OK")).clicked() {
                         if let Some(focused) = vp_ctx.memory(|m| m.focused()) {
                             vp_ctx.memory_mut(|m| m.surrender_focus(focused));
                         }
@@ -642,14 +705,47 @@ pub fn render_properties_modal(
                 });
             });
 
-        egui::CentralPanel::default().show(vp_ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| match dialog.tab {
-                    PropsTab::General => render_props_general_tab(ui, &mut dialog),
-                    PropsTab::Advanced => render_props_advanced_tab(ui, &dialog),
+        egui::CentralPanel::default()
+            .frame(
+                Frame::NONE
+                    .fill(theme::panel_bg(dark))
+                    .inner_margin(Margin::same(10)),
+            )
+            .show(vp_ctx, |ui| {
+                theme::modal_header_banner(ui, "Torrent Properties", Some(&dialog.torrent_name));
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (tab, title) in [
+                        (PropsTab::General, "General"),
+                        (PropsTab::Advanced, "Advanced"),
+                    ] {
+                        let active = dialog.tab == tab;
+                        let btn = if active {
+                            egui::Button::new(RichText::new(title).color(Color32::WHITE).strong())
+                                .fill(ACCENT_BLUE)
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(76.0, 22.0))
+                        } else {
+                            egui::Button::new(title)
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(76.0, 22.0))
+                        };
+                        if ui.add(btn).clicked() {
+                            dialog.tab = tab;
+                        }
+                    }
                 });
-        });
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match dialog.tab {
+                        PropsTab::General => render_props_general_tab(ui, &mut dialog, dark),
+                        PropsTab::Advanced => render_props_advanced_tab(ui, &dialog, dark),
+                    });
+            });
     });
 
     if confirmed {
@@ -666,12 +762,11 @@ pub fn render_properties_modal(
     }
 }
 
-fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog) {
+fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog, dark: bool) {
     // 1. Trackers group
-    Frame::group(ui.style()).show(ui, |ui| {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Trackers (separate tiers with an empty line)").strong());
-        ui.add_space(4.0);
+        theme::modal_section_title(ui, "Trackers (separate tiers with an empty line)", dark);
         egui::ScrollArea::vertical()
             .id_salt("props_trackers_scroll")
             .max_height(110.0)
@@ -688,85 +783,95 @@ fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog) {
             });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     // 2. Bandwidth Settings group
-    Frame::group(ui.style()).show(ui, |ui| {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Bandwidth Settings").strong());
-        ui.add_space(4.0);
-        aligned_u64_row(
-            ui,
-            "Maximum upload rate (kB/s): [0: default]",
-            &mut dialog.props.max_upload_kbps,
-            true,
-        );
-        aligned_u64_row(
-            ui,
-            "Maximum download rate (kB/s): [0: default]",
-            &mut dialog.props.max_download_kbps,
-            true,
-        );
-        aligned_usize_row(
-            ui,
-            "Number of upload slots: [0: default]",
-            &mut dialog.props.upload_slots,
-            0,
-            100,
-        );
+        theme::modal_section_title(ui, "Bandwidth Settings", dark);
+        egui::Grid::new("props_bw_grid")
+            .num_columns(2)
+            .min_col_width(300.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                grid_u64_row(
+                    ui,
+                    "Maximum upload rate (kB/s): [0: default]",
+                    &mut dialog.props.max_upload_kbps,
+                    true,
+                );
+                grid_u64_row(
+                    ui,
+                    "Maximum download rate (kB/s): [0: default]",
+                    &mut dialog.props.max_download_kbps,
+                    true,
+                );
+                grid_usize_row(
+                    ui,
+                    "Number of upload slots: [0: default]",
+                    &mut dialog.props.upload_slots,
+                    0,
+                    100,
+                );
+            });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     // 3. Seeding Goal group
-    Frame::group(ui.style()).show(ui, |ui| {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Seeding Goal").strong());
-        ui.add_space(4.0);
+        theme::modal_section_title(ui, "Seeding Goal", dark);
         ui.checkbox(
             &mut dialog.props.override_seeding_goal,
             "Override default settings",
         );
+        ui.add_space(4.0);
         let ov = dialog.props.override_seeding_goal;
-        ui.horizontal(|ui| {
-            ui.add_enabled(ov, egui::Label::new("Minimum ratio (%):"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled(
-                    ov,
-                    egui::DragValue::new(&mut dialog.props.min_ratio_pct).range(0..=10_000),
-                );
+        egui::Grid::new("props_seed_goal_grid")
+            .num_columns(2)
+            .min_col_width(300.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.add_enabled(ov, egui::Label::new("Minimum ratio (%):"));
+                ui.add_enabled_ui(ov, |ui| {
+                    ui.add_sized(
+                        [84.0, 20.0],
+                        egui::DragValue::new(&mut dialog.props.min_ratio_pct).range(0..=10_000),
+                    );
+                });
+                ui.end_row();
+
+                ui.add_enabled(ov, egui::Label::new("Minimum seeding time (minutes):"));
+                ui.add_enabled_ui(ov, |ui| {
+                    ui.add_sized(
+                        [84.0, 20.0],
+                        egui::DragValue::new(&mut dialog.props.min_seeding_mins).range(0..=100_000),
+                    );
+                });
+                ui.end_row();
+
+                ui.add_enabled(ov, egui::Label::new("Minimum number of available seeds:"));
+                ui.add_enabled_ui(ov, |ui| {
+                    ui.add_sized(
+                        [84.0, 20.0],
+                        egui::DragValue::new(&mut dialog.props.min_available_seeds).range(0..=1000),
+                    );
+                });
+                ui.end_row();
             });
-        });
-        ui.horizontal(|ui| {
-            ui.add_enabled(ov, egui::Label::new("Minimum seeding time (minutes):"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled(
-                    ov,
-                    egui::DragValue::new(&mut dialog.props.min_seeding_mins).range(0..=100_000),
-                );
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.add_enabled(ov, egui::Label::new("Minimum number of available seeds:"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled(
-                    ov,
-                    egui::DragValue::new(&mut dialog.props.min_available_seeds).range(0..=1000),
-                );
-            });
-        });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     // 4. Other Settings group (2-column checkbox grid)
-    Frame::group(ui.style()).show(ui, |ui| {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Other Settings").strong());
-        ui.add_space(4.0);
+        theme::modal_section_title(ui, "Other Settings", dark);
         egui::Grid::new("props_other_grid")
             .num_columns(2)
-            .spacing([40.0, 4.0])
+            .min_col_width(190.0)
+            .spacing([24.0, 6.0])
             .show(ui, |ui| {
                 ui.checkbox(&mut dialog.props.initial_seeding, "Initial Seeding");
                 ui.checkbox(&mut dialog.props.enable_pex, "Peer Exchange");
@@ -779,13 +884,13 @@ fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog) {
     });
 }
 
-fn render_props_advanced_tab(ui: &mut egui::Ui, dialog: &PropertiesDialog) {
-    Frame::group(ui.style()).show(ui, |ui| {
+fn render_props_advanced_tab(ui: &mut egui::Ui, dialog: &PropertiesDialog, dark: bool) {
+    theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Torrent Metadata").strong());
-        ui.add_space(4.0);
+        theme::modal_section_title(ui, "Torrent Metadata", dark);
         egui::Grid::new("props_adv_grid")
             .num_columns(2)
+            .min_col_width(100.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 ui.label("Info-Hash:");
@@ -793,11 +898,11 @@ fn render_props_advanced_tab(ui: &mut egui::Ui, dialog: &PropertiesDialog) {
                 ui.end_row();
 
                 ui.label("Piece Length:");
-                ui.label(format_bytes(dialog.piece_length));
+                ui.monospace(format_bytes(dialog.piece_length));
                 ui.end_row();
 
                 ui.label("Pieces:");
-                ui.label(dialog.num_pieces.to_string());
+                ui.monospace(dialog.num_pieces.to_string());
                 ui.end_row();
 
                 ui.label("Save Path:");
@@ -1832,13 +1937,14 @@ pub fn render_create_torrent_modal(
 ) -> Option<CreateTorrentAction> {
     let mut action: Option<CreateTorrentAction> = None;
     let is_running = dialog.active_job.is_some();
+    let dark = ctx.style().visuals.dark_mode;
 
     let vp_id = ViewportId::from_hash_of("peercraft_create_torrent_viewport");
     let builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title("Create New Torrent")
-        .with_inner_size([560.0, 520.0])
-        .with_min_inner_size([460.0, 440.0]);
+        .with_inner_size([580.0, 540.0])
+        .with_min_inner_size([480.0, 460.0]);
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         if vp_ctx.input(|i| i.viewport().close_requested())
@@ -1852,10 +1958,11 @@ pub fn render_create_torrent_modal(
         }
 
         egui::TopBottomPanel::bottom("create_torrent_footer")
-            .exact_height(46.0)
+            .exact_height(44.0)
+            .frame(theme::modal_footer_frame(dark))
             .show(vp_ctx, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                theme::paint_top_hairline(ui, dark);
+                ui.horizontal_centered(|ui| {
                     if let Some(ref job) = dialog.active_job {
                         let done = job.bytes_done.load(Ordering::Relaxed);
                         let total = job.bytes_total.load(Ordering::Relaxed);
@@ -1866,20 +1973,25 @@ pub fn render_create_torrent_modal(
                         };
                         ui.add(
                             egui::ProgressBar::new(frac)
-                                .desired_width((ui.available_width() - 170.0).max(120.0))
+                                .desired_width((ui.available_width() - 176.0).max(120.0))
                                 .text(format!("Hashing... {:.1}%", frac * 100.0)),
                         );
                     } else if let Some(ref err) = dialog.error_message {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(200, 35, 35)));
+                        ui.label(RichText::new(err).color(theme::STATUS_ERROR_FILL));
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui.add(theme::secondary_button("Cancel")).clicked() {
+                            action = Some(if is_running {
+                                CreateTorrentAction::CancelJob
+                            } else {
+                                CreateTorrentAction::Close
+                            });
+                        }
                         let can_create = !is_running && !dialog.source_path.trim().is_empty();
                         if ui
-                            .add_enabled(
-                                can_create,
-                                egui::Button::new("Create").min_size(Vec2::new(76.0, 24.0)),
-                            )
+                            .add_enabled(can_create, theme::primary_button("Create"))
                             .clicked()
                         {
                             let src = PathBuf::from(dialog.source_path.trim());
@@ -1938,147 +2050,165 @@ pub fn render_create_torrent_modal(
                                 });
                             }
                         }
-                        if ui
-                            .add(egui::Button::new("Cancel").min_size(Vec2::new(76.0, 24.0)))
-                            .clicked()
-                        {
-                            action = Some(if is_running {
-                                CreateTorrentAction::CancelJob
-                            } else {
-                                CreateTorrentAction::Close
-                            });
-                        }
                     });
                 });
             });
 
-        egui::CentralPanel::default().show(vp_ctx, |ui| {
-            ui.add_enabled_ui(!is_running, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("create_torrent_body_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Select Source
-                        Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new("Select Source").strong());
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dialog.source_path)
-                                        .hint_text("Choose a file or directory...")
-                                        .desired_width((ui.available_width() - 180.0).max(160.0)),
-                                );
-                                if ui.button("Add File").clicked() {
-                                    if let Some(file) = rfd::FileDialog::new()
-                                        .set_title("Select File to Share")
-                                        .pick_file()
-                                    {
-                                        dialog.source_path = file.to_string_lossy().into_owned();
-                                        dialog.error_message = None;
-                                    }
-                                }
-                                if ui.button("Add Directory").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new()
-                                        .set_title("Select Directory to Share")
-                                        .pick_folder()
-                                    {
-                                        dialog.source_path = dir.to_string_lossy().into_owned();
-                                        dialog.error_message = None;
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Ignore files:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dialog.ignore_patterns)
-                                        .hint_text(".DS_Store, Thumbs.db")
-                                        .desired_width(ui.available_width()),
-                                );
-                            });
-                        });
+        egui::CentralPanel::default()
+            .frame(
+                Frame::NONE
+                    .fill(theme::panel_bg(dark))
+                    .inner_margin(Margin::same(10)),
+            )
+            .show(vp_ctx, |ui| {
+                theme::modal_header_banner(ui, "Create New Torrent", None);
+                ui.add_space(8.0);
 
-                        ui.add_space(6.0);
-
-                        // Torrent Properties
-                        Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new("Torrent Properties").strong());
-                            ui.add_space(4.0);
-
-                            ui.label("Trackers (one per line; blank line separates tiers):");
-                            ui.add(
-                                egui::TextEdit::multiline(&mut dialog.trackers_text)
-                                    .desired_rows(4)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(4.0);
-
-                            ui.label("Web Seeds (optional, one URL per line):");
-                            ui.add(
-                                egui::TextEdit::multiline(&mut dialog.web_seeds_text)
-                                    .desired_rows(2)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(4.0);
-
-                            egui::Grid::new("create_torrent_props_grid")
-                                .num_columns(2)
-                                .spacing([8.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label("Comment:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut dialog.comment)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Piece size:");
-                                    egui::ComboBox::from_id_salt("create_torrent_piece_size")
-                                        .selected_text(format_piece_size_label(dialog.piece_length))
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut dialog.piece_length,
-                                                None,
-                                                "Auto detect",
+                ui.add_enabled_ui(!is_running, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("create_torrent_body_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Select Source
+                            theme::modal_group_frame(dark).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                theme::modal_section_title(ui, "Select Source", dark);
+                                egui::Grid::new("create_torrent_source_grid")
+                                    .num_columns(2)
+                                    .min_col_width(88.0)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Source path:");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut dialog.source_path)
+                                                    .hint_text("Choose a file or directory...")
+                                                    .desired_width(
+                                                        (ui.available_width() - 186.0).max(140.0),
+                                                    ),
                                             );
-                                            for &sz in PIECE_SIZE_CHOICES {
-                                                ui.selectable_value(
-                                                    &mut dialog.piece_length,
-                                                    Some(sz),
-                                                    format_piece_size_label(Some(sz)),
-                                                );
+                                            if ui.button("Add File").clicked() {
+                                                if let Some(file) = rfd::FileDialog::new()
+                                                    .set_title("Select File to Share")
+                                                    .pick_file()
+                                                {
+                                                    dialog.source_path =
+                                                        file.to_string_lossy().into_owned();
+                                                    dialog.error_message = None;
+                                                }
+                                            }
+                                            if ui.button("Add Directory").clicked() {
+                                                if let Some(dir) = rfd::FileDialog::new()
+                                                    .set_title("Select Directory to Share")
+                                                    .pick_folder()
+                                                {
+                                                    dialog.source_path =
+                                                        dir.to_string_lossy().into_owned();
+                                                    dialog.error_message = None;
+                                                }
                                             }
                                         });
-                                    ui.end_row();
-                                });
-                        });
+                                        ui.end_row();
 
-                        ui.add_space(6.0);
-
-                        // Options
-                        Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new("Options").strong());
-                            ui.add_space(4.0);
-                            ui.checkbox(
-                                &mut dialog.is_private,
-                                "Private torrent (disable DHT & PEX)",
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("Source:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut dialog.source_tag)
-                                        .hint_text("Optional private tracker source tag")
-                                        .desired_width(ui.available_width()),
-                                );
+                                        ui.label("Ignore files:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut dialog.ignore_patterns)
+                                                .hint_text(".DS_Store, Thumbs.db")
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        ui.end_row();
+                                    });
                             });
-                            ui.checkbox(&mut dialog.start_seeding, "Start seeding");
+
+                            ui.add_space(8.0);
+
+                            // Torrent Properties
+                            theme::modal_group_frame(dark).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                theme::modal_section_title(ui, "Torrent Properties", dark);
+
+                                ui.label("Trackers (one per line; blank line separates tiers):");
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut dialog.trackers_text)
+                                        .desired_rows(4)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(6.0);
+
+                                ui.label("Web Seeds (optional, one URL per line):");
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut dialog.web_seeds_text)
+                                        .desired_rows(2)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(6.0);
+
+                                egui::Grid::new("create_torrent_props_grid")
+                                    .num_columns(2)
+                                    .min_col_width(88.0)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Comment:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut dialog.comment)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label("Piece size:");
+                                        egui::ComboBox::from_id_salt("create_torrent_piece_size")
+                                            .width(150.0)
+                                            .selected_text(format_piece_size_label(
+                                                dialog.piece_length,
+                                            ))
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut dialog.piece_length,
+                                                    None,
+                                                    "Auto detect",
+                                                );
+                                                for &sz in PIECE_SIZE_CHOICES {
+                                                    ui.selectable_value(
+                                                        &mut dialog.piece_length,
+                                                        Some(sz),
+                                                        format_piece_size_label(Some(sz)),
+                                                    );
+                                                }
+                                            });
+                                        ui.end_row();
+                                    });
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Options
+                            theme::modal_group_frame(dark).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                theme::modal_section_title(ui, "Options", dark);
+                                ui.checkbox(
+                                    &mut dialog.is_private,
+                                    "Private torrent (disable DHT & PEX)",
+                                );
+                                ui.add_space(4.0);
+                                egui::Grid::new("create_torrent_options_grid")
+                                    .num_columns(2)
+                                    .min_col_width(88.0)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Source:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut dialog.source_tag)
+                                                .hint_text("Optional private tracker source tag")
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        ui.end_row();
+                                    });
+                                ui.add_space(4.0);
+                                ui.checkbox(&mut dialog.start_seeding, "Start seeding");
+                            });
                         });
-                    });
+                });
             });
-        });
     });
 
     action
@@ -2095,74 +2225,52 @@ pub fn render_existing_files_modal(
     }
 
     let mut action = None;
+    let dark = ctx.style().visuals.dark_mode;
 
     let screen_rect = ctx.screen_rect();
     egui::Area::new(Id::new("existing_files_backdrop"))
         .order(egui::Order::Middle)
         .fixed_pos(screen_rect.min)
+        .interactable(true)
         .show(ctx, |ui| {
-            let (_id, rect) = ui.allocate_space(screen_rect.size());
-            ui.interact(
-                rect,
-                Id::new("existing_files_backdrop_sense"),
-                Sense::click(),
-            );
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
-        });
-
-    let screen_rect = ctx.screen_rect();
-    egui::Area::new(Id::new("existing_files_backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen_rect.min)
-        .show(ctx, |ui| {
-            let (_id, rect) = ui.allocate_space(screen_rect.size());
-            ui.interact(
-                rect,
-                Id::new("existing_files_backdrop_sense"),
-                Sense::click(),
-            );
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
             ui.painter()
                 .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
         });
 
     egui::Window::new("Existing Files")
+        .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .fixed_size([460.0, 260.0])
+        .fixed_size([460.0, 276.0])
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("⚠")
-                        .size(22.0)
-                        .color(Color32::from_rgb(217, 145, 0)),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Local Files Already Exist")
-                        .strong()
-                        .size(15.0),
-                );
-            });
-            ui.add_space(6.0);
+            theme::modal_header_banner_colored(
+                ui,
+                theme::STATUS_CHECKING_FILL,
+                "Local Files Already Exist",
+                None,
+            );
+            ui.add_space(8.0);
             ui.label(
-                "The following destination path(s) already exist on disk. \
-                 Continuing will hash-check existing pieces to resume or seed.",
+                "The following destination path(s) already exist on disk.                  Continuing will hash-check existing pieces to resume or seed.",
             );
             ui.add_space(8.0);
 
-            Frame::group(ui.style()).show(ui, |ui| {
+            theme::modal_group_frame(dark).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical()
                     .id_salt("existing_files_scroll")
-                    .max_height(150.0)
+                    .max_height(136.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for path in existing_paths {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(path.display().to_string()).monospace(),
+                                    RichText::new(path.display().to_string())
+                                        .monospace()
+                                        .size(11.5),
                                 )
                                 .wrap(),
                             );
@@ -2171,12 +2279,15 @@ pub fn render_existing_files_modal(
             });
 
             ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Continue").clicked() {
-                    action = Some(ExistingFilesAction::Continue);
-                }
-                if ui.button("Go Back").clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.add(theme::secondary_button("Go Back")).clicked() {
                     action = Some(ExistingFilesAction::GoBack);
+                }
+                if ui.add(theme::primary_button("Continue")).clicked() {
+                    action = Some(ExistingFilesAction::Continue);
                 }
             });
         });
@@ -2220,6 +2331,7 @@ pub fn render_remove_confirm_modal(
     }
 
     let mut action = None;
+    let dark = ctx.style().visuals.dark_mode;
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         return Some(RemoveConfirmAction::Cancel);
     }
@@ -2242,25 +2354,38 @@ pub fn render_remove_confirm_modal(
         format!("Remove {count} Torrents")
     };
 
-    egui::Window::new(title)
+    egui::Window::new(&title)
         .id(Id::new("remove_confirm_window"))
+        .title_bar(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
-        .fixed_size(Vec2::new(400.0, 0.0))
+        .fixed_size(Vec2::new(420.0, 0.0))
         .show(ctx, |ui| {
+            let banner_color = if dialog.delete_files {
+                theme::STATUS_ERROR_FILL
+            } else {
+                ACCENT_BLUE
+            };
+            theme::modal_header_banner_colored(ui, banner_color, &title, None);
+            ui.add_space(8.0);
+
             if count == 1 {
                 let name = &dialog.items[0].1;
                 ui.label("Are you sure you want to remove this torrent?");
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(name).strong()).wrap());
+                theme::modal_group_frame(dark).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(name).strong()).wrap());
+                });
             } else {
                 ui.label(format!(
                     "Are you sure you want to remove {count} selected torrents?"
                 ));
                 ui.add_space(6.0);
-                Frame::group(ui.style()).show(ui, |ui| {
+                theme::modal_group_frame(dark).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical()
                         .id_salt("remove_confirm_list")
                         .max_height(120.0)
@@ -2285,29 +2410,28 @@ pub fn render_remove_confirm_modal(
                         "Downloaded files for the selected torrent(s) will be permanently deleted.",
                     )
                     .small()
-                    .color(Color32::from_rgb(200, 70, 70)),
+                    .color(theme::STATUS_ERROR_FILL),
                 );
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.add(theme::secondary_button("Cancel")).clicked() {
+                    action = Some(RemoveConfirmAction::Cancel);
+                }
                 let remove_btn = if dialog.delete_files {
-                    egui::Button::new(RichText::new("Remove").color(Color32::WHITE))
-                        .fill(Color32::from_rgb(195, 55, 55))
+                    theme::danger_button("Remove")
                 } else {
-                    egui::Button::new("Remove")
+                    theme::primary_button("Remove")
                 };
-                if ui.add(remove_btn.min_size(Vec2::new(76.0, 24.0))).clicked() {
+                if ui.add(remove_btn).clicked() {
                     action = Some(RemoveConfirmAction::Confirm {
                         items: dialog.items.iter().map(|(h, _)| *h).collect(),
                         delete_files: dialog.delete_files,
                     });
-                }
-                if ui
-                    .add(egui::Button::new("Cancel").min_size(Vec2::new(76.0, 24.0)))
-                    .clicked()
-                {
-                    action = Some(RemoveConfirmAction::Cancel);
                 }
             });
         });

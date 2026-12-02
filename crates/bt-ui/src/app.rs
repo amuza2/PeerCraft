@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use bt_core::{
     AddTorrentOptions, CreateTorrentOptions, EngineCommand, EngineEvent, EngineSettings,
-    EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo, PeerSnapshot, TorrentPriority,
-    TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+    EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo, PeerSnapshot, ProxyType,
+    TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Direction, FontId, Layout, Pos2, Rect, RichText,
-    Sense, Stroke, StrokeKind, Vec2,
+    Align, Color32, CornerRadius, CursorIcon, Direction, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
 
@@ -283,7 +283,7 @@ impl PeercraftApp {
         settings: EngineSettings,
         bridge: Box<dyn EngineBridge>,
     ) -> Self {
-        cc.egui_ctx.set_visuals(theme::build_visuals(false));
+        theme::apply_style(&cc.egui_ctx, false);
 
         let dir_str = default_download_dir.to_string_lossy().into_owned();
         let mut logs = VecDeque::with_capacity(200);
@@ -884,13 +884,16 @@ impl PeercraftApp {
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
-        ctx.set_visuals(theme::build_visuals(self.dark_mode));
+        theme::apply_style(ctx, self.dark_mode);
     }
 
     fn render_menu_bar(&mut self, ctx: &egui::Context) {
+        let dark = self.dark_mode;
         egui::TopBottomPanel::top("menu_bar")
             .exact_height(24.0)
+            .frame(theme::chrome_bar_frame(dark))
             .show(ctx, |ui| {
+                theme::paint_bottom_hairline(ui, dark);
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         if ui
@@ -956,13 +959,17 @@ impl PeercraftApp {
         if !self.show_toolbar {
             return;
         }
+        let dark = self.dark_mode;
         egui::TopBottomPanel::top("toolbar")
             .exact_height(32.0)
+            .frame(theme::chrome_bar_frame(dark))
             .show(ctx, |ui| {
+                theme::paint_bottom_hairline(ui, dark);
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     let has_sel = self.selected_hash.is_some();
 
+                    // Group 1: Add / Create / Remove
                     if icons::toolbar_button(ui, Icon::AddTorrent, "Add .torrent (Ctrl+O)", true)
                         .clicked()
                     {
@@ -973,11 +980,20 @@ impl PeercraftApp {
                     {
                         self.show_magnet_prompt = true;
                     }
-                    ui.separator();
+                    if icons::toolbar_button(ui, Icon::CreateTorrent, "Create Torrent...", true)
+                        .clicked()
+                        && self.create_torrent_dialog.is_none()
+                    {
+                        self.create_torrent_dialog = Some(CreateTorrentDialog::default());
+                    }
                     if icons::toolbar_button(ui, Icon::Remove, "Remove (Delete)", has_sel).clicked()
                     {
                         self.request_remove_selected();
                     }
+
+                    theme::toolbar_divider(ui, dark);
+
+                    // Group 2: Start / Pause / Stop
                     if icons::toolbar_button(ui, Icon::Start, "Start / Resume (Space)", has_sel)
                         .clicked()
                     {
@@ -997,7 +1013,10 @@ impl PeercraftApp {
                             self.ui.stop_torrent(h);
                         }
                     }
-                    ui.separator();
+
+                    theme::toolbar_divider(ui, dark);
+
+                    // Group 3: Queue Up / Down
                     if icons::toolbar_button(ui, Icon::MoveUp, "Move Up Queue", has_sel).clicked() {
                         self.move_selected(-1);
                     }
@@ -1006,15 +1025,10 @@ impl PeercraftApp {
                     {
                         self.move_selected(1);
                     }
-                    ui.separator();
-                    if icons::toolbar_button(ui, Icon::Preferences, "Preferences (Ctrl+,)", true)
-                        .clicked()
-                    {
-                        self.show_preferences_modal = true;
-                    }
 
+                    // Right-aligned Preferences gear, Theme toggle, and Search input
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(8.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let theme_icon = if self.dark_mode {
                             Icon::ThemeLight
                         } else {
@@ -1026,8 +1040,19 @@ impl PeercraftApp {
                             self.dark_mode = !self.dark_mode;
                             self.apply_theme(ctx);
                         }
+                        if icons::toolbar_button(
+                            ui,
+                            Icon::Preferences,
+                            "Preferences (Ctrl+,)",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.show_preferences_modal = true;
+                        }
 
-                        ui.add_space(4.0);
+                        theme::toolbar_divider(ui, dark);
+
                         ui.push_id("toolbar_search_clear", |ui| {
                             let clear_resp = ui.add_visible(
                                 !self.search_query.is_empty(),
@@ -1041,7 +1066,7 @@ impl PeercraftApp {
                         });
                         let search_resp = ui
                             .allocate_ui_with_layout(
-                                Vec2::new(180.0, 22.0),
+                                Vec2::new(190.0, 22.0),
                                 Layout::centered_and_justified(Direction::LeftToRight),
                                 |ui| {
                                     ui.add(
@@ -1049,7 +1074,7 @@ impl PeercraftApp {
                                             .id(egui::Id::new(SEARCH_FILTER_ID))
                                             .hint_text("Filter torrents... (Ctrl+F)")
                                             .vertical_align(Align::Center)
-                                            .desired_width(180.0),
+                                            .desired_width(190.0),
                                     )
                                     .on_hover_text("Filter torrents by name or label (Ctrl+F or /)")
                                 },
@@ -1068,13 +1093,16 @@ impl PeercraftApp {
         if !self.show_sidebar {
             return;
         }
+        let dark = self.dark_mode;
         egui::SidePanel::left("category_sidebar")
             .resizable(true)
-            .default_width(180.0)
-            .min_width(130.0)
-            .max_width(300.0)
+            .default_width(178.0)
+            .min_width(136.0)
+            .max_width(290.0)
+            .frame(theme::sidebar_panel_frame(dark))
             .show(ctx, |ui| {
-                ui.add_space(4.0);
+                theme::paint_right_hairline(ui, dark);
+                ui.add_space(2.0);
                 let categories = [
                     (SidebarCategory::All, Icon::CatAll, "Torrents"),
                     (
@@ -1088,7 +1116,6 @@ impl PeercraftApp {
                     (SidebarCategory::Inactive, Icon::CatInactive, "Inactive"),
                 ];
 
-                let dark = self.dark_mode;
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (cat, icon, label) in categories {
                     let count = self.category_count(cat);
@@ -1102,13 +1129,14 @@ impl PeercraftApp {
 
                 ui.add_space(6.0);
                 ui.separator();
+                ui.add_space(2.0);
                 let mut rename_req: Option<String> = None;
                 let mut delete_req: Option<String> = None;
                 let mut add_label_clicked = false;
                 let labels_snapshot = self.settings.labels.clone();
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Labels").strong());
+                    ui.label(RichText::new("Labels").strong().size(12.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("+").on_hover_text("Add Label").clicked() {
                             add_label_clicked = true;
@@ -1116,36 +1144,41 @@ impl PeercraftApp {
                     });
                 });
 
-                egui::CollapsingHeader::new("Custom Labels")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for lbl in &labels_snapshot {
-                            let count = self.label_count(lbl);
-                            let selected = self.selected_label.as_deref() == Some(lbl.as_str());
-                            let resp = theme::sidebar_filter_item(
-                                ui,
-                                Icon::CatLabels,
-                                lbl,
-                                count,
-                                selected,
-                                dark,
-                            );
-                            if resp.clicked() {
-                                self.selected_label = Some(lbl.clone());
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Rename...").clicked() {
-                                    rename_req = Some(lbl.clone());
-                                    ui.close_menu();
-                                }
-                                if ui.button("Delete").clicked() {
-                                    delete_req = Some(lbl.clone());
-                                    ui.close_menu();
-                                }
-                            });
+                ui.add_space(2.0);
+                if labels_snapshot.is_empty() {
+                    ui.label(
+                        RichText::new("No labels yet")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                } else {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for lbl in &labels_snapshot {
+                        let count = self.label_count(lbl);
+                        let selected = self.selected_label.as_deref() == Some(lbl.as_str());
+                        let resp = theme::sidebar_filter_item(
+                            ui,
+                            Icon::CatLabels,
+                            lbl,
+                            count,
+                            selected,
+                            dark,
+                        );
+                        if resp.clicked() {
+                            self.selected_label = Some(lbl.clone());
                         }
-                    });
+                        resp.context_menu(|ui| {
+                            if ui.button("Rename...").clicked() {
+                                rename_req = Some(lbl.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Delete").clicked() {
+                                delete_req = Some(lbl.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }
 
                 if add_label_clicked {
                     self.label_modal = Some(LabelModal {
@@ -1193,33 +1226,83 @@ impl PeercraftApp {
             return;
         }
         let (down_bps, up_bps) = self.global_speeds();
+        let total_down_bytes = self.ui.snapshot.payload_down_bytes;
+        let total_up_bytes = self.ui.snapshot.payload_up_bytes;
         let peers = self.total_connected_peers();
-        let dht_nodes = if self.settings.enable_dht {
-            self.ui.snapshot.dht_nodes
+        let dht_enabled = self.settings.enable_dht && self.settings.proxy_type == ProxyType::None;
+        let dht_text = if dht_enabled {
+            format!("DHT: {} nodes", self.ui.snapshot.dht_nodes)
         } else {
-            0
+            "DHT: Off".to_owned()
         };
         let active = peers > 0 || down_bps > 0 || up_bps > 0;
+        let (port_icon, port_label, port_tooltip) = if self.settings.proxy_type != ProxyType::None {
+            (
+                if active {
+                    Icon::StatusConnected
+                } else {
+                    Icon::StatusIdle
+                },
+                format!("Proxy: {}", self.settings.proxy_type.as_str()),
+                format!(
+                    "Routing traffic via {} proxy ({}:{})",
+                    self.settings.proxy_type.as_str(),
+                    self.settings.proxy_host,
+                    self.settings.proxy_port
+                ),
+            )
+        } else if active {
+            (
+                Icon::StatusConnected,
+                format!("Port {} • Connected", self.settings.listen_port),
+                format!(
+                    "Listening on port {} ({} connected peers)",
+                    self.settings.listen_port, peers
+                ),
+            )
+        } else {
+            (
+                Icon::StatusIdle,
+                format!("Port {} • Idle", self.settings.listen_port),
+                format!("Listening on port {}", self.settings.listen_port),
+            )
+        };
 
         let dark = self.dark_mode;
         egui::TopBottomPanel::bottom("status_bar")
             .exact_height(24.0)
+            .frame(theme::status_bar_frame(dark))
             .show(ctx, |ui| {
+                theme::paint_top_hairline(ui, dark);
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let (icon, label) = if active {
-                        (Icon::StatusConnected, "Connected")
-                    } else {
-                        (Icon::StatusIdle, "Idle")
-                    };
-                    icons::inline_icon(ui, icon, 11.0, None);
-                    ui.add(egui::Label::new(RichText::new(label).size(11.5)).selectable(false));
+                    ui.add(
+                        egui::Label::new(RichText::new(dht_text).monospace().size(11.5))
+                            .selectable(false),
+                    );
                     theme::status_bar_divider(ui, dark);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("DHT: {dht_nodes} nodes"))
-                                .monospace()
-                                .size(11.5),
+                            RichText::new(format!(
+                                "D: {} (T: {})",
+                                format_speed(down_bps),
+                                format_bytes(total_down_bytes)
+                            ))
+                            .monospace()
+                            .size(11.5),
+                        )
+                        .selectable(false),
+                    );
+                    theme::status_bar_divider(ui, dark);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "U: {} (T: {})",
+                                format_speed(up_bps),
+                                format_bytes(total_up_bytes)
+                            ))
+                            .monospace()
+                            .size(11.5),
                         )
                         .selectable(false),
                     );
@@ -1232,24 +1315,16 @@ impl PeercraftApp {
                         )
                         .selectable(false),
                     );
-                    theme::status_bar_divider(ui, dark);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("D: {:>10}", format_speed(down_bps)))
-                                .monospace()
-                                .size(11.5),
-                        )
-                        .selectable(false),
-                    );
-                    theme::status_bar_divider(ui, dark);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("U: {:>10}", format_speed(up_bps)))
-                                .monospace()
-                                .size(11.5),
-                        )
-                        .selectable(false),
-                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let lbl_resp = ui.add(
+                            egui::Label::new(RichText::new(port_label).monospace().size(11.5))
+                                .selectable(false),
+                        );
+                        icons::inline_icon(ui, port_icon, 10.5, None);
+                        lbl_resp.on_hover_text(port_tooltip);
+                    });
                 });
             });
     }
@@ -1272,84 +1347,120 @@ impl PeercraftApp {
         let dark = self.dark_mode;
         egui::TopBottomPanel::bottom("detail_pane")
             .resizable(true)
-            .default_height(220.0)
-            .min_height(130.0)
+            .default_height(226.0)
+            .min_height(136.0)
             .max_height(500.0)
+            .frame(theme::detail_panel_frame(dark))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let tabs = [
-                        (DetailTab::Info, Icon::TabInfo, "Info"),
-                        (DetailTab::Trackers, Icon::TabTrackers, "Trackers"),
-                        (DetailTab::Peers, Icon::TabPeers, "Peers"),
-                        (DetailTab::Pieces, Icon::TabPieces, "Pieces"),
-                        (DetailTab::Files, Icon::TabFiles, "Files"),
-                        (DetailTab::Speed, Icon::TabSpeed, "Speed"),
-                        (DetailTab::Logger, Icon::TabLogger, "Logger"),
-                    ];
-                    for (tab, icon, label) in tabs {
-                        let is_active = self.detail_tab == tab;
-                        if theme::detail_tab_button(ui, icon, label, is_active, dark).clicked() {
-                            self.detail_tab = tab;
-                        }
-                    }
-                });
-                ui.separator();
-
-                // auto_shrink([false, false]) guarantees switching tabs never collapses or resets panel height.
-                egui::ScrollArea::both()
-                    .id_salt(("detail_tab_scroll", self.detail_tab as u8))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.detail_tab {
-                        DetailTab::Info => render_info_tab(ui, selected.as_ref()),
-                        DetailTab::Trackers => render_trackers_tab(
-                            ui,
-                            selected.as_ref(),
-                            &mut self.selected_tracker_url,
-                            &mut self.trackers_sort_col,
-                            &mut self.trackers_sort_asc,
-                            &mut peer_action,
-                            &mut edit_trackers_for,
-                            dark,
-                        ),
-                        DetailTab::Peers => render_peers_tab(
-                            ui,
-                            selected.as_ref(),
-                            &mut self.selected_peer_addr,
-                            &mut self.peers_sort_col,
-                            &mut self.peers_sort_asc,
-                            &mut peer_action,
-                            &mut copy_peer,
-                            dark,
-                        ),
-                        DetailTab::Pieces => render_pieces_tab(ui, selected.as_ref()),
-                        DetailTab::Files => {
-                            if let Some(action) = render_files_tree_tab(
-                                ui,
-                                selected.as_ref(),
-                                &mut self.files_sort_col,
-                                &mut self.files_sort_asc,
-                            ) {
-                                match action {
-                                    FilesTabAction::UpdateSelection(cmd) => {
-                                        peer_action = Some(cmd);
-                                    }
-                                    FilesTabAction::OpenFile(p) => {
-                                        open_file_req = Some(p);
-                                    }
-                                    FilesTabAction::OpenContainingFolder(p) => {
-                                        open_folder_req = Some(p);
-                                    }
+                theme::paint_top_hairline(ui, dark);
+                // Connected tab strip with crisp 1px baseline broken under the active tab.
+                let mut active_tab_rect: Option<Rect> = None;
+                let strip_resp = Frame::NONE
+                    .fill(theme::chrome_bg(dark))
+                    .inner_margin(Margin {
+                        left: 6,
+                        right: 6,
+                        top: 4,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let tabs = [
+                                (DetailTab::Info, Icon::TabInfo, "Info"),
+                                (DetailTab::Trackers, Icon::TabTrackers, "Trackers"),
+                                (DetailTab::Peers, Icon::TabPeers, "Peers"),
+                                (DetailTab::Pieces, Icon::TabPieces, "Pieces"),
+                                (DetailTab::Files, Icon::TabFiles, "Files"),
+                                (DetailTab::Speed, Icon::TabSpeed, "Speed"),
+                                (DetailTab::Logger, Icon::TabLogger, "Logger"),
+                            ];
+                            for (tab, icon, label) in tabs {
+                                let is_active = self.detail_tab == tab;
+                                let resp =
+                                    theme::detail_tab_button(ui, icon, label, is_active, dark);
+                                if is_active {
+                                    active_tab_rect = Some(resp.rect);
+                                }
+                                if resp.clicked() {
+                                    self.detail_tab = tab;
                                 }
                             }
-                        }
-                        DetailTab::Speed => render_speed_tab(ui, &self.speed_history, dark),
-                        DetailTab::Logger => render_logger_tab(
-                            ui,
-                            &self.logs,
-                            self.selected_hash,
-                            &mut self.filter_logs_selected,
-                        ),
+                        });
+                    });
+                theme::paint_tab_strip_baseline(
+                    ui,
+                    strip_resp.response.rect,
+                    active_tab_rect,
+                    dark,
+                );
+
+                let body_margin = match self.detail_tab {
+                    DetailTab::Trackers | DetailTab::Peers | DetailTab::Files => Margin::ZERO,
+                    DetailTab::Info | DetailTab::Pieces | DetailTab::Speed | DetailTab::Logger => {
+                        Margin::same(8)
+                    }
+                };
+                Frame::NONE
+                    .fill(theme::surface_bg(dark))
+                    .inner_margin(body_margin)
+                    .show(ui, |ui| {
+                        // auto_shrink([false, false]) guarantees switching tabs never collapses or resets panel height.
+                        egui::ScrollArea::both()
+                            .id_salt(("detail_tab_scroll", self.detail_tab as u8))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.detail_tab {
+                                DetailTab::Info => render_info_tab(ui, selected.as_ref(), dark),
+                                DetailTab::Trackers => render_trackers_tab(
+                                    ui,
+                                    selected.as_ref(),
+                                    &mut self.selected_tracker_url,
+                                    &mut self.trackers_sort_col,
+                                    &mut self.trackers_sort_asc,
+                                    &mut peer_action,
+                                    &mut edit_trackers_for,
+                                    dark,
+                                ),
+                                DetailTab::Peers => render_peers_tab(
+                                    ui,
+                                    selected.as_ref(),
+                                    &mut self.selected_peer_addr,
+                                    &mut self.peers_sort_col,
+                                    &mut self.peers_sort_asc,
+                                    &mut peer_action,
+                                    &mut copy_peer,
+                                    dark,
+                                ),
+                                DetailTab::Pieces => render_pieces_tab(ui, selected.as_ref()),
+                                DetailTab::Files => {
+                                    if let Some(action) = render_files_tree_tab(
+                                        ui,
+                                        selected.as_ref(),
+                                        &mut self.files_sort_col,
+                                        &mut self.files_sort_asc,
+                                    ) {
+                                        match action {
+                                            FilesTabAction::UpdateSelection(cmd) => {
+                                                peer_action = Some(cmd);
+                                            }
+                                            FilesTabAction::OpenFile(p) => {
+                                                open_file_req = Some(p);
+                                            }
+                                            FilesTabAction::OpenContainingFolder(p) => {
+                                                open_folder_req = Some(p);
+                                            }
+                                        }
+                                    }
+                                }
+                                DetailTab::Speed => render_speed_tab(ui, &self.speed_history, dark),
+                                DetailTab::Logger => render_logger_tab(
+                                    ui,
+                                    &self.logs,
+                                    self.selected_hash,
+                                    &mut self.filter_logs_selected,
+                                ),
+                            });
                     });
             });
 
@@ -1378,7 +1489,9 @@ impl PeercraftApp {
         let rows = self.filtered_sorted_torrents();
         let dark = self.dark_mode;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(theme::table_surface_frame(dark))
+            .show(ctx, |ui| {
             #[derive(Clone, Copy)]
             enum ColAlign {
                 Center,
@@ -1554,7 +1667,7 @@ impl PeercraftApp {
                                         let (conn_seeds, swarm_seeds) = torrent_seed_counts(t);
                                         let (conn_peers, swarm_peers) = torrent_peer_counts(t);
 
-                                        body.row(24.0, |mut row| {
+                                        body.row(23.0, |mut row| {
                                             let row_idx = row.index();
                                             let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
                                             row.set_selected(is_selected);
@@ -2028,6 +2141,7 @@ impl PeercraftApp {
             .with_inner_size([600.0, 480.0])
             .with_min_inner_size([480.0, 380.0]);
 
+        let dark = self.dark_mode;
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
             if vp_ctx.input(|i| i.viewport().close_requested())
                 || (!has_warning
@@ -2038,166 +2152,211 @@ impl PeercraftApp {
             }
 
             egui::TopBottomPanel::bottom("add_torrent_footer")
-                .exact_height(38.0)
+                .exact_height(40.0)
+                .frame(theme::modal_footer_frame(dark))
                 .show(vp_ctx, |ui| {
+                    theme::paint_top_hairline(ui, dark);
                     ui.add_enabled_ui(!has_warning, |ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(6.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.add(theme::secondary_button("Cancel")).clicked() {
+                                cancelled = true;
+                            }
                             if ui
                                 .add_enabled(
                                     dialog.parse_error.is_none(),
-                                    egui::Button::new("OK").min_size(Vec2::new(72.0, 24.0)),
+                                    theme::primary_button("OK"),
                                 )
                                 .clicked()
                             {
                                 confirmed = true;
                             }
-                            if ui
-                                .add(egui::Button::new("Cancel").min_size(Vec2::new(72.0, 24.0)))
-                                .clicked()
-                            {
-                                cancelled = true;
-                            }
                         });
                     });
                 });
 
-            egui::CentralPanel::default().show(vp_ctx, |ui| {
-                if has_warning {
-                    ui.disable();
-                }
-                // Save As section
-                ui.label(RichText::new("Save As").strong());
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dialog.save_as)
-                            .desired_width(ui.available_width() - 84.0),
-                    );
-                    if ui.button("Browse...").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Choose Download Folder")
-                            .pick_folder()
-                        {
-                            dialog.save_as = folder.to_string_lossy().into_owned();
-                        }
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::NONE
+                        .fill(theme::panel_bg(dark))
+                        .inner_margin(Margin::same(10)),
+                )
+                .show(vp_ctx, |ui| {
+                    if has_warning {
+                        ui.disable();
                     }
-                });
 
-                ui.add_space(6.0);
-                ui.separator();
+                    theme::modal_header_banner(ui, "Add New Torrent", Some(&dialog.name));
+                    ui.add_space(8.0);
 
-                // Options section
-                ui.label(RichText::new("Torrent Options").strong());
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut dialog.start_torrent, "Start torrent");
-                    ui.checkbox(&mut dialog.skip_hash_check, "Skip hash check");
-                    ui.checkbox(&mut dialog.add_to_top, "Add to top of queue");
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Label:");
-                    let selected_lbl = if dialog.label.is_empty() {
-                        "(None)".to_owned()
-                    } else {
-                        dialog.label.clone()
-                    };
-                    egui::ComboBox::from_id_salt("add_torrent_label")
-                        .selected_text(selected_lbl)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut dialog.label, String::new(), "(None)");
-                            for lbl in &labels_list {
-                                ui.selectable_value(&mut dialog.label, lbl.clone(), lbl);
-                            }
-                        });
-                });
-
-                ui.add_space(6.0);
-                ui.separator();
-
-                // Torrent Contents section
-                ui.label(RichText::new("Torrent Contents").strong());
-                if let Some(ref err) = dialog.parse_error {
-                    ui.colored_label(Color32::from_rgb(200, 65, 65), err);
-                }
-
-                egui::Grid::new("add_torrent_meta_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 2.0])
-                    .show(ui, |ui| {
-                        ui.label("Name:");
-                        ui.label(&dialog.name);
-                        ui.end_row();
-
-                        ui.label("Comment:");
-                        ui.label(if dialog.comment.is_empty() {
-                            "-"
-                        } else {
-                            &dialog.comment
-                        });
-                        ui.end_row();
-
-                        ui.label("Size:");
-                        let size_text = dialog
-                            .total_size
-                            .map(format_bytes)
-                            .unwrap_or_else(|| "Unknown (fetching metadata...)".to_owned());
-                        ui.label(size_text);
-                        ui.end_row();
-
-                        ui.label("Date:");
-                        let date_text = dialog
-                            .creation_date
-                            .map(|ts| format!("Unix {ts}"))
-                            .unwrap_or_else(|| "-".to_owned());
-                        ui.label(date_text);
-                        ui.end_row();
-                    });
-
-                ui.add_space(4.0);
-                if let Some(ref status) = dialog.metadata_status {
-                    ui.colored_label(Color32::GRAY, status);
-                }
-                if !dialog.files.is_empty() {
-                    ui.horizontal(|ui| {
-                        if ui.button("Select All").clicked() {
-                            for f in &mut dialog.files {
-                                f.selected = true;
-                            }
-                        }
-                        if ui.button("Select None").clicked() {
-                            for f in &mut dialog.files {
-                                f.selected = false;
-                            }
-                        }
-                    });
-                    ui.add_space(2.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("add_torrent_files_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Grid::new("add_torrent_files_grid")
-                                .striped(true)
-                                .num_columns(4)
-                                .spacing([10.0, 3.0])
-                                .show(ui, |ui| {
-                                    ui.strong("");
-                                    ui.strong("Name");
-                                    ui.strong("Path");
-                                    ui.strong("Size");
-                                    ui.end_row();
-                                    for f in &mut dialog.files {
-                                        ui.checkbox(&mut f.selected, "");
-                                        ui.add(egui::Label::new(&f.name).selectable(false));
-                                        ui.add(egui::Label::new(&f.path).selectable(false));
-                                        ui.add(
-                                            egui::Label::new(format_bytes(f.size))
-                                                .selectable(false),
-                                        );
-                                        ui.end_row();
+                    // Save As card
+                    theme::modal_group_frame(dark).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::modal_section_title(ui, "Save As", dark);
+                        egui::Grid::new("add_torrent_save_grid")
+                            .num_columns(2)
+                            .min_col_width(82.0)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Location:");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut dialog.save_as)
+                                            .desired_width(
+                                                (ui.available_width() - 88.0).max(160.0),
+                                            ),
+                                    );
+                                    if ui.button("Browse...").clicked() {
+                                        if let Some(folder) = rfd::FileDialog::new()
+                                            .set_title("Choose Download Folder")
+                                            .pick_folder()
+                                        {
+                                            dialog.save_as = folder.to_string_lossy().into_owned();
+                                        }
                                     }
                                 });
+                                ui.end_row();
+
+                                ui.label("Label:");
+                                let selected_lbl = if dialog.label.is_empty() {
+                                    "(None)".to_owned()
+                                } else {
+                                    dialog.label.clone()
+                                };
+                                egui::ComboBox::from_id_salt("add_torrent_label")
+                                    .width(180.0)
+                                    .selected_text(selected_lbl)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut dialog.label,
+                                            String::new(),
+                                            "(None)",
+                                        );
+                                        for lbl in &labels_list {
+                                            ui.selectable_value(
+                                                &mut dialog.label,
+                                                lbl.clone(),
+                                                lbl,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Torrent Options card
+                    theme::modal_group_frame(dark).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::modal_section_title(ui, "Torrent Options", dark);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            ui.checkbox(&mut dialog.start_torrent, "Start torrent");
+                            ui.checkbox(&mut dialog.skip_hash_check, "Skip hash check");
+                            ui.checkbox(&mut dialog.add_to_top, "Add to top of queue");
                         });
-                }
-            });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Torrent Contents card
+                    theme::modal_group_frame(dark).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::modal_section_title(ui, "Torrent Contents", dark);
+                        if let Some(ref err) = dialog.parse_error {
+                            ui.colored_label(theme::STATUS_ERROR_FILL, err);
+                            ui.add_space(4.0);
+                        }
+
+                        egui::Grid::new("add_torrent_meta_grid")
+                            .num_columns(2)
+                            .min_col_width(82.0)
+                            .spacing([10.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label("Name:");
+                                ui.add(
+                                    egui::Label::new(RichText::new(&dialog.name).strong()).wrap(),
+                                );
+                                ui.end_row();
+
+                                ui.label("Comment:");
+                                ui.label(if dialog.comment.is_empty() {
+                                    "-"
+                                } else {
+                                    &dialog.comment
+                                });
+                                ui.end_row();
+
+                                ui.label("Size:");
+                                let size_text = dialog
+                                    .total_size
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| "Unknown (fetching metadata...)".to_owned());
+                                ui.monospace(size_text);
+                                ui.end_row();
+
+                                ui.label("Date:");
+                                let date_text = dialog
+                                    .creation_date
+                                    .map(|ts| format!("Unix {ts}"))
+                                    .unwrap_or_else(|| "-".to_owned());
+                                ui.monospace(date_text);
+                                ui.end_row();
+                            });
+
+                        ui.add_space(4.0);
+                        if let Some(ref status) = dialog.metadata_status {
+                            ui.colored_label(ui.visuals().weak_text_color(), status);
+                        }
+                        if !dialog.files.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Select All").clicked() {
+                                    for f in &mut dialog.files {
+                                        f.selected = true;
+                                    }
+                                }
+                                if ui.small_button("Select None").clicked() {
+                                    for f in &mut dialog.files {
+                                        f.selected = false;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("add_torrent_files_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::Grid::new("add_torrent_files_grid")
+                                        .striped(true)
+                                        .num_columns(4)
+                                        .spacing([10.0, 3.0])
+                                        .show(ui, |ui| {
+                                            ui.strong("");
+                                            ui.strong("Name");
+                                            ui.strong("Path");
+                                            ui.strong("Size");
+                                            ui.end_row();
+                                            for f in &mut dialog.files {
+                                                ui.checkbox(&mut f.selected, "");
+                                                ui.add(egui::Label::new(&f.name).selectable(false));
+                                                ui.add(egui::Label::new(&f.path).selectable(false));
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format_bytes(f.size))
+                                                            .monospace()
+                                                            .size(11.5),
+                                                    )
+                                                    .selectable(false),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
+                    });
+                });
 
             if let Some(ref existing_paths) = self.existing_files_warning {
                 existing_action = render_existing_files_modal(vp_ctx, existing_paths);
@@ -2409,18 +2568,37 @@ impl PeercraftApp {
         let mut cancelled = false;
 
         egui::Window::new(title)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
+            .fixed_size(Vec2::new(340.0, 0.0))
             .open(&mut keep_open)
             .show(ctx, |ui| {
-                ui.label("Label name:");
-                ui.text_edit_singleline(&mut modal.input);
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
-                        confirmed = true;
-                    }
-                    if ui.button("Cancel").clicked() {
+                theme::modal_header_banner(ui, title, None);
+                ui.add_space(8.0);
+                egui::Grid::new("label_modal_grid")
+                    .num_columns(2)
+                    .min_col_width(82.0)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Label name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut modal.input)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.add(theme::secondary_button("Cancel")).clicked() {
                         cancelled = true;
+                    }
+                    if ui.add(theme::primary_button("OK")).clicked() {
+                        confirmed = true;
                     }
                 });
             });
@@ -2505,25 +2683,47 @@ impl PeercraftApp {
         if self.show_magnet_prompt {
             let mut open = true;
             egui::Window::new("Add Torrent from URL / Magnet")
+                .title_bar(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
+                .fixed_size(Vec2::new(480.0, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label("Enter magnet URI:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.ui.magnet_input).desired_width(420.0),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Next...").clicked() {
+                    theme::modal_header_banner(ui, "Add Torrent from URL / Magnet", None);
+                    ui.add_space(8.0);
+                    egui::Grid::new("add_magnet_grid")
+                        .num_columns(2)
+                        .min_col_width(82.0)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Magnet URI:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ui.magnet_input)
+                                    .hint_text("magnet:?xt=urn:btih:...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui.add(theme::secondary_button("Cancel")).clicked() {
+                            self.show_magnet_prompt = false;
+                        }
+                        let can_submit = !self.ui.magnet_input.trim().is_empty();
+                        if ui
+                            .add_enabled(can_submit, theme::primary_button("Add"))
+                            .clicked()
+                        {
                             let uri = self.ui.magnet_input.trim().to_owned();
                             if !uri.is_empty() {
                                 self.ui.magnet_input.clear();
                                 self.show_magnet_prompt = false;
                                 self.open_add_dialog_for_magnet(uri);
                             }
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.show_magnet_prompt = false;
                         }
                     });
                 });
@@ -2535,15 +2735,37 @@ impl PeercraftApp {
         if self.show_about_modal {
             let mut open = true;
             egui::Window::new("About PeerCraft")
+                .title_bar(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
+                .fixed_size(Vec2::new(420.0, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.heading("PeerCraft 0.1.0");
-                    ui.label("Pure-Rust, engine-first BitTorrent client.");
-                    ui.label(
-                        "Layered architecture: bt-core / bt-net / bt-storage / bt-engine / bt-ui",
-                    );
+                    theme::modal_header_banner(ui, "PeerCraft", Some("v0.1.0"));
+                    ui.add_space(8.0);
+                    ui.label("Pure-Rust, engine-first desktop BitTorrent client.");
+                    ui.add_space(6.0);
+                    egui::Grid::new("about_modal_grid")
+                        .num_columns(2)
+                        .min_col_width(96.0)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Version:");
+                            ui.monospace("0.1.0");
+                            ui.end_row();
+                            ui.label("Architecture:");
+                            ui.monospace("bt-core / bt-net / bt-storage / bt-engine / bt-ui");
+                            ui.end_row();
+                        });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(theme::primary_button("Close")).clicked() {
+                            self.show_about_modal = false;
+                        }
+                    });
                 });
             if !open {
                 self.show_about_modal = false;
@@ -2981,16 +3203,37 @@ fn ratio_f64(t: &TorrentSnapshot) -> f64 {
     }
 }
 
-const STATUS_DOWNLOAD_TRACK_DARK: Color32 = Color32::from_rgb(43, 50, 60);
-
 fn downloading_pill_colors(dark: bool) -> (Color32, Color32) {
     if dark {
-        (STATUS_DOWNLOAD_TRACK_DARK, Color32::WHITE)
+        (theme::STATUS_DOWNLOAD_TRACK_DARK, Color32::WHITE)
     } else {
         (
             theme::STATUS_DOWNLOAD_TRACK,
             theme::STATUS_DOWNLOAD_TEXT_DARK,
         )
+    }
+}
+
+/// Formats centered label text for the inline torrent Status progress bar.
+fn format_status_bar_text(status: TorrentStatus, progress: f32) -> String {
+    let clamped = progress.clamp(0.0, 1.0);
+    match status {
+        TorrentStatus::Seeding => "Seeding".to_owned(),
+        TorrentStatus::Stopped | TorrentStatus::Paused if clamped >= 1.0 - 1e-4 => {
+            "Finished".to_owned()
+        }
+        TorrentStatus::Error => "Error".to_owned(),
+        TorrentStatus::FetchingMetadata => "Metadata".to_owned(),
+        _ => format!("{} {:.1}%", status_label(status), clamped * 100.0),
+    }
+}
+
+/// Formats a per-torrent rate limit in kB/s (`0` displays as `∞`).
+fn format_rate_limit(kbps: u64) -> String {
+    if kbps == 0 {
+        "∞".to_owned()
+    } else {
+        format!("{kbps} kB/s")
     }
 }
 
@@ -3001,24 +3244,85 @@ fn paint_status_bar(
     is_selected: bool,
     dark: bool,
 ) {
-    let pill_w = (ui.available_width() - 4.0).max(90.0);
-    let desired = Vec2::new(pill_w, 18.0);
+    let pill_w = (ui.available_width() - 6.0).max(94.0);
+    let desired = Vec2::new(pill_w, 17.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
     let rounding = CornerRadius::same(2);
     let clamped = progress.clamp(0.0, 1.0);
     let font = FontId::proportional(11.0);
+    let text = format_status_bar_text(status, clamped);
 
-    let text = match status {
-        TorrentStatus::Error => "Error".to_owned(),
-        TorrentStatus::FetchingMetadata => "Metadata".to_owned(),
-        TorrentStatus::Seeding => format!("Seeding {:.1}%", (clamped * 100.0).max(100.0)),
-        _ => format!("{} {:.1}%", status_label(status), clamped * 100.0),
-    };
+    let is_finished =
+        matches!(status, TorrentStatus::Stopped | TorrentStatus::Paused) && clamped >= 1.0 - 1e-4;
 
-    match status {
-        TorrentStatus::Seeding => {
-            painter.rect_filled(rect, rounding, theme::STATUS_SEEDING_FILL);
+    if status == TorrentStatus::Seeding {
+        painter.rect_filled(rect, rounding, theme::STATUS_SEEDING_FILL);
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            font,
+            Color32::WHITE,
+        );
+    } else if is_finished {
+        painter.rect_filled(rect, rounding, theme::STATUS_FINISHED_FILL);
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            font,
+            Color32::WHITE,
+        );
+    } else if status == TorrentStatus::Error {
+        painter.rect_filled(rect, rounding, theme::STATUS_ERROR_FILL);
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            font,
+            Color32::WHITE,
+        );
+    } else {
+        let (track_bg, fill_color, unfilled_text_color) = match status {
+            TorrentStatus::Downloading => {
+                let (track, text_col) = downloading_pill_colors(dark);
+                (track, theme::STATUS_DOWNLOAD_FILL, text_col)
+            }
+            TorrentStatus::Checking => {
+                let (track, text_col) = downloading_pill_colors(dark);
+                (track, theme::STATUS_CHECKING_FILL, text_col)
+            }
+            TorrentStatus::Paused
+            | TorrentStatus::Stopped
+            | TorrentStatus::Queued
+            | TorrentStatus::FetchingMetadata => {
+                let track = if dark {
+                    theme::STATUS_INACTIVE_TRACK_DARK
+                } else {
+                    theme::STATUS_INACTIVE_TRACK_LIGHT
+                };
+                let text_col = if dark {
+                    Color32::WHITE
+                } else {
+                    theme::STATUS_DOWNLOAD_TEXT_DARK
+                };
+                (track, theme::STATUS_INACTIVE_PROGRESS_FILL, text_col)
+            }
+            TorrentStatus::Seeding | TorrentStatus::Error => (
+                theme::STATUS_INACTIVE_FILL,
+                theme::STATUS_INACTIVE_FILL,
+                Color32::WHITE,
+            ),
+        };
+
+        painter.rect_filled(rect, rounding, track_bg);
+        let fill_w = rect.width() * clamped;
+        if fill_w > 0.0 {
+            let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            painter.rect_filled(fill_rect, rounding, fill_color);
+        }
+        if dark {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -3026,72 +3330,25 @@ fn paint_status_bar(
                 font,
                 Color32::WHITE,
             );
-        }
-        TorrentStatus::Downloading => {
-            let (track_bg, unfilled_text_color) = downloading_pill_colors(dark);
-            painter.rect_filled(rect, rounding, track_bg);
-            let fill_w = rect.width() * clamped;
-            if fill_w > 0.0 {
-                let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-                painter.rect_filled(fill_rect, rounding, theme::STATUS_DOWNLOAD_FILL);
-            }
-            if dark {
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    text,
-                    font,
-                    Color32::WHITE,
-                );
-            } else {
-                theme::paint_split_centered_text(
-                    painter,
-                    rect,
-                    rect.min.x + fill_w,
-                    &text,
-                    font,
-                    Color32::WHITE,
-                    unfilled_text_color,
-                );
-            }
-        }
-        TorrentStatus::Error => {
-            painter.rect_filled(rect, rounding, theme::STATUS_ERROR_FILL);
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
+        } else {
+            theme::paint_split_centered_text(
+                painter,
+                rect,
+                rect.min.x + fill_w,
+                &text,
                 font,
                 Color32::WHITE,
-            );
-        }
-        TorrentStatus::Stopped
-        | TorrentStatus::Paused
-        | TorrentStatus::Checking
-        | TorrentStatus::Queued
-        | TorrentStatus::FetchingMetadata => {
-            painter.rect_filled(rect, rounding, theme::STATUS_INACTIVE_FILL);
-            if clamped > 0.0 && clamped < 1.0 {
-                let fill_w = rect.width() * clamped;
-                let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-                painter.rect_filled(fill_rect, rounding, theme::STATUS_INACTIVE_PROGRESS_FILL);
-            }
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                font,
-                Color32::WHITE,
+                unfilled_text_color,
             );
         }
     }
 
     let border_color = if is_selected {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 125)
     } else if dark {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 35)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
     } else {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 32)
+        Color32::from_rgba_unmultiplied(0, 0, 0, 34)
     };
     painter.rect_stroke(
         rect,
@@ -3101,12 +3358,17 @@ fn paint_status_bar(
     );
 }
 
-fn paint_pieces_bar(ui: &mut egui::Ui, t: &TorrentSnapshot) {
-    let desired = Vec2::new(ui.available_width().max(120.0), 18.0);
+fn paint_pieces_bar(ui: &mut egui::Ui, t: &TorrentSnapshot, dark: bool) {
+    let desired = Vec2::new((ui.available_width() - 52.0).max(140.0), 16.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, 2.0, Color32::from_gray(232));
+    let track_bg = if dark {
+        theme::STATUS_DOWNLOAD_TRACK_DARK
+    } else {
+        theme::STATUS_DOWNLOAD_TRACK
+    };
+    painter.rect_filled(rect, 2.0, track_bg);
 
     let total = t.num_pieces;
     if total > 0 {
@@ -3119,9 +3381,9 @@ fn paint_pieces_bar(ui: &mut egui::Ui, t: &TorrentSnapshot) {
             if have > 0 {
                 let frac = have as f32 / (p_end - p_start) as f32;
                 let color = if frac >= 1.0 {
-                    Color32::from_rgb(48, 128, 224)
+                    theme::STATUS_DOWNLOAD_FILL
                 } else {
-                    Color32::from_rgb(135, 185, 240)
+                    theme::STATUS_DOWNLOAD_ACCENT
                 };
                 let x0 = rect.min.x + b as f32 * bin_w;
                 let seg = Rect::from_min_size(
@@ -3133,84 +3395,102 @@ fn paint_pieces_bar(ui: &mut egui::Ui, t: &TorrentSnapshot) {
         }
     }
 
-    painter.rect_stroke(
-        rect,
-        2.0,
-        Stroke::new(1.0_f32, Color32::from_gray(150)),
-        StrokeKind::Inside,
-    );
+    painter.rect_stroke(rect, 2.0, theme::hairline_stroke(dark), StrokeKind::Inside);
 }
 
-fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
+fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: bool) {
     let Some(t) = selected else {
-        ui.label("Select a torrent to inspect transfer details.");
+        ui.label(
+            RichText::new("Select a torrent to inspect transfer details.")
+                .color(ui.visuals().weak_text_color()),
+        );
         return;
     };
 
     ui.horizontal(|ui| {
-        ui.label("Downloaded:");
-        paint_pieces_bar(ui, t);
-        ui.label(format!("{:.1}%", t.progress * 100.0));
+        ui.label(RichText::new("Downloaded:").color(ui.visuals().weak_text_color()));
+        paint_pieces_bar(ui, t, dark);
+        ui.monospace(format!("{:5.1}%", t.progress.clamp(0.0, 1.0) * 100.0));
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    ui.label(RichText::new("Transfer").strong());
-    ui.separator();
+    let remaining = selected_remaining_bytes(t);
+    let (conn_seeds, swarm_seeds) = torrent_seed_counts(t);
+    let (conn_peers, swarm_peers) = torrent_peer_counts(t);
+    let label_color = ui.visuals().weak_text_color();
+
+    theme::inspector_section_header(ui, "Transfer", dark);
+    ui.add_space(4.0);
     egui::Grid::new("transfer_grid")
         .num_columns(6)
+        .min_col_width(104.0)
         .spacing([14.0, 4.0])
         .show(ui, |ui| {
-            ui.label("Time Elapsed:");
-            ui.label(format_duration(t.elapsed_secs));
-            ui.label("Remaining:");
-            ui.label(format_eta(
-                t.total_bytes.saturating_sub(t.downloaded_bytes),
-                t.download_rate_bps,
-            ));
-            ui.label("Share Ratio:");
-            ui.label(format_ratio(t.uploaded_bytes, t.downloaded_bytes));
+            ui.label(RichText::new("Time Elapsed:").color(label_color));
+            ui.monospace(format_duration(t.elapsed_secs));
+            ui.label(RichText::new("Remaining:").color(label_color));
+            ui.monospace(format_eta(remaining, t.download_rate_bps));
+            ui.label(RichText::new("Wasted:").color(label_color));
+            ui.monospace(format_bytes(0));
             ui.end_row();
 
-            ui.label("Downloaded:");
-            ui.label(format_bytes(t.downloaded_bytes));
-            ui.label("Uploaded:");
-            ui.label(format_bytes(t.uploaded_bytes));
-            ui.label("Seeds / Peers:");
-            ui.label(format!("{} / {}", t.seeds, t.connected_peers));
+            ui.label(RichText::new("Downloaded:").color(label_color));
+            ui.monospace(format_bytes(t.downloaded_bytes));
+            ui.label(RichText::new("Uploaded:").color(label_color));
+            ui.monospace(format_bytes(t.uploaded_bytes));
+            ui.label(RichText::new("Seeds:").color(label_color));
+            ui.monospace(format_swarm_count(conn_seeds, swarm_seeds));
             ui.end_row();
 
-            ui.label("Download Speed:");
-            ui.label(format_speed(t.download_rate_bps));
-            ui.label("Upload Speed:");
-            ui.label(format_speed(t.upload_rate_bps));
-            ui.label("Status / Priority:");
+            ui.label(RichText::new("Download Speed:").color(label_color));
+            ui.monospace(format_speed(t.download_rate_bps));
+            ui.label(RichText::new("Upload Speed:").color(label_color));
+            ui.monospace(format_speed(t.upload_rate_bps));
+            ui.label(RichText::new("Peers:").color(label_color));
+            ui.monospace(format_swarm_count(conn_peers, swarm_peers));
+            ui.end_row();
+
+            ui.label(RichText::new("Down Limit:").color(label_color));
+            ui.monospace(format_rate_limit(t.properties.max_download_kbps));
+            ui.label(RichText::new("Up Limit:").color(label_color));
+            ui.monospace(format_rate_limit(t.properties.max_upload_kbps));
+            ui.label(RichText::new("Share Ratio:").color(label_color));
+            ui.monospace(format_ratio(t.uploaded_bytes, t.downloaded_bytes));
+            ui.end_row();
+
+            ui.label(RichText::new("Status:").color(label_color));
             ui.label(format!(
                 "{} ({})",
                 status_label(t.status),
                 t.priority.as_str()
             ));
+            ui.label("");
+            ui.label("");
+            ui.label("");
+            ui.label("");
             ui.end_row();
         });
 
-    ui.add_space(8.0);
-    ui.label(RichText::new("General").strong());
-    ui.separator();
+    ui.add_space(10.0);
+    theme::inspector_section_header(ui, "Torrent", dark);
+    ui.add_space(4.0);
     let full_save_path = t.save_path.display().to_string();
     egui::Grid::new("general_grid")
         .num_columns(2)
+        .min_col_width(104.0)
         .spacing([14.0, 4.0])
         .show(ui, |ui| {
-            ui.label("Save Path:");
+            ui.label(RichText::new("Save Path:").color(label_color));
             ui.add(egui::Label::new(&full_save_path).wrap())
                 .on_hover_text(&full_save_path);
             ui.end_row();
 
-            ui.label("Total Size:");
-            ui.label(format_bytes(t.total_bytes));
+            ui.label(RichText::new("Total Size:").color(label_color));
+            ui.monospace(format_bytes(t.total_bytes));
             ui.end_row();
 
-            ui.label("Pieces:");
-            ui.label(format!(
+            ui.label(RichText::new("Pieces:").color(label_color));
+            ui.monospace(format!(
                 "{} x {} (have {})",
                 t.num_pieces,
                 format_bytes(t.piece_length),
@@ -3218,7 +3498,7 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
             ));
             ui.end_row();
 
-            ui.label("Hash:");
+            ui.label(RichText::new("Hash:").color(label_color));
             ui.monospace(t.info_hash.to_hex());
             ui.end_row();
         });
@@ -3740,7 +4020,7 @@ fn render_pieces_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
         format_bytes(t.piece_length)
     ));
     ui.add_space(4.0);
-    paint_pieces_bar(ui, t);
+    paint_pieces_bar(ui, t, ui.style().visuals.dark_mode);
 }
 
 const MIN_SPEED_Y_CEILING_BPS: f32 = 10.0 * 1024.0;
@@ -4073,11 +4353,11 @@ mod tests {
     use crate::theme;
 
     use super::{
-        apply_selection_nav, downloading_pill_colors, format_swarm_count, matches_search_query,
-        should_pause_on_toggle, sort_peers, sort_trackers, speed_graph_palette,
-        speed_plot_y_ceiling, speed_sample_from_snapshot, step_selection, table_row_tail_fill,
-        toggle_sort, torrent_peer_counts, torrent_seed_counts, PeerSortColumn, SelectionNav,
-        SpeedSample, TrackerSortColumn, MIN_SPEED_Y_CEILING_BPS,
+        apply_selection_nav, downloading_pill_colors, format_rate_limit, format_status_bar_text,
+        format_swarm_count, matches_search_query, should_pause_on_toggle, sort_peers,
+        sort_trackers, speed_graph_palette, speed_plot_y_ceiling, speed_sample_from_snapshot,
+        step_selection, table_row_tail_fill, toggle_sort, torrent_peer_counts, torrent_seed_counts,
+        PeerSortColumn, SelectionNav, SpeedSample, TrackerSortColumn, MIN_SPEED_Y_CEILING_BPS,
     };
 
     #[test]
@@ -4594,5 +4874,40 @@ mod tests {
         assert!(!should_pause_on_toggle(TorrentStatus::Paused));
         assert!(!should_pause_on_toggle(TorrentStatus::Stopped));
         assert!(!should_pause_on_toggle(TorrentStatus::Error));
+    }
+
+    #[test]
+    fn status_bar_text_formats_seeding_finished_and_partial_percentages() {
+        assert_eq!(
+            format_status_bar_text(TorrentStatus::Seeding, 1.0),
+            "Seeding"
+        );
+        assert_eq!(
+            format_status_bar_text(TorrentStatus::Stopped, 1.0),
+            "Finished"
+        );
+        assert_eq!(
+            format_status_bar_text(TorrentStatus::Paused, 1.0),
+            "Finished"
+        );
+        assert_eq!(
+            format_status_bar_text(TorrentStatus::Downloading, 0.777),
+            "Downloading 77.7%"
+        );
+        assert_eq!(
+            format_status_bar_text(TorrentStatus::Stopped, 0.264),
+            "Stopped 26.4%"
+        );
+        assert_eq!(
+            format_status_bar_text(TorrentStatus::Paused, 0.5),
+            "Paused 50.0%"
+        );
+        assert_eq!(
+            format_status_bar_text(TorrentStatus::Checking, 0.42),
+            "Checking 42.0%"
+        );
+        assert_eq!(format_status_bar_text(TorrentStatus::Error, 0.2), "Error");
+        assert_eq!(format_rate_limit(0), "∞");
+        assert_eq!(format_rate_limit(512), "512 kB/s");
     }
 }
