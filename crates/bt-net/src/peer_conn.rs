@@ -1,4 +1,4 @@
-//! Async peer wire connection over TCP or BEP 29 uTP (BEP 3 handshake + framed messages).
+//! Async peer wire connection over TCP or BEP 29 uTP (BEP 3 handshake + MSE/PE encryption + framed messages).
 
 use std::fmt;
 use std::io;
@@ -8,11 +8,17 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bt_core::{peer::HANDSHAKE_LEN, Handshake, InfoHash, PeerId, PeerMessage, PeerWireError};
+use bt_core::{
+    peer::HANDSHAKE_LEN, EncryptionMode, Handshake, InfoHash, PeerId, PeerMessage, PeerWireError,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::mse::{
+    accept_mse, initiate_mse, MseCrypto, MseError, MseStream, BT_PROTOCOL_HEADER, CRYPTO_PLAINTEXT,
+    CRYPTO_RC4,
+};
 use crate::utp::{UtpMux, UtpStream};
 use crate::WireCounters;
 
@@ -89,6 +95,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum PeerConnError {
     Io(io::Error),
     Wire(PeerWireError),
+    Mse(MseError),
+    EncryptionRequired,
     Timeout,
     InfoHashMismatch {
         expected: InfoHash,
@@ -104,6 +112,13 @@ impl fmt::Display for PeerConnError {
         match self {
             Self::Io(e) => write!(f, "peer I/O error: {e}"),
             Self::Wire(e) => write!(f, "peer wire protocol error: {e}"),
+            Self::Mse(e) => write!(f, "peer MSE error: {e}"),
+            Self::EncryptionRequired => {
+                write!(
+                    f,
+                    "peer sent legacy plaintext handshake but encryption is required"
+                )
+            }
             Self::Timeout => write!(f, "peer handshake timed out"),
             Self::InfoHashMismatch { expected, actual } => {
                 write!(
@@ -132,9 +147,16 @@ impl From<PeerWireError> for PeerConnError {
     }
 }
 
-/// An established BEP 3 peer wire connection running over TCP or BEP 29 uTP.
+impl From<MseError> for PeerConnError {
+    fn from(value: MseError) -> Self {
+        Self::Mse(value)
+    }
+}
+
+/// An established BEP 3 peer wire connection running over TCP or BEP 29 uTP,
+/// optionally wrapped in MSE / PE RC4 stream encryption.
 pub struct PeerConnection {
-    stream: PeerStream,
+    stream: MseStream<PeerStream>,
     read_buf: Vec<u8>,
     remote_peer_id: PeerId,
     remote_supports_extensions: bool,
@@ -142,10 +164,11 @@ pub struct PeerConnection {
     wire_counters: Option<Arc<WireCounters>>,
     pending_overhead_rx: u64,
     pending_overhead_tx: u64,
+    used_mse: bool,
 }
 
 impl PeerConnection {
-    /// Connects over TCP to `addr` and performs the BEP 3 client-side handshake.
+    /// Connects over TCP to `addr` and performs the plaintext BEP 3 client-side handshake.
     pub async fn connect(
         addr: SocketAddr,
         info_hash: InfoHash,
@@ -157,7 +180,25 @@ impl PeerConnection {
         Self::connect_stream(PeerStream::Tcp(stream), addr, info_hash, our_peer_id).await
     }
 
-    /// Connects over BEP 29 uTP via `mux` and performs the BEP 3 client-side handshake.
+    /// Connects over TCP to `addr` using the requested [`EncryptionMode`] policy.
+    ///
+    /// - [`EncryptionMode::Disabled`]: plaintext BEP 3 handshake only.
+    /// - [`EncryptionMode::Enabled`]: attempts MSE (`0x02 | 0x01`) handshake (caller may fall back on `PeerConnError::Mse`).
+    /// - [`EncryptionMode::Forced`]: requires MSE with RC4 (`0x02`) only.
+    pub async fn connect_encrypted(
+        addr: SocketAddr,
+        info_hash: InfoHash,
+        our_peer_id: PeerId,
+        mode: EncryptionMode,
+    ) -> Result<Self, PeerConnError> {
+        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| PeerConnError::Timeout)??;
+        Self::connect_stream_encrypted(PeerStream::Tcp(stream), addr, info_hash, our_peer_id, mode)
+            .await
+    }
+
+    /// Connects over BEP 29 uTP via `mux` and performs the plaintext BEP 3 client-side handshake.
     pub async fn connect_utp(
         mux: &UtpMux,
         addr: SocketAddr,
@@ -175,7 +216,27 @@ impl PeerConnection {
         Self::connect_stream(PeerStream::Utp(stream), addr, info_hash, our_peer_id).await
     }
 
-    /// Performs the BEP 3 client-side handshake over an already-established [`PeerStream`].
+    /// Connects over BEP 29 uTP via `mux` using the requested [`EncryptionMode`] policy.
+    pub async fn connect_utp_encrypted(
+        mux: &UtpMux,
+        addr: SocketAddr,
+        info_hash: InfoHash,
+        our_peer_id: PeerId,
+        connect_timeout: Duration,
+        mode: EncryptionMode,
+    ) -> Result<Self, PeerConnError> {
+        let stream = mux.connect(addr, connect_timeout).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                PeerConnError::Timeout
+            } else {
+                PeerConnError::Io(e)
+            }
+        })?;
+        Self::connect_stream_encrypted(PeerStream::Utp(stream), addr, info_hash, our_peer_id, mode)
+            .await
+    }
+
+    /// Performs the plaintext BEP 3 client-side handshake over an already-established [`PeerStream`].
     pub async fn connect_stream(
         mut stream: PeerStream,
         remote_addr: SocketAddr,
@@ -204,7 +265,7 @@ impl PeerConnection {
         }
 
         Ok(Self {
-            stream,
+            stream: MseStream::plaintext(stream),
             read_buf: Vec::with_capacity(32 * 1024),
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
@@ -212,10 +273,67 @@ impl PeerConnection {
             wire_counters: None,
             pending_overhead_rx: HANDSHAKE_LEN as u64,
             pending_overhead_tx: HANDSHAKE_LEN as u64,
+            used_mse: false,
         })
     }
 
-    /// Accepts an inbound TCP stream and performs the BEP 3 server-side handshake.
+    /// Performs an MSE / PE + BEP 3 client-side handshake over an already-established [`PeerStream`].
+    pub async fn connect_stream_encrypted(
+        stream: PeerStream,
+        remote_addr: SocketAddr,
+        info_hash: InfoHash,
+        our_peer_id: PeerId,
+        mode: EncryptionMode,
+    ) -> Result<Self, PeerConnError> {
+        let crypto_provide = match mode {
+            EncryptionMode::Disabled => {
+                return Self::connect_stream(stream, remote_addr, info_hash, our_peer_id).await;
+            }
+            EncryptionMode::Enabled => CRYPTO_RC4 | CRYPTO_PLAINTEXT,
+            EncryptionMode::Forced => CRYPTO_RC4,
+        };
+
+        let hs = Handshake::new(info_hash, our_peer_id);
+        let hs_bytes = hs.encode();
+        let mut mse_res = timeout(
+            HANDSHAKE_TIMEOUT,
+            initiate_mse(stream, info_hash, crypto_provide, &hs_bytes),
+        )
+        .await
+        .map_err(|_| {
+            PeerConnError::Mse(MseError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "MSE handshake timed out",
+            )))
+        })??;
+
+        let mut resp_buf = [0u8; HANDSHAKE_LEN];
+        timeout(HANDSHAKE_TIMEOUT, mse_res.stream.read_exact(&mut resp_buf))
+            .await
+            .map_err(|_| PeerConnError::Timeout)??;
+
+        let remote_hs = Handshake::decode(&resp_buf)?;
+        if remote_hs.info_hash != info_hash {
+            return Err(PeerConnError::InfoHashMismatch {
+                expected: info_hash,
+                actual: remote_hs.info_hash,
+            });
+        }
+
+        Ok(Self {
+            stream: mse_res.stream,
+            read_buf: Vec::with_capacity(32 * 1024),
+            remote_peer_id: remote_hs.peer_id,
+            remote_supports_extensions: remote_hs.supports_extensions(),
+            remote_addr,
+            wire_counters: None,
+            pending_overhead_rx: mse_res.wire_rx.saturating_add(HANDSHAKE_LEN as u64),
+            pending_overhead_tx: mse_res.wire_tx.saturating_add(HANDSHAKE_LEN as u64),
+            used_mse: true,
+        })
+    }
+
+    /// Accepts an inbound TCP stream (auto-detecting plaintext BEP 3 or MSE / PE).
     pub async fn accept(
         stream: TcpStream,
         expected_info_hash: InfoHash,
@@ -224,8 +342,42 @@ impl PeerConnection {
         Self::accept_stream(PeerStream::Tcp(stream), expected_info_hash, our_peer_id).await
     }
 
-    /// Accepts an inbound [`PeerStream`] (TCP or uTP) and performs the BEP 3 server-side handshake.
+    /// Accepts an inbound [`PeerStream`] (TCP or uTP), auto-detecting plaintext BEP 3 or MSE / PE.
     pub async fn accept_stream(
+        stream: PeerStream,
+        expected_info_hash: InfoHash,
+        our_peer_id: PeerId,
+    ) -> Result<Self, PeerConnError> {
+        match Self::accept_stream_with_policy(
+            stream,
+            &[expected_info_hash],
+            EncryptionMode::Enabled,
+            true,
+            our_peer_id,
+        )
+        .await
+        {
+            Ok((conn, _)) => Ok(conn),
+            Err(PeerConnError::UnknownInfoHash(actual)) => Err(PeerConnError::InfoHashMismatch {
+                expected: expected_info_hash,
+                actual,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Accepts an inbound TCP stream strictly as legacy plaintext BEP 3 (rejecting MSE).
+    pub async fn accept_plaintext(
+        stream: TcpStream,
+        expected_info_hash: InfoHash,
+        our_peer_id: PeerId,
+    ) -> Result<Self, PeerConnError> {
+        Self::accept_stream_plaintext(PeerStream::Tcp(stream), expected_info_hash, our_peer_id)
+            .await
+    }
+
+    /// Accepts an inbound [`PeerStream`] strictly as legacy plaintext BEP 3 (rejecting MSE).
+    pub async fn accept_stream_plaintext(
         mut stream: PeerStream,
         expected_info_hash: InfoHash,
         our_peer_id: PeerId,
@@ -253,7 +405,7 @@ impl PeerConnection {
         .map_err(|_| PeerConnError::Timeout)??;
 
         Ok(Self {
-            stream,
+            stream: MseStream::plaintext(stream),
             read_buf: Vec::with_capacity(32 * 1024),
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
@@ -261,10 +413,138 @@ impl PeerConnection {
             wire_counters: None,
             pending_overhead_rx: HANDSHAKE_LEN as u64,
             pending_overhead_tx: HANDSHAKE_LEN as u64,
+            used_mse: false,
         })
     }
 
-    /// Accepts an inbound TCP stream for any active torrent recognized by `has_torrent`.
+    /// Accepts an inbound TCP stream according to `mode` and `allow_incoming_legacy`,
+    /// inspecting the first 20 bytes to route legacy plaintext vs. MSE / PE.
+    pub async fn accept_with_policy(
+        stream: TcpStream,
+        active_info_hashes: &[InfoHash],
+        mode: EncryptionMode,
+        allow_incoming_legacy: bool,
+        our_peer_id: PeerId,
+    ) -> Result<(Self, InfoHash), PeerConnError> {
+        Self::accept_stream_with_policy(
+            PeerStream::Tcp(stream),
+            active_info_hashes,
+            mode,
+            allow_incoming_legacy,
+            our_peer_id,
+        )
+        .await
+    }
+
+    /// Accepts an inbound [`PeerStream`] (TCP or uTP) according to `mode` and
+    /// `allow_incoming_legacy`, inspecting the first 20 bytes to route legacy plaintext vs. MSE / PE.
+    pub async fn accept_stream_with_policy(
+        mut stream: PeerStream,
+        active_info_hashes: &[InfoHash],
+        mode: EncryptionMode,
+        allow_incoming_legacy: bool,
+        our_peer_id: PeerId,
+    ) -> Result<(Self, InfoHash), PeerConnError> {
+        let remote_addr = stream.peer_addr()?;
+        let mut prefix = [0u8; 20];
+        timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut prefix))
+            .await
+            .map_err(|_| PeerConnError::Timeout)??;
+
+        if prefix == *BT_PROTOCOL_HEADER {
+            if mode == EncryptionMode::Forced || !allow_incoming_legacy {
+                return Err(PeerConnError::EncryptionRequired);
+            }
+
+            let mut req_buf = [0u8; HANDSHAKE_LEN];
+            req_buf[..20].copy_from_slice(&prefix);
+            timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut req_buf[20..]))
+                .await
+                .map_err(|_| PeerConnError::Timeout)??;
+
+            let remote_hs = Handshake::decode(&req_buf)?;
+            if !active_info_hashes.contains(&remote_hs.info_hash) {
+                return Err(PeerConnError::UnknownInfoHash(remote_hs.info_hash));
+            }
+
+            let hs = Handshake::new(remote_hs.info_hash, our_peer_id);
+            timeout(HANDSHAKE_TIMEOUT, async {
+                stream.write_all(&hs.encode()).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| PeerConnError::Timeout)??;
+
+            return Ok((
+                Self {
+                    stream: MseStream::plaintext(stream),
+                    read_buf: Vec::with_capacity(32 * 1024),
+                    remote_peer_id: remote_hs.peer_id,
+                    remote_supports_extensions: remote_hs.supports_extensions(),
+                    remote_addr,
+                    wire_counters: None,
+                    pending_overhead_rx: HANDSHAKE_LEN as u64,
+                    pending_overhead_tx: HANDSHAKE_LEN as u64,
+                    used_mse: false,
+                },
+                remote_hs.info_hash,
+            ));
+        }
+
+        if mode == EncryptionMode::Disabled {
+            return Err(PeerConnError::Mse(MseError::Disabled));
+        }
+
+        let mut mse_res = timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_mse(stream, prefix, active_info_hashes, mode),
+        )
+        .await
+        .map_err(|_| {
+            PeerConnError::Mse(MseError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "MSE handshake timed out",
+            )))
+        })??;
+
+        let mut req_buf = [0u8; HANDSHAKE_LEN];
+        timeout(HANDSHAKE_TIMEOUT, mse_res.stream.read_exact(&mut req_buf))
+            .await
+            .map_err(|_| PeerConnError::Timeout)??;
+
+        let remote_hs = Handshake::decode(&req_buf)?;
+        if remote_hs.info_hash != mse_res.info_hash {
+            return Err(PeerConnError::InfoHashMismatch {
+                expected: mse_res.info_hash,
+                actual: remote_hs.info_hash,
+            });
+        }
+
+        let hs = Handshake::new(mse_res.info_hash, our_peer_id);
+        timeout(HANDSHAKE_TIMEOUT, async {
+            mse_res.stream.write_all(&hs.encode()).await?;
+            mse_res.stream.flush().await
+        })
+        .await
+        .map_err(|_| PeerConnError::Timeout)??;
+
+        Ok((
+            Self {
+                stream: mse_res.stream,
+                read_buf: Vec::with_capacity(32 * 1024),
+                remote_peer_id: remote_hs.peer_id,
+                remote_supports_extensions: remote_hs.supports_extensions(),
+                remote_addr,
+                wire_counters: None,
+                pending_overhead_rx: mse_res.wire_rx.saturating_add(HANDSHAKE_LEN as u64),
+                pending_overhead_tx: mse_res.wire_tx.saturating_add(HANDSHAKE_LEN as u64),
+                used_mse: true,
+            },
+            mse_res.info_hash,
+        ))
+    }
+
+    /// Accepts an inbound TCP stream for any active torrent recognized by `has_torrent` (plaintext BEP 3).
     pub async fn accept_with_lookup<F>(
         stream: TcpStream,
         has_torrent: F,
@@ -276,7 +556,7 @@ impl PeerConnection {
         Self::accept_stream_with_lookup(PeerStream::Tcp(stream), has_torrent, our_peer_id).await
     }
 
-    /// Accepts an inbound [`PeerStream`] (TCP or uTP) for any active torrent recognized by `has_torrent`.
+    /// Accepts an inbound [`PeerStream`] (TCP or uTP) for any active torrent recognized by `has_torrent` (plaintext BEP 3).
     pub async fn accept_stream_with_lookup<F>(
         mut stream: PeerStream,
         has_torrent: F,
@@ -306,7 +586,7 @@ impl PeerConnection {
 
         Ok((
             Self {
-                stream,
+                stream: MseStream::plaintext(stream),
                 read_buf: Vec::with_capacity(32 * 1024),
                 remote_peer_id: remote_hs.peer_id,
                 remote_supports_extensions: remote_hs.supports_extensions(),
@@ -314,6 +594,7 @@ impl PeerConnection {
                 wire_counters: None,
                 pending_overhead_rx: HANDSHAKE_LEN as u64,
                 pending_overhead_tx: HANDSHAKE_LEN as u64,
+                used_mse: false,
             },
             remote_hs.info_hash,
         ))
@@ -329,7 +610,22 @@ impl PeerConnection {
 
     /// Returns the underlying transport name (`"TCP"` or `"uTP"`).
     pub const fn transport_kind(&self) -> &'static str {
-        self.stream.transport_kind()
+        self.stream.inner_ref().transport_kind()
+    }
+
+    /// Returns `true` if the connection uses RC4 stream encryption after the MSE handshake.
+    pub const fn is_encrypted(&self) -> bool {
+        self.stream.is_encrypted()
+    }
+
+    /// Returns the negotiated stream crypto mode (`Plaintext` or `Rc4`).
+    pub const fn mse_crypto(&self) -> MseCrypto {
+        self.stream.crypto()
+    }
+
+    /// Returns `true` if this connection negotiated via the MSE / PE handshake.
+    pub const fn used_mse(&self) -> bool {
+        self.used_mse
     }
 
     /// Returns `true` if the remote handshake advertised BEP 10 extension support.
@@ -366,7 +662,7 @@ impl PeerConnection {
         }
     }
 
-    /// Sends a length-prefixed [`PeerMessage`] over TCP and flushes immediately.
+    /// Sends a length-prefixed [`PeerMessage`] and flushes immediately.
     pub async fn send(&mut self, msg: &PeerMessage) -> Result<(), PeerConnError> {
         let encoded = msg.encode();
         self.stream.write_all(&encoded).await?;
@@ -375,7 +671,7 @@ impl PeerConnection {
         Ok(())
     }
 
-    /// Reads the next length-prefixed [`PeerMessage`] from TCP.
+    /// Reads the next length-prefixed [`PeerMessage`].
     ///
     /// Cancel-safe: all bytes already read from the socket are buffered in `self.read_buf`,
     /// so dropping the future mid-frame inside `tokio::select!` or `tokio::time::timeout`
@@ -426,6 +722,7 @@ mod tests {
             let mut conn = PeerConnection::accept(stream, info_hash, *b"-PC0001-SERVER000001")
                 .await
                 .unwrap();
+            assert!(!conn.is_encrypted());
             conn.send(&PeerMessage::Unchoke).await.unwrap();
             let req = conn.recv().await.unwrap();
             assert_eq!(
@@ -441,6 +738,7 @@ mod tests {
         let mut client = PeerConnection::connect(addr, info_hash, *b"-PC0001-CLIENT000001")
             .await
             .unwrap();
+        assert!(!client.is_encrypted());
         assert_eq!(client.remote_peer_id(), b"-PC0001-SERVER000001");
         assert_eq!(client.recv().await.unwrap(), PeerMessage::Unchoke);
         client
@@ -453,6 +751,87 @@ mod tests {
             .unwrap();
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_mse_forced_handshake_and_message_exchange() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let info_hash = InfoHash::new([0x77; 20]);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut conn, matched) = PeerConnection::accept_with_policy(
+                stream,
+                &[info_hash],
+                EncryptionMode::Forced,
+                true,
+                *b"-PC0001-MSESRV000001",
+            )
+            .await
+            .unwrap();
+            assert_eq!(matched, info_hash);
+            assert!(conn.is_encrypted());
+            assert!(conn.used_mse());
+            conn.send(&PeerMessage::Unchoke).await.unwrap();
+            let req = conn.recv().await.unwrap();
+            assert_eq!(
+                req,
+                PeerMessage::Request {
+                    index: 2,
+                    begin: 0,
+                    length: 16384
+                }
+            );
+        });
+
+        let mut client = PeerConnection::connect_encrypted(
+            addr,
+            info_hash,
+            *b"-PC0001-MSECLI000001",
+            EncryptionMode::Forced,
+        )
+        .await
+        .unwrap();
+        assert!(client.is_encrypted());
+        assert!(client.used_mse());
+        assert_eq!(client.remote_peer_id(), b"-PC0001-MSESRV000001");
+        assert_eq!(client.recv().await.unwrap(), PeerMessage::Unchoke);
+        client
+            .send(&PeerMessage::Request {
+                index: 2,
+                begin: 0,
+                length: 16384,
+            })
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_policy_rejects_incoming_legacy_plaintext() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let info_hash = InfoHash::new([0x88; 20]);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            PeerConnection::accept_with_policy(
+                stream,
+                &[info_hash],
+                EncryptionMode::Forced,
+                true,
+                *b"-PC0001-MSESRV000002",
+            )
+            .await
+        });
+
+        let client_res = PeerConnection::connect(addr, info_hash, *b"-PC0001-LEGACY000001").await;
+        assert!(client_res.is_err());
+
+        let server_res = server.await.unwrap();
+        assert!(matches!(server_res, Err(PeerConnError::EncryptionRequired)));
     }
 
     #[tokio::test]

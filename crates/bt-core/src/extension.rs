@@ -1,11 +1,11 @@
-//! BEP 10 (Extension Protocol) and BEP 9 (`ut_metadata`) pure-data codecs.
+//! BEP 10 (Extension Protocol), BEP 9 (`ut_metadata`), BEP 11 (`ut_pex`), and BEP 55
+//! (`ut_holepunch`) pure-data codecs.
 //!
-//! Used to download a torrent's `info` dictionary from peers when only a magnet
-//! link (info-hash) is known.
+//! Used for magnet metadata exchange, peer exchange, and uTP NAT hole-punching signaling.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use crate::bencode::{self, BencodeError, BencodeValue};
 use crate::sha1::{sha1, InfoHash};
@@ -16,6 +16,12 @@ pub const EXTENDED_HANDSHAKE_ID: u8 = 0;
 pub const LOCAL_UT_METADATA_ID: u8 = 1;
 /// The `ut_pex` id we advertise in our own extended handshake (`m` dictionary, BEP 11).
 pub const LOCAL_UT_PEX_ID: u8 = 2;
+/// The `ut_holepunch` id we advertise in our own extended handshake (`m` dictionary, BEP 55).
+pub const LOCAL_UT_HOLEPUNCH_ID: u8 = 3;
+/// BEP 55 wire frame length for IPv4 messages.
+pub const HOLEPUNCH_IPV4_LEN: usize = 12;
+/// BEP 55 wire frame length for IPv6 messages.
+pub const HOLEPUNCH_IPV6_LEN: usize = 24;
 /// BEP 11 `added.f` bit indicating the peer is a seeder (upload-only).
 pub const PEX_FLAG_SEED: u8 = 0x02;
 /// BEP 9 metadata piece size (16 KiB).
@@ -68,32 +74,219 @@ impl From<BencodeError> for ExtensionError {
     }
 }
 
-/// BEP 10 extended handshake payload (subset relevant to BEP 9 & BEP 11).
+/// BEP 55 `ut_holepunch` error codes (`err_code` big-endian `u32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum HolepunchErrorCode {
+    /// `0x01`: target endpoint is invalid or unknown to the relay.
+    NoSuchPeer = 0x01,
+    /// `0x02`: relay is not currently connected to the target peer.
+    NotConnected = 0x02,
+    /// `0x03`: target peer does not support the `ut_holepunch` extension.
+    NoSupport = 0x03,
+    /// `0x04`: target endpoint belongs to the requesting peer itself.
+    NoSelf = 0x04,
+}
+
+impl HolepunchErrorCode {
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn from_u32(code: u32) -> Option<Self> {
+        match code {
+            0x01 => Some(Self::NoSuchPeer),
+            0x02 => Some(Self::NotConnected),
+            0x03 => Some(Self::NoSupport),
+            0x04 => Some(Self::NoSelf),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for HolepunchErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchPeer => write!(f, "NoSuchPeer (1)"),
+            Self::NotConnected => write!(f, "NotConnected (2)"),
+            Self::NoSupport => write!(f, "NoSupport (3)"),
+            Self::NoSelf => write!(f, "NoSelf (4)"),
+        }
+    }
+}
+
+/// Errors from decoding a BEP 55 `ut_holepunch` binary frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolepunchError {
+    InvalidLength { expected: usize, actual: usize },
+    UnknownMessageType(u8),
+    UnknownAddrType(u8),
+    UnknownErrorCode(u32),
+}
+
+impl fmt::Display for HolepunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength { expected, actual } => write!(
+                f,
+                "invalid ut_holepunch frame length: expected {expected} bytes, got {actual}"
+            ),
+            Self::UnknownMessageType(t) => write!(f, "unknown ut_holepunch msg_type: 0x{t:02x}"),
+            Self::UnknownAddrType(t) => write!(f, "unknown ut_holepunch addr_type: 0x{t:02x}"),
+            Self::UnknownErrorCode(c) => write!(f, "unknown ut_holepunch err_code: 0x{c:08x}"),
+        }
+    }
+}
+
+impl std::error::Error for HolepunchError {}
+
+/// BEP 55 `ut_holepunch` fixed-size message (`12` bytes IPv4 / `24` bytes IPv6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HolepunchMessage {
+    /// `0x00`: Ask an introducer to relay `Connect` messages between requester and target.
+    Rendezvous(SocketAddr),
+    /// `0x01`: Instruct a peer to initiate a simultaneous outbound uTP connection to `SocketAddr`.
+    Connect(SocketAddr),
+    /// `0x02`: Relay error returned to the requester of a failed `Rendezvous`.
+    Error {
+        addr: SocketAddr,
+        code: HolepunchErrorCode,
+    },
+}
+
+impl HolepunchMessage {
+    /// Encodes the message into its fixed BEP 55 wire representation
+    /// (`12` bytes for IPv4, `24` bytes for IPv6).
+    pub fn encode(&self) -> Vec<u8> {
+        let (msg_type, addr, err_code) = match *self {
+            Self::Rendezvous(addr) => (0x00u8, addr, 0u32),
+            Self::Connect(addr) => (0x01u8, addr, 0u32),
+            Self::Error { addr, code } => (0x02u8, addr, code.as_u32()),
+        };
+
+        match addr {
+            SocketAddr::V4(v4) => {
+                let mut out = Vec::with_capacity(HOLEPUNCH_IPV4_LEN);
+                out.push(msg_type);
+                out.push(0x00u8);
+                out.extend_from_slice(&v4.ip().octets());
+                out.extend_from_slice(&v4.port().to_be_bytes());
+                out.extend_from_slice(&err_code.to_be_bytes());
+                out
+            }
+            SocketAddr::V6(v6) => {
+                let mut out = Vec::with_capacity(HOLEPUNCH_IPV6_LEN);
+                out.push(msg_type);
+                out.push(0x01u8);
+                out.extend_from_slice(&v6.ip().octets());
+                out.extend_from_slice(&v6.port().to_be_bytes());
+                out.extend_from_slice(&err_code.to_be_bytes());
+                out
+            }
+        }
+    }
+
+    /// Strictly decodes a BEP 55 wire frame, rejecting truncated, oversized, or malformed frames.
+    pub fn decode(payload: &[u8]) -> Result<Self, HolepunchError> {
+        let Some(&msg_type) = payload.first() else {
+            return Err(HolepunchError::InvalidLength {
+                expected: HOLEPUNCH_IPV4_LEN,
+                actual: 0,
+            });
+        };
+        let Some(&addr_type) = payload.get(1) else {
+            return Err(HolepunchError::InvalidLength {
+                expected: HOLEPUNCH_IPV4_LEN,
+                actual: payload.len(),
+            });
+        };
+
+        let (addr, err_code) = match addr_type {
+            0x00 => {
+                if payload.len() != HOLEPUNCH_IPV4_LEN {
+                    return Err(HolepunchError::InvalidLength {
+                        expected: HOLEPUNCH_IPV4_LEN,
+                        actual: payload.len(),
+                    });
+                }
+                let ip = Ipv4Addr::new(payload[2], payload[3], payload[4], payload[5]);
+                let port = u16::from_be_bytes([payload[6], payload[7]]);
+                let err_code =
+                    u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                (SocketAddr::new(IpAddr::V4(ip), port), err_code)
+            }
+            0x01 => {
+                if payload.len() != HOLEPUNCH_IPV6_LEN {
+                    return Err(HolepunchError::InvalidLength {
+                        expected: HOLEPUNCH_IPV6_LEN,
+                        actual: payload.len(),
+                    });
+                }
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&payload[2..18]);
+                let ip = Ipv6Addr::from(octets);
+                let port = u16::from_be_bytes([payload[18], payload[19]]);
+                let err_code =
+                    u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                (SocketAddr::new(IpAddr::V6(ip), port), err_code)
+            }
+            other => return Err(HolepunchError::UnknownAddrType(other)),
+        };
+
+        match msg_type {
+            0x00 => Ok(Self::Rendezvous(addr)),
+            0x01 => Ok(Self::Connect(addr)),
+            0x02 => {
+                let code = HolepunchErrorCode::from_u32(err_code)
+                    .ok_or(HolepunchError::UnknownErrorCode(err_code))?;
+                Ok(Self::Error { addr, code })
+            }
+            other => Err(HolepunchError::UnknownMessageType(other)),
+        }
+    }
+}
+
+/// BEP 10 extended handshake payload (subset relevant to BEP 9, BEP 11 & BEP 55).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtendedHandshake {
     /// Peer's message id for `ut_metadata` (`None` if unsupported or disabled).
     pub ut_metadata: Option<u8>,
     /// Peer's message id for `ut_pex` (`None` if unsupported or disabled).
     pub ut_pex: Option<u8>,
+    /// Peer's message id for `ut_holepunch` (`None` if unsupported or disabled).
+    pub ut_holepunch: Option<u8>,
     /// Size of the bencoded `info` dictionary, if the peer has it.
     pub metadata_size: Option<usize>,
     /// Client name/version string (`v`).
     pub client: Option<String>,
+    /// Peer-observed external IP address of the local client (`yourip`, 4 or 16 bytes, BEP 10).
+    pub yourip: Option<IpAddr>,
 }
 
 impl ExtendedHandshake {
-    /// Builds our own extended handshake advertising `ut_metadata` (and optionally `ut_pex`).
+    /// Builds our own extended handshake advertising `ut_metadata` (and `ut_pex`).
     pub fn local(metadata_size: Option<usize>) -> Self {
         Self::local_with_pex(metadata_size, true)
     }
 
     /// Builds our own extended handshake with explicit `ut_pex` advertisement control.
     pub fn local_with_pex(metadata_size: Option<usize>, enable_pex: bool) -> Self {
+        Self::local_with_extensions(metadata_size, enable_pex, false)
+    }
+
+    /// Builds our own extended handshake with explicit `ut_pex` and `ut_holepunch` advertisement control.
+    pub fn local_with_extensions(
+        metadata_size: Option<usize>,
+        enable_pex: bool,
+        enable_holepunch: bool,
+    ) -> Self {
         Self {
             ut_metadata: Some(LOCAL_UT_METADATA_ID),
             ut_pex: enable_pex.then_some(LOCAL_UT_PEX_ID),
+            ut_holepunch: enable_holepunch.then_some(LOCAL_UT_HOLEPUNCH_ID),
             metadata_size,
             client: Some(concat!("PeerCraft/", env!("CARGO_PKG_VERSION")).to_owned()),
+            yourip: None,
         }
     }
 
@@ -105,6 +298,9 @@ impl ExtendedHandshake {
         if let Some(id) = self.ut_pex {
             m.insert(b"ut_pex".to_vec(), BencodeValue::Int(i64::from(id)));
         }
+        if let Some(id) = self.ut_holepunch {
+            m.insert(b"ut_holepunch".to_vec(), BencodeValue::Int(i64::from(id)));
+        }
         let mut root = BTreeMap::new();
         root.insert(b"m".to_vec(), BencodeValue::Dict(m));
         if let Some(size) = self.metadata_size {
@@ -112,6 +308,13 @@ impl ExtendedHandshake {
         }
         if let Some(ref v) = self.client {
             root.insert(b"v".to_vec(), BencodeValue::Bytes(v.as_bytes().to_vec()));
+        }
+        if let Some(ip) = self.yourip {
+            let bytes = match ip {
+                IpAddr::V4(v4) => v4.octets().to_vec(),
+                IpAddr::V6(v6) => v6.octets().to_vec(),
+            };
+            root.insert(b"yourip".to_vec(), BencodeValue::Bytes(bytes));
         }
         BencodeValue::Dict(root).encode()
     }
@@ -133,6 +336,11 @@ impl ExtendedHandshake {
             .and_then(BencodeValue::as_int)
             .and_then(|id| u8::try_from(id).ok())
             .filter(|&id| id != 0);
+        let ut_holepunch = m_dict
+            .and_then(|m| m.get(b"ut_holepunch".as_slice()))
+            .and_then(BencodeValue::as_int)
+            .and_then(|id| u8::try_from(id).ok())
+            .filter(|&id| id != 0);
         let metadata_size = dict
             .get(b"metadata_size".as_slice())
             .and_then(BencodeValue::as_int)
@@ -141,11 +349,25 @@ impl ExtendedHandshake {
             .get(b"v".as_slice())
             .and_then(BencodeValue::as_str)
             .map(str::to_owned);
+        let yourip = dict
+            .get(b"yourip".as_slice())
+            .and_then(BencodeValue::as_bytes)
+            .and_then(|bytes| match bytes.len() {
+                4 => Some(IpAddr::V4(Ipv4Addr::new(
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                ))),
+                16 => <[u8; 16]>::try_from(bytes)
+                    .ok()
+                    .map(|octets| IpAddr::V6(Ipv6Addr::from(octets))),
+                _ => None,
+            });
         Ok(Self {
             ut_metadata,
             ut_pex,
+            ut_holepunch,
             metadata_size,
             client,
+            yourip,
         })
     }
 }
@@ -459,15 +681,27 @@ mod tests {
         let hs = ExtendedHandshake {
             ut_metadata: Some(3),
             ut_pex: Some(2),
+            ut_holepunch: Some(4),
             metadata_size: Some(31_235),
             client: Some("Test 1.0".to_owned()),
+            yourip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))),
         };
         assert_eq!(ExtendedHandshake::decode(&hs.encode()).unwrap(), hs);
 
-        let disabled = b"d1:md11:ut_metadatai0e6:ut_pexi0eee";
+        let hs_v6 = ExtendedHandshake {
+            yourip: Some(IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42,
+            ))),
+            ..ExtendedHandshake::default()
+        };
+        assert_eq!(ExtendedHandshake::decode(&hs_v6.encode()).unwrap(), hs_v6);
+
+        let disabled = b"d1:md12:ut_holepunchi0e11:ut_metadatai0e6:ut_pexi0ee6:yourip3:abce";
         let decoded = ExtendedHandshake::decode(disabled).unwrap();
         assert_eq!(decoded.ut_metadata, None);
         assert_eq!(decoded.ut_pex, None);
+        assert_eq!(decoded.ut_holepunch, None);
+        assert_eq!(decoded.yourip, None);
     }
 
     #[test]

@@ -56,6 +56,9 @@ impl Choker {
     /// Registers a newly connected peer (initially choked) and returns a `watch::Receiver<bool>`
     /// whose value is `true` when choked and `false` when unchoked.
     pub fn register_peer(&mut self, addr: SocketAddr) -> watch::Receiver<bool> {
+        if let Some(existing) = self.peers.get(&addr) {
+            return existing.choke_tx.subscribe();
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let (tx, rx) = watch::channel(true);

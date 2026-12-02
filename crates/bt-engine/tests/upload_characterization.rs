@@ -791,8 +791,10 @@ async fn characterize_ut_metadata_serving_and_reject() {
     let my_hs = ExtendedHandshake {
         ut_metadata: Some(my_meta_id),
         ut_pex: None,
+        ut_holepunch: None,
         metadata_size: None,
         client: Some("TestPeer/1.0".to_owned()),
+        yourip: None,
     };
     peer.send(&PeerMessage::Extended {
         id: EXTENDED_HANDSHAKE_ID,

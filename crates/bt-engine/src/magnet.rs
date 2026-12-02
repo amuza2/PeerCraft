@@ -6,10 +6,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bt_core::{EngineEvent, InfoHash, Metainfo, PeerId};
+use bt_core::{EncryptionMode, EngineEvent, InfoHash, Metainfo, PeerId};
 use bt_net::{
-    announce_counted, fetch_metadata_counted, AnnounceEvent, AnnounceRequest, DhtClient,
-    WireCounters,
+    announce_counted, fetch_metadata_counted_with_encryption, AnnounceEvent, AnnounceRequest,
+    DhtClient, WireCounters,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
@@ -63,6 +63,7 @@ pub(crate) fn spawn_metadata_fetcher(
     peer_id: PeerId,
     listen_port: u16,
     dht: Option<DhtClient>,
+    encryption_mode: EncryptionMode,
     wire_counters: Arc<WireCounters>,
     outcome_tx: mpsc::Sender<MetadataOutcome>,
     event_tx: broadcast::Sender<EngineEvent>,
@@ -74,6 +75,7 @@ pub(crate) fn spawn_metadata_fetcher(
             peer_id,
             listen_port,
             dht,
+            encryption_mode,
             wire_counters,
             true,
             &event_tx,
@@ -101,6 +103,7 @@ pub(crate) async fn fetch(
     peer_id: PeerId,
     listen_port: u16,
     dht: Option<DhtClient>,
+    encryption_mode: EncryptionMode,
     wire_counters: Arc<WireCounters>,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Result<(Metainfo, Vec<u8>), String> {
@@ -110,6 +113,7 @@ pub(crate) async fn fetch(
         peer_id,
         listen_port,
         dht,
+        encryption_mode,
         wire_counters,
         false,
         event_tx,
@@ -124,6 +128,7 @@ async fn fetch_inner(
     peer_id: PeerId,
     listen_port: u16,
     dht: Option<DhtClient>,
+    encryption_mode: EncryptionMode,
     wire_counters: Arc<WireCounters>,
     persistent_dht_retry: bool,
     event_tx: &broadcast::Sender<EngineEvent>,
@@ -219,7 +224,14 @@ async fn fetch_inner(
             peer_set.spawn(async move {
                 (
                     addr,
-                    fetch_metadata_counted(addr, info_hash, peer_id, wire).await,
+                    fetch_metadata_counted_with_encryption(
+                        addr,
+                        info_hash,
+                        peer_id,
+                        wire,
+                        encryption_mode,
+                    )
+                    .await,
                 )
             });
         }

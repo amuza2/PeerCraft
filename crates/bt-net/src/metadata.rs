@@ -9,7 +9,7 @@ use bt_core::extension::{
     ExtendedHandshake, ExtensionError, MetadataAssembler, MetadataMessage, EXTENDED_HANDSHAKE_ID,
     LOCAL_UT_METADATA_ID,
 };
-use bt_core::{InfoHash, PeerId, PeerMessage};
+use bt_core::{EncryptionMode, InfoHash, PeerId, PeerMessage};
 use tokio::time::timeout;
 
 use crate::peer_conn::{PeerConnError, PeerConnection};
@@ -65,9 +65,12 @@ pub async fn fetch_metadata(
     info_hash: InfoHash,
     peer_id: PeerId,
 ) -> Result<Vec<u8>, MetadataFetchError> {
-    timeout(TOTAL_TIMEOUT, fetch_inner(addr, info_hash, peer_id, None))
-        .await
-        .map_err(|_| MetadataFetchError::Timeout)?
+    timeout(
+        TOTAL_TIMEOUT,
+        fetch_inner(addr, info_hash, peer_id, None, EncryptionMode::Disabled),
+    )
+    .await
+    .map_err(|_| MetadataFetchError::Timeout)?
 }
 
 /// Same as [`fetch_metadata`], additionally recording all handshake and `ut_metadata`
@@ -78,9 +81,28 @@ pub async fn fetch_metadata_counted(
     peer_id: PeerId,
     counters: Arc<WireCounters>,
 ) -> Result<Vec<u8>, MetadataFetchError> {
+    fetch_metadata_counted_with_encryption(
+        addr,
+        info_hash,
+        peer_id,
+        counters,
+        EncryptionMode::Disabled,
+    )
+    .await
+}
+
+/// Same as [`fetch_metadata_counted`], respecting the requested [`EncryptionMode`] policy
+/// (trying MSE with plaintext fallback for `Enabled`, MSE-only for `Forced`, plaintext for `Disabled`).
+pub async fn fetch_metadata_counted_with_encryption(
+    addr: SocketAddr,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    counters: Arc<WireCounters>,
+    encryption_mode: EncryptionMode,
+) -> Result<Vec<u8>, MetadataFetchError> {
     timeout(
         TOTAL_TIMEOUT,
-        fetch_inner(addr, info_hash, peer_id, Some(counters)),
+        fetch_inner(addr, info_hash, peer_id, Some(counters), encryption_mode),
     )
     .await
     .map_err(|_| MetadataFetchError::Timeout)?
@@ -93,13 +115,45 @@ async fn recv_step(conn: &mut PeerConnection) -> Result<PeerMessage, MetadataFet
         .map_err(MetadataFetchError::from)
 }
 
+async fn connect_metadata_peer(
+    addr: SocketAddr,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    encryption_mode: EncryptionMode,
+) -> Result<PeerConnection, PeerConnError> {
+    match encryption_mode {
+        EncryptionMode::Disabled => PeerConnection::connect(addr, info_hash, peer_id).await,
+        EncryptionMode::Forced => {
+            PeerConnection::connect_encrypted(addr, info_hash, peer_id, EncryptionMode::Forced)
+                .await
+        }
+        EncryptionMode::Enabled => {
+            match PeerConnection::connect_encrypted(
+                addr,
+                info_hash,
+                peer_id,
+                EncryptionMode::Enabled,
+            )
+            .await
+            {
+                Ok(conn) => Ok(conn),
+                Err(PeerConnError::Mse(_)) => {
+                    PeerConnection::connect(addr, info_hash, peer_id).await
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+}
+
 async fn fetch_inner(
     addr: SocketAddr,
     info_hash: InfoHash,
     peer_id: PeerId,
     counters: Option<Arc<WireCounters>>,
+    encryption_mode: EncryptionMode,
 ) -> Result<Vec<u8>, MetadataFetchError> {
-    let mut conn = PeerConnection::connect(addr, info_hash, peer_id).await?;
+    let mut conn = connect_metadata_peer(addr, info_hash, peer_id, encryption_mode).await?;
     if let Some(wire) = counters {
         conn.attach_wire_counters(wire);
     }
@@ -202,8 +256,10 @@ mod tests {
             let hs = ExtendedHandshake {
                 ut_metadata: Some(REMOTE_UT_ID),
                 ut_pex: None,
+                ut_holepunch: None,
                 metadata_size: Some(served.len()),
                 client: None,
+                yourip: None,
             };
             conn.send(&PeerMessage::Extended {
                 id: EXTENDED_HANDSHAKE_ID,

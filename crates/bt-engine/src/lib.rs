@@ -19,21 +19,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bt_core::extension::{
-    ExtendedHandshake, MetadataMessage, PexMessage, EXTENDED_HANDSHAKE_ID, LOCAL_UT_METADATA_ID,
-    LOCAL_UT_PEX_ID, PEX_FLAG_SEED,
+    ExtendedHandshake, HolepunchErrorCode, HolepunchMessage, MetadataMessage, PexMessage,
+    EXTENDED_HANDSHAKE_ID, LOCAL_UT_HOLEPUNCH_ID, LOCAL_UT_METADATA_ID, LOCAL_UT_PEX_ID,
+    PEX_FLAG_SEED,
 };
 use bt_core::{
     blocks_for_piece, compute_piece_priorities, decode_peer_id, lookup_country,
-    sanitize_client_version, AddTorrentOptions, BencodeValue, Bitfield, BlockSpec, EngineCommand,
-    EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority, FileSnapshot, InfoHash,
-    MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState, PiecePicker, SpeedWindow,
-    TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
-    TransportMode, DEFAULT_BLOCK_SIZE,
+    sanitize_client_version, AddTorrentOptions, BencodeValue, Bitfield, BlockSpec, EncryptionMode,
+    EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority,
+    FileSnapshot, InfoHash, MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState,
+    PiecePicker, SpeedWindow, TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus,
+    TrackerSnapshot, TransportMode, DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
-    announce, announce_counted, map_inbound_port, scrape_counted, AnnounceEvent, AnnounceRequest,
-    DhtClient, LsdAnnouncement, LsdSocket, PeerConnError, PeerConnection, PeerStream, UtpMux,
-    UtpStream, WireCounters, LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_PORT,
+    announce, announce_counted, map_inbound_port, scrape_counted, unmap_inbound_port,
+    AnnounceEvent, AnnounceRequest, DhtClient, LsdAnnouncement, LsdSocket, MappedPort,
+    PeerConnError, PeerConnection, PeerStream, UtpMux, UtpStream, WireCounters,
+    LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_PORT,
 };
 use bt_storage::{FilePieceStore, PieceStore};
 use tokio::net::TcpListener;
@@ -42,7 +44,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, timeout};
 
 use crate::choker::{Choker, RECHOKE_INTERVAL};
-use crate::magnet::{log_event, spawn_metadata_fetcher, MetadataOutcome};
+use crate::magnet::{log_event, spawn_metadata_fetcher, timestamp_hms, MetadataOutcome};
 pub use crate::rate_limit::is_local_peer_addr;
 use crate::rate_limit::TokenBucketLimiter;
 use crate::session::{
@@ -61,6 +63,20 @@ const PEX_INTERVAL: Duration = Duration::from_secs(60);
 const DHT_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const SCRAPE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_PEX_PEERS_PER_MSG: usize = 50;
+/// Per-target-IP cooldown for outbound BEP 55 `ut_holepunch::Rendezvous` requests.
+const HOLEPUNCH_RENDEZVOUS_COOLDOWN: Duration = Duration::from_secs(30);
+/// Per-peer bounded channel depth for outbound BEP 55 `ut_holepunch` frames.
+const HOLEPUNCH_OUTBOUND_QUEUE: usize = 32;
+/// Per-`(introducer, target)` cooldown after an introducer replies `NotConnected`.
+const HOLEPUNCH_NOT_CONNECTED_COOLDOWN: Duration = Duration::from_secs(120);
+/// Sliding window duration for capping outbound BEP 55 `ut_holepunch::Rendezvous` bursts.
+const HOLEPUNCH_BURST_WINDOW: Duration = Duration::from_secs(10);
+/// Maximum outbound `ut_holepunch::Rendezvous` messages allowed within [`HOLEPUNCH_BURST_WINDOW`].
+const HOLEPUNCH_MAX_BURST_PER_WINDOW: usize = 5;
+/// Maximum tracked PEX `ut_holepunch` introducers retained per target peer.
+const MAX_INTRODUCERS_PER_PEER: usize = 8;
+/// Upper bound on distinct observed external IPs tracked engine-wide.
+const MAX_OBSERVED_EXTERNAL_IPS: usize = 32;
 const DHT_FAST_QUERY_INTERVAL: Duration = Duration::from_secs(15);
 /// Minimum spacing between DHT `get_peers` lookups for a torrent that is downloading with
 /// fewer than [`DHT_HEALTHY_PEER_COUNT`] connected peers.
@@ -202,6 +218,7 @@ type SharedDht = Arc<Mutex<Option<DhtClient>>>;
 type SharedGlobalConns = Arc<AtomicUsize>;
 type SharedDeadTrackers = Arc<Mutex<HashMap<String, u64>>>;
 type SharedBadPeerCooldowns = Arc<Mutex<HashMap<IpAddr, (u32, u64)>>>;
+type SharedExternalIps = Arc<Mutex<HashSet<IpAddr>>>;
 type SharedTraffic = Arc<EngineTraffic>;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -514,6 +531,8 @@ struct EngineResources {
     traffic: SharedTraffic,
     lsd_announce_tx: mpsc::Sender<InfoHash>,
     utp_mux: Option<UtpMux>,
+    observed_external_ips: SharedExternalIps,
+    listen_port: u16,
 }
 
 /// RAII guard for engine-wide active peer connections (`max_global_connections`).
@@ -683,7 +702,11 @@ impl EngineHandle {
         let (tx, rx) = oneshot::channel();
         let peer_id = self.peer_id;
         let port = self.listen_addr.map_or(6881, |a| a.port());
-        let dht = if lock_settings(&self.settings).enable_dht_new_torrents {
+        let (enable_dht_new, encryption_mode) = {
+            let s = lock_settings(&self.settings);
+            (s.enable_dht_new_torrents, s.encryption_mode)
+        };
+        let dht = if enable_dht_new {
             lock_dht(&self.dht).clone()
         } else {
             None
@@ -699,6 +722,7 @@ impl EngineHandle {
                         peer_id,
                         port,
                         dht,
+                        encryption_mode,
                         wire_counters,
                         &event_tx,
                     )
@@ -710,6 +734,20 @@ impl EngineHandle {
         });
         rx
     }
+}
+
+struct HolepunchPeerEntry {
+    session_id: u64,
+    tx: mpsc::Sender<HolepunchMessage>,
+    ut_holepunch_id: Option<u8>,
+}
+
+type SharedMappedPort = Arc<Mutex<Option<MappedPort>>>;
+
+fn lock_mapped_port(mapped: &SharedMappedPort) -> std::sync::MutexGuard<'_, Option<MappedPort>> {
+    mapped
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct ManagedTorrent {
@@ -761,9 +799,31 @@ struct SharedDownloadState {
     /// Peer IPs discovered via BEP 14 Local Peer Discovery (LSD), treated as local peers
     /// for `limit_local_peer_bandwidth`.
     lsd_local_peers: HashSet<IpAddr>,
+    /// Monotonic session identifier so overlapping simultaneous uTP opens never clobber each other on exit.
+    next_peer_session_id: u64,
+    peer_session_ids: HashMap<SocketAddr, u64>,
+    /// Peers currently connected via an outbound `run_peer_session` (download + seed).
+    outbound_peers: HashSet<SocketAddr>,
+    /// Connected peers registered for BEP 55 `ut_holepunch` signaling and relay.
+    holepunch_peers: HashMap<SocketAddr, HolepunchPeerEntry>,
+    /// Peer endpoints ever seen on this torrent (distinguishes `NotConnected` vs `NoSuchPeer`).
+    known_peer_addrs: HashSet<SocketAddr>,
+    /// Maps a PEX-discovered peer to the `ut_holepunch`-capable introducer peer(s) that advertised it.
+    peer_introducers: HashMap<SocketAddr, Vec<SocketAddr>>,
+    /// Per-target-IP rate-limiting timestamp for outbound `ut_holepunch::Rendezvous`.
+    holepunch_last_rendezvous: HashMap<IpAddr, Instant>,
+    /// Sliding-window timestamps for capping outbound `ut_holepunch::Rendezvous` burst rate.
+    holepunch_recent_sends: VecDeque<Instant>,
+    /// Per-`(introducer, target)` cooldown after receiving `HolepunchErrorCode::NotConnected`.
+    holepunch_not_connected_cooldowns: HashMap<(SocketAddr, SocketAddr), Instant>,
+    /// Engine-wide observed external IP addresses (from BEP 10 `yourip` or own `peer_id` matches).
+    observed_external_ips: SharedExternalIps,
+    /// Local listening port used alongside `observed_external_ips` to filter self endpoints.
+    listen_port: u16,
     have_tx: broadcast::Sender<u32>,
     block_event_tx: broadcast::Sender<BlockEvent>,
     peer_feed_tx: broadcast::Sender<SocketAddr>,
+    holepunch_dial_tx: broadcast::Sender<SocketAddr>,
     priority_tx: watch::Sender<u64>,
     last_dht_query: Option<Instant>,
     last_dht_announce: Option<Instant>,
@@ -811,6 +871,139 @@ impl SharedDownloadState {
 
     fn is_local_peer(&self, addr: SocketAddr) -> bool {
         is_local_peer_addr(addr.ip()) || self.lsd_local_peers.contains(&addr.ip())
+    }
+
+    fn record_observed_external_ip(&self, ip: IpAddr) {
+        if ip.is_unspecified() {
+            return;
+        }
+        let mut ips = lock_external_ips(&self.observed_external_ips);
+        if ips.len() < MAX_OBSERVED_EXTERNAL_IPS {
+            ips.insert(ip);
+        }
+    }
+
+    fn is_self_listen_port(&self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        (self.listen_port != 0 && port == self.listen_port)
+            || self
+                .utp_mux
+                .as_ref()
+                .is_some_and(|mux| mux.local_addr().port() == port)
+    }
+
+    fn is_self_endpoint(&self, addr: SocketAddr) -> bool {
+        self.is_self_listen_port(addr.port())
+            && lock_external_ips(&self.observed_external_ips).contains(&addr.ip())
+    }
+
+    fn record_peer_introducer(&mut self, target: SocketAddr, introducer: SocketAddr) {
+        if target == introducer {
+            return;
+        }
+        let list = self.peer_introducers.entry(target).or_default();
+        if !list.contains(&introducer) {
+            if list.len() >= MAX_INTRODUCERS_PER_PEER {
+                list.remove(0);
+            }
+            list.push(introducer);
+        }
+    }
+
+    fn mark_holepunch_not_connected(&mut self, introducer: SocketAddr, target: SocketAddr) {
+        let now = Instant::now();
+        self.holepunch_not_connected_cooldowns
+            .retain(|_, t| now.saturating_duration_since(*t) < HOLEPUNCH_NOT_CONNECTED_COOLDOWN);
+        self.holepunch_not_connected_cooldowns
+            .insert((introducer, target), now);
+        // Allow prompt failover to another PEX introducer (if any) without waiting out
+        // the generic per-IP rendezvous cooldown; `(introducer, target)` itself stays
+        // suppressed for `HOLEPUNCH_NOT_CONNECTED_COOLDOWN`.
+        self.holepunch_last_rendezvous.remove(&target.ip());
+    }
+
+    fn is_on_holepunch_not_connected_cooldown(
+        &self,
+        introducer: SocketAddr,
+        target: SocketAddr,
+    ) -> bool {
+        self.holepunch_not_connected_cooldowns
+            .get(&(introducer, target))
+            .is_some_and(|t| t.elapsed() < HOLEPUNCH_NOT_CONNECTED_COOLDOWN)
+    }
+
+    fn register_peer_session(
+        &mut self,
+        addr: SocketAddr,
+    ) -> (u64, mpsc::Receiver<HolepunchMessage>) {
+        self.next_peer_session_id = self.next_peer_session_id.wrapping_add(1).max(1);
+        let session_id = self.next_peer_session_id;
+        let (tx, rx) = mpsc::channel(HOLEPUNCH_OUTBOUND_QUEUE);
+        self.peer_session_ids.insert(addr, session_id);
+        self.known_peer_addrs.insert(addr);
+        self.holepunch_peers.insert(
+            addr,
+            HolepunchPeerEntry {
+                session_id,
+                tx,
+                ut_holepunch_id: None,
+            },
+        );
+        (session_id, rx)
+    }
+
+    fn unregister_peer_session(&mut self, addr: SocketAddr, session_id: u64) -> bool {
+        if self.peer_session_ids.get(&addr) != Some(&session_id) {
+            return false;
+        }
+        self.peer_session_ids.remove(&addr);
+        self.peers.remove(&addr);
+        self.peer_down_speeds.remove(&addr);
+        self.peer_up_speeds.remove(&addr);
+        if self
+            .holepunch_peers
+            .get(&addr)
+            .is_some_and(|e| e.session_id == session_id)
+        {
+            self.holepunch_peers.remove(&addr);
+        }
+        self.peer_introducers.retain(|_, intros| {
+            intros.retain(|&i| i != addr);
+            !intros.is_empty()
+        });
+        true
+    }
+
+    fn set_peer_holepunch_id(&mut self, addr: SocketAddr, ut_holepunch_id: Option<u8>) {
+        if let Some(entry) = self.holepunch_peers.get_mut(&addr) {
+            entry.ut_holepunch_id = ut_holepunch_id;
+        }
+    }
+
+    fn try_claim_rendezvous_slot(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        while self
+            .holepunch_recent_sends
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= HOLEPUNCH_BURST_WINDOW)
+        {
+            self.holepunch_recent_sends.pop_front();
+        }
+        if self.holepunch_recent_sends.len() >= HOLEPUNCH_MAX_BURST_PER_WINDOW {
+            return false;
+        }
+        if self
+            .holepunch_last_rendezvous
+            .get(&ip)
+            .is_some_and(|t| now.saturating_duration_since(*t) < HOLEPUNCH_RENDEZVOUS_COOLDOWN)
+        {
+            return false;
+        }
+        self.holepunch_last_rendezvous.insert(ip, now);
+        self.holepunch_recent_sends.push_back(now);
+        true
     }
 
     fn begin_new_run(&mut self) -> u64 {
@@ -1607,10 +1800,14 @@ impl TorrentEngine {
             traffic,
             lsd_announce_tx,
             utp_mux,
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port: effective_port,
         };
         let shared_settings: SharedSettings = Arc::new(Mutex::new(initial_settings));
 
         let (internal_tx, mut internal_rx) = mpsc::channel::<InternalUpdate>(256);
+
+        let active_port_map: SharedMappedPort = Arc::new(Mutex::new(None));
 
         // Spawn incoming TCP listener for seeding
         if let Some(tcp_listener) = listener {
@@ -1636,13 +1833,19 @@ impl TorrentEngine {
                 .await;
             });
 
-            // Trigger UPnP / NAT-PMP port mapping on real app startup
+            // Trigger UPnP / NAT-PMP TCP + UDP port mapping on real app startup
             if session_path.is_some() {
                 let (upnp, nat_pmp) = {
                     let s = lock_settings(&shared_settings);
                     (s.enable_upnp, s.enable_nat_pmp)
                 };
-                spawn_port_mapping(effective_port, upnp, nat_pmp, event_tx.clone());
+                spawn_port_mapping(
+                    effective_port,
+                    upnp,
+                    nat_pmp,
+                    Arc::clone(&active_port_map),
+                    event_tx.clone(),
+                );
             }
         }
 
@@ -1687,6 +1890,7 @@ impl TorrentEngine {
         let res_coord = engine_res.clone();
         let shared_dht: SharedDht = Arc::new(Mutex::new(None));
         let dht_coord = Arc::clone(&shared_dht);
+        let port_map_coord = Arc::clone(&active_port_map);
         let enable_dht_on_start =
             session_path.is_some() && lock_settings(&shared_settings).enable_dht;
         tokio::spawn(async move {
@@ -1810,10 +2014,12 @@ impl TorrentEngine {
                             &snapshot_tx,
                         )
                     } else if let Some(uri) = saved.magnet_uri {
+                        let enc_mode = lock_settings(&settings_coord).encryption_mode;
                         handle_add_magnet(
                             &uri,
                             opts,
                             saved.enable_dht,
+                            enc_mode,
                             peer_id,
                             effective_port,
                             &dht_coord,
@@ -2096,12 +2302,15 @@ impl TorrentEngine {
                                     download_dir,
                                     ..AddTorrentOptions::default()
                                 };
-                                let initial_enable_dht =
-                                    lock_settings(&settings_coord).enable_dht_new_torrents;
+                                let (initial_enable_dht, enc_mode) = {
+                                    let s = lock_settings(&settings_coord);
+                                    (s.enable_dht_new_torrents, s.encryption_mode)
+                                };
                                 handle_add_magnet(
                                     &uri,
                                     opts,
                                     initial_enable_dht,
+                                    enc_mode,
                                     peer_id,
                                     effective_port,
                                     &dht_coord,
@@ -2115,12 +2324,15 @@ impl TorrentEngine {
                                 should_eval_queue = true;
                             }
                             EngineCommand::AddMagnetConfigured { uri, options } => {
-                                let initial_enable_dht =
-                                    lock_settings(&settings_coord).enable_dht_new_torrents;
+                                let (initial_enable_dht, enc_mode) = {
+                                    let s = lock_settings(&settings_coord);
+                                    (s.enable_dht_new_torrents, s.encryption_mode)
+                                };
                                 handle_add_magnet(
                                     &uri,
                                     options,
                                     initial_enable_dht,
+                                    enc_mode,
                                     peer_id,
                                     effective_port,
                                     &dht_coord,
@@ -2545,7 +2757,8 @@ impl TorrentEngine {
                                                         }
                                                         let mut fed = 0usize;
                                                         for peer_addr in &resp.peers {
-                                                            if !st.peers.contains_key(peer_addr)
+                                                            if !st.is_self_endpoint(*peer_addr)
+                                                                && !st.peers.contains_key(peer_addr)
                                                                 && !st
                                                                     .is_on_seeder_cooldown(peer_addr)
                                                             {
@@ -3202,9 +3415,21 @@ impl TorrentEngine {
                             }
                             EngineCommand::UpdateSettings(new_settings) => {
                                 let mut settings = *new_settings;
-                                let (prev_lpd, prev_transport_mode) = {
+                                let (
+                                    prev_lpd,
+                                    prev_transport_mode,
+                                    prev_upnp,
+                                    prev_nat_pmp,
+                                    prev_listen_port,
+                                ) = {
                                     let cur = lock_settings(&settings_coord);
-                                    (cur.enable_lpd, cur.transport_mode)
+                                    (
+                                        cur.enable_lpd,
+                                        cur.transport_mode,
+                                        cur.enable_upnp,
+                                        cur.enable_nat_pmp,
+                                        cur.listen_port,
+                                    )
                                 };
                                 if settings.transport_mode == TransportMode::TcpOnly {
                                     settings.enable_utp = false;
@@ -3234,6 +3459,7 @@ impl TorrentEngine {
                                     let _ = save_settings(sp, &settings);
                                 }
                                 let next_lpd = settings.enable_lpd;
+                                let new_listen_port = settings.listen_port;
                                 let transport_changed =
                                     settings.transport_mode != prev_transport_mode;
                                 *lock_settings(&settings_coord) = settings;
@@ -3293,13 +3519,30 @@ impl TorrentEngine {
                                     last_dht_nodes = 0;
                                     publish_snapshot_with_dht(&torrents, 0, &snapshot_tx);
                                 }
-                                if upnp || nat_pmp {
-                                    spawn_port_mapping(
-                                        effective_port,
-                                        upnp,
-                                        nat_pmp,
-                                        event_tx_bg.clone(),
-                                    );
+                                let map_port = if new_listen_port != 0 {
+                                    new_listen_port
+                                } else {
+                                    effective_port
+                                };
+                                let port_map_changed = upnp != prev_upnp
+                                    || nat_pmp != prev_nat_pmp
+                                    || new_listen_port != prev_listen_port;
+                                if port_map_changed {
+                                    let prev_mapped = lock_mapped_port(&port_map_coord).take();
+                                    if !upnp && !nat_pmp {
+                                        if let Some(prev) = prev_mapped {
+                                            spawn_port_unmapping(prev, event_tx_bg.clone());
+                                        }
+                                    } else if prev_mapped.is_some() || session_path.is_some() {
+                                        spawn_port_remapping(
+                                            prev_mapped,
+                                            map_port,
+                                            upnp,
+                                            nat_pmp,
+                                            Arc::clone(&port_map_coord),
+                                            event_tx_bg.clone(),
+                                        );
+                                    }
                                 }
                                 should_eval_queue = true;
                             }
@@ -3573,12 +3816,15 @@ impl TorrentEngine {
                                             } else {
                                                 None
                                             };
+                                            let enc_mode =
+                                                lock_settings(&settings_coord).encryption_mode;
                                             entry.task = Some(spawn_metadata_fetcher(
                                                 info_hash,
                                                 entry.magnet_trackers.clone(),
                                                 peer_id,
                                                 effective_port,
                                                 magnet_dht,
+                                                enc_mode,
                                                 res_coord.traffic.wire(),
                                                 meta_tx.clone(),
                                                 event_tx_bg.clone(),
@@ -3649,6 +3895,30 @@ impl TorrentEngine {
                                 }
                             }
                             EngineCommand::Shutdown => {
+                                let active_mapped = lock_mapped_port(&port_map_coord).take();
+                                if let Some(mapped) = active_mapped {
+                                    let ts = magnet::timestamp_hms();
+                                    let message = match timeout(
+                                        Duration::from_secs(2),
+                                        unmap_inbound_port(&mapped),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {
+                                            format!("[{ts}] [portmap] {}", mapped.release_summary())
+                                        }
+                                        Ok(Err(err)) => {
+                                            format!("[{ts}] [portmap] release failed: {err}")
+                                        }
+                                        Err(_) => {
+                                            format!("[{ts}] [portmap] release timed out")
+                                        }
+                                    };
+                                    let _ = event_tx_bg.send(EngineEvent::Log {
+                                        info_hash: None,
+                                        message,
+                                    });
+                                }
                                 if let Some(ref sp) = session_path {
                                     persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                                 }
@@ -3952,15 +4222,63 @@ fn spawn_port_mapping(
     local_port: u16,
     enable_upnp: bool,
     enable_nat_pmp: bool,
+    active_port_map: SharedMappedPort,
+    event_tx: broadcast::Sender<EngineEvent>,
+) {
+    spawn_port_remapping(
+        None,
+        local_port,
+        enable_upnp,
+        enable_nat_pmp,
+        active_port_map,
+        event_tx,
+    );
+}
+
+fn spawn_port_unmapping(mapped: MappedPort, event_tx: broadcast::Sender<EngineEvent>) {
+    tokio::spawn(async move {
+        let ts = magnet::timestamp_hms();
+        let message = match unmap_inbound_port(&mapped).await {
+            Ok(()) => format!("[{ts}] [portmap] {}", mapped.release_summary()),
+            Err(err) => format!("[{ts}] [portmap] release failed: {err}"),
+        };
+        let _ = event_tx.send(EngineEvent::Log {
+            info_hash: None,
+            message,
+        });
+    });
+}
+
+fn spawn_port_remapping(
+    previous: Option<MappedPort>,
+    local_port: u16,
+    enable_upnp: bool,
+    enable_nat_pmp: bool,
+    active_port_map: SharedMappedPort,
     event_tx: broadcast::Sender<EngineEvent>,
 ) {
     tokio::spawn(async move {
+        if let Some(prev) = previous {
+            let ts = magnet::timestamp_hms();
+            let message = match unmap_inbound_port(&prev).await {
+                Ok(()) => format!("[{ts}] [portmap] {}", prev.release_summary()),
+                Err(err) => format!("[{ts}] [portmap] release failed: {err}"),
+            };
+            let _ = event_tx.send(EngineEvent::Log {
+                info_hash: None,
+                message,
+            });
+        }
+        if !enable_upnp && !enable_nat_pmp {
+            return;
+        }
         let ts = magnet::timestamp_hms();
         let message = match map_inbound_port(local_port, enable_upnp, enable_nat_pmp).await {
-            Ok(mapped) => format!(
-                "[{ts}] [portmap] mapped external {} {}:{} -> local TCP :{}",
-                mapped.protocol, mapped.external_ip, mapped.external_port, local_port
-            ),
+            Ok(mapped) => {
+                let summary = mapped.summary();
+                *lock_mapped_port(&active_port_map) = Some(mapped);
+                format!("[{ts}] [portmap] {summary}")
+            }
             Err(err) => format!("[{ts}] [portmap] {err}"),
         };
         let _ = event_tx.send(EngineEvent::Log {
@@ -4184,6 +4502,7 @@ fn build_shared_state(
     let (have_tx, _) = broadcast::channel(256);
     let (block_event_tx, _) = broadcast::channel(512);
     let (peer_feed_tx, _) = broadcast::channel(256);
+    let (holepunch_dial_tx, _) = broadcast::channel(64);
     let (priority_tx, _) = watch::channel(0u64);
     let (cancel_tx, _) = watch::channel(false);
     let mut store = FilePieceStore::new(meta.info.clone(), download_dir);
@@ -4219,9 +4538,21 @@ fn build_shared_state(
         choker: Choker::new(),
         disconnected_peers: HashSet::new(),
         lsd_local_peers: HashSet::new(),
+        next_peer_session_id: 0,
+        peer_session_ids: HashMap::new(),
+        outbound_peers: HashSet::new(),
+        holepunch_peers: HashMap::new(),
+        known_peer_addrs: HashSet::new(),
+        peer_introducers: HashMap::new(),
+        holepunch_last_rendezvous: HashMap::new(),
+        holepunch_recent_sends: VecDeque::new(),
+        holepunch_not_connected_cooldowns: HashMap::new(),
+        observed_external_ips: res.observed_external_ips,
+        listen_port: res.listen_port,
         have_tx,
         block_event_tx,
         peer_feed_tx,
+        holepunch_dial_tx,
         priority_tx,
         last_dht_query: None,
         last_dht_announce: None,
@@ -4448,6 +4779,7 @@ fn handle_add_magnet(
     uri: &str,
     options: AddTorrentOptions,
     initial_enable_dht: bool,
+    encryption_mode: EncryptionMode,
     peer_id: PeerId,
     listen_port: u16,
     dht: &SharedDht,
@@ -4539,6 +4871,7 @@ fn handle_add_magnet(
                     peer_id,
                     listen_port,
                     magnet_dht,
+                    encryption_mode,
                     traffic.wire(),
                     meta_tx.clone(),
                     event_tx.clone(),
@@ -5328,12 +5661,14 @@ fn evaluate_queue(
                 } else {
                     None
                 };
+                let enc_mode = lock_settings(settings_coord).encryption_mode;
                 entry.task = Some(spawn_metadata_fetcher(
                     ih,
                     entry.magnet_trackers.clone(),
                     peer_id,
                     effective_port,
                     magnet_dht,
+                    enc_mode,
                     traffic.wire(),
                     meta_tx.clone(),
                     event_tx.clone(),
@@ -5510,18 +5845,52 @@ fn spawn_inbound_peer_task(
     let event_peer = event_tx.clone();
     tokio::spawn(async move {
         let _conn_guard = conn_guard;
-        let accepted = PeerConnection::accept_stream_with_lookup(
+        let active_hashes: Vec<InfoHash> = lock_registry(&reg).keys().copied().collect();
+        let (encryption_mode, allow_incoming_legacy) = {
+            let s = lock_settings(&settings_peer);
+            (s.encryption_mode, s.allow_incoming_legacy)
+        };
+        let accepted = PeerConnection::accept_stream_with_policy(
             stream,
-            |hash| lock_registry(&reg).contains_key(&hash),
+            &active_hashes,
+            encryption_mode,
+            allow_incoming_legacy,
             peer_id,
         )
         .await;
-        let Ok((mut conn, info_hash)) = accepted else {
-            return;
+        let (mut conn, info_hash) = match accepted {
+            Ok(pair) => pair,
+            Err(PeerConnError::EncryptionRequired) => {
+                if !active_hashes.is_empty() {
+                    let ts = timestamp_hms();
+                    let _ = event_peer.send(EngineEvent::Log {
+                        info_hash: None,
+                        message: format!(
+                            "[{ts}] [mse] rejected legacy plaintext peer {addr} (encryption required)"
+                        ),
+                    });
+                }
+                return;
+            }
+            Err(PeerConnError::Mse(err)) => {
+                if encryption_mode == EncryptionMode::Forced && !active_hashes.is_empty() {
+                    let ts = timestamp_hms();
+                    let _ = event_peer.send(EngineEvent::Log {
+                        info_hash: None,
+                        message: format!("[{ts}] [mse] rejected inbound peer {addr}: {err}"),
+                    });
+                }
+                return;
+            }
+            Err(_) => return,
         };
         conn.attach_wire_counters(wire_peer);
         let shared = lock_registry(&reg).get(&info_hash).cloned();
         if let Some(shared) = shared {
+            if conn.remote_peer_id() == &peer_id {
+                lock_state(&shared).record_observed_external_ip(addr.ip());
+                return;
+            }
             let _ = handle_inbound_seeding_peer(
                 conn,
                 info_hash,
@@ -5729,7 +6098,9 @@ fn dispatch_lsd_announcement(
             let mut st = lock_state(&shared);
             st.lsd_local_peers.insert(ann.peer_addr.ip());
             (
-                st.peers.contains_key(&ann.peer_addr) || st.is_on_bad_peer_cooldown(&ann.peer_addr),
+                st.is_self_endpoint(ann.peer_addr)
+                    || st.peers.contains_key(&ann.peer_addr)
+                    || st.is_on_bad_peer_cooldown(&ann.peer_addr),
                 st.peer_feed_tx.clone(),
             )
         };
@@ -5864,6 +6235,19 @@ fn local_metadata_size(shared: &Arc<Mutex<SharedDownloadState>>) -> Option<usize
 struct RemoteExtIds {
     ut_pex: Option<u8>,
     ut_metadata: Option<u8>,
+    ut_holepunch: Option<u8>,
+}
+
+fn is_holepunch_enabled(
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    settings: &SharedSettings,
+) -> bool {
+    let s = lock_settings(settings);
+    if !s.enable_utp || s.transport_mode == TransportMode::TcpOnly {
+        return false;
+    }
+    let st = lock_state(shared);
+    !st.meta.info.private && st.utp_mux.is_some()
 }
 
 fn handle_ext_handshake(
@@ -5872,16 +6256,277 @@ fn handle_ext_handshake(
     shared: &Arc<Mutex<SharedDownloadState>>,
 ) -> Option<RemoteExtIds> {
     let ext = ExtendedHandshake::decode(payload).ok()?;
-    if let Some(v) = ext.client.as_deref().and_then(sanitize_client_version) {
+    let hp_id = {
         let mut st = lock_state(shared);
-        if let Some(ps) = st.peers.get_mut(&addr) {
-            ps.client = v;
+        if let Some(ip) = ext.yourip {
+            st.record_observed_external_ip(ip);
         }
-    }
+        if let Some(v) = ext.client.as_deref().and_then(sanitize_client_version) {
+            if let Some(ps) = st.peers.get_mut(&addr) {
+                ps.client = v;
+            }
+        }
+        let hp = if st.meta.info.private {
+            None
+        } else {
+            ext.ut_holepunch
+        };
+        st.set_peer_holepunch_id(addr, hp);
+        hp
+    };
     Some(RemoteExtIds {
         ut_pex: ext.ut_pex,
         ut_metadata: ext.ut_metadata,
+        ut_holepunch: hp_id,
     })
+}
+
+async fn send_holepunch_msg(
+    conn: &mut PeerConnection,
+    remote_ut_holepunch_id: Option<u8>,
+    msg: &HolepunchMessage,
+) -> Result<bool, PeerConnError> {
+    let Some(hp_id) = remote_ut_holepunch_id else {
+        return Ok(false);
+    };
+    conn.send(&PeerMessage::Extended {
+        id: hp_id,
+        payload: msg.encode(),
+    })
+    .await?;
+    Ok(true)
+}
+
+fn maybe_send_holepunch_rendezvous(
+    target_addr: SocketAddr,
+    preferred_introducer: Option<SocketAddr>,
+    info_hash: InfoHash,
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    settings: &SharedSettings,
+    event_tx: &broadcast::Sender<EngineEvent>,
+) -> bool {
+    if !is_holepunch_enabled(shared, settings)
+        || target_addr.port() == 0
+        || target_addr.ip().is_unspecified()
+    {
+        return false;
+    }
+    let chosen = {
+        let mut st = lock_state(shared);
+        if st.meta.info.private
+            || st.is_self_endpoint(target_addr)
+            || st.peers.contains_key(&target_addr)
+        {
+            return false;
+        }
+        let Some(introducers) = st.peer_introducers.get(&target_addr) else {
+            return false;
+        };
+        let mut ordered_candidates: Vec<SocketAddr> = Vec::with_capacity(introducers.len());
+        if let Some(pref) = preferred_introducer {
+            if introducers.contains(&pref) {
+                ordered_candidates.push(pref);
+            }
+        }
+        for &intro in introducers {
+            if !ordered_candidates.contains(&intro) {
+                ordered_candidates.push(intro);
+            }
+        }
+        let introducer = ordered_candidates.into_iter().find_map(|a| {
+            if a == target_addr || st.is_on_holepunch_not_connected_cooldown(a, target_addr) {
+                return None;
+            }
+            st.holepunch_peers
+                .get(&a)
+                .filter(|e| e.ut_holepunch_id.is_some())
+                .map(|e| (a, e.tx.clone()))
+        });
+        let Some((intro_addr, intro_tx)) = introducer else {
+            return false;
+        };
+        if !st.try_claim_rendezvous_slot(target_addr.ip()) {
+            return false;
+        }
+        (intro_addr, intro_tx)
+    };
+    let (intro_addr, intro_tx) = chosen;
+    if intro_tx
+        .try_send(HolepunchMessage::Rendezvous(target_addr))
+        .is_ok()
+    {
+        log_event(
+            event_tx,
+            info_hash,
+            format!("[holepunch] sending Rendezvous({target_addr}) via introducer {intro_addr}"),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ut_holepunch_message(
+    conn: &mut PeerConnection,
+    src_addr: SocketAddr,
+    remote_ut_holepunch_id: Option<u8>,
+    info_hash: InfoHash,
+    payload: &[u8],
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    banned: &BannedIps,
+    settings: &SharedSettings,
+    event_tx: &broadcast::Sender<EngineEvent>,
+) -> Result<bool, PeerConnError> {
+    if !is_holepunch_enabled(shared, settings) {
+        return Ok(false);
+    }
+    let Ok(msg) = HolepunchMessage::decode(payload) else {
+        return Ok(false);
+    };
+    match msg {
+        HolepunchMessage::Rendezvous(target_addr) => {
+            if target_addr == src_addr {
+                let sent = send_holepunch_msg(
+                    conn,
+                    remote_ut_holepunch_id,
+                    &HolepunchMessage::Error {
+                        addr: target_addr,
+                        code: HolepunchErrorCode::NoSelf,
+                    },
+                )
+                .await?;
+                log_event(
+                    event_tx,
+                    info_hash,
+                    format!(
+                        "[holepunch] rejected Rendezvous({target_addr}) from {src_addr}: NoSelf"
+                    ),
+                );
+                return Ok(sent);
+            }
+            if target_addr.port() == 0 || target_addr.ip().is_unspecified() {
+                let sent = send_holepunch_msg(
+                    conn,
+                    remote_ut_holepunch_id,
+                    &HolepunchMessage::Error {
+                        addr: target_addr,
+                        code: HolepunchErrorCode::NoSuchPeer,
+                    },
+                )
+                .await?;
+                return Ok(sent);
+            }
+            let lookup: Result<mpsc::Sender<HolepunchMessage>, HolepunchErrorCode> = {
+                let st = lock_state(shared);
+                if st.meta.info.private {
+                    return Ok(false);
+                }
+                match st.holepunch_peers.get(&target_addr) {
+                    None => {
+                        if st.known_peer_addrs.contains(&target_addr) {
+                            Err(HolepunchErrorCode::NotConnected)
+                        } else {
+                            Err(HolepunchErrorCode::NoSuchPeer)
+                        }
+                    }
+                    Some(entry) if entry.ut_holepunch_id.is_none() => {
+                        Err(HolepunchErrorCode::NoSupport)
+                    }
+                    Some(entry) => Ok(entry.tx.clone()),
+                }
+            };
+            match lookup {
+                Err(code) => {
+                    let sent = send_holepunch_msg(
+                        conn,
+                        remote_ut_holepunch_id,
+                        &HolepunchMessage::Error {
+                            addr: target_addr,
+                            code,
+                        },
+                    )
+                    .await?;
+                    log_event(
+                        event_tx,
+                        info_hash,
+                        format!(
+                            "[holepunch] rejected Rendezvous({target_addr}) from {src_addr}: {code}"
+                        ),
+                    );
+                    Ok(sent)
+                }
+                Ok(target_tx) => {
+                    let _ = target_tx.try_send(HolepunchMessage::Connect(src_addr));
+                    let sent = send_holepunch_msg(
+                        conn,
+                        remote_ut_holepunch_id,
+                        &HolepunchMessage::Connect(target_addr),
+                    )
+                    .await?;
+                    log_event(
+                        event_tx,
+                        info_hash,
+                        format!(
+                            "[holepunch] relayed Rendezvous between {src_addr} and {target_addr}"
+                        ),
+                    );
+                    Ok(sent)
+                }
+            }
+        }
+        HolepunchMessage::Connect(peer_addr) => {
+            if peer_addr.port() == 0
+                || peer_addr.ip().is_unspecified()
+                || peer_addr == src_addr
+                || (peer_addr.ip().is_loopback() && !src_addr.ip().is_loopback())
+                || lock_banned(banned).contains(&peer_addr.ip())
+            {
+                return Ok(false);
+            }
+            let triggered = {
+                let mut st = lock_state(shared);
+                let already_connected = if st.is_wanted_complete() {
+                    st.peers.contains_key(&peer_addr)
+                } else {
+                    st.outbound_peers.contains(&peer_addr)
+                };
+                if st.meta.info.private
+                    || st.is_self_endpoint(peer_addr)
+                    || already_connected
+                    || st.is_on_bad_peer_cooldown(&peer_addr)
+                    || (st.is_wanted_complete() && st.is_on_seeder_cooldown(&peer_addr))
+                {
+                    false
+                } else {
+                    st.known_peer_addrs.insert(peer_addr);
+                    let _ = st.holepunch_dial_tx.send(peer_addr);
+                    true
+                }
+            };
+            if triggered {
+                log_event(
+                    event_tx,
+                    info_hash,
+                    format!(
+                        "[holepunch] received Connect({peer_addr}) from {src_addr}; initiating uTP ST_SYN dial"
+                    ),
+                );
+            }
+            Ok(false)
+        }
+        HolepunchMessage::Error { addr, code } => {
+            if code == HolepunchErrorCode::NotConnected {
+                lock_state(shared).mark_holepunch_not_connected(src_addr, addr);
+            }
+            log_event(
+                event_tx,
+                info_hash,
+                format!("[holepunch] introducer {src_addr} returned {code} for {addr}"),
+            );
+            Ok(false)
+        }
+    }
 }
 
 async fn handle_ut_metadata_message(
@@ -5923,13 +6568,18 @@ fn handle_pex_message(
     let Ok(pex) = PexMessage::decode(payload) else {
         return;
     };
-    let mut queued = 0usize;
-    {
+    let mut queued_peers: Vec<SocketAddr> = Vec::new();
+    let introducer_supports_hp = {
         let banned_set = lock_banned(banned);
-        let st = lock_state(shared);
+        let mut st = lock_state(shared);
         let we_are_seeding = st.our_bitfield.is_complete();
+        let src_hp = !st.meta.info.private
+            && st
+                .holepunch_peers
+                .get(&src_addr)
+                .is_some_and(|e| e.ut_holepunch_id.is_some());
         for (i, v4) in pex.added.iter().enumerate() {
-            if queued >= MAX_PEX_PEERS_PER_MSG {
+            if queued_peers.len() >= MAX_PEX_PEERS_PER_MSG {
                 break;
             }
             let flags = pex.added_flags.get(i).copied().unwrap_or(0);
@@ -5944,14 +6594,22 @@ fn handle_pex_message(
                 continue;
             }
             let sock = SocketAddr::V4(*v4);
-            if sock == src_addr || banned_set.contains(&sock.ip()) || st.peers.contains_key(&sock) {
+            if sock == src_addr
+                || st.is_self_endpoint(sock)
+                || banned_set.contains(&sock.ip())
+                || st.peers.contains_key(&sock)
+            {
                 continue;
             }
+            st.known_peer_addrs.insert(sock);
+            if src_hp {
+                st.record_peer_introducer(sock, src_addr);
+            }
             let _ = st.peer_feed_tx.send(sock);
-            queued += 1;
+            queued_peers.push(sock);
         }
         for v6 in &pex.added6 {
-            if queued >= MAX_PEX_PEERS_PER_MSG {
+            if queued_peers.len() >= MAX_PEX_PEERS_PER_MSG {
                 break;
             }
             if v6.port() == 0
@@ -5961,19 +6619,43 @@ fn handle_pex_message(
                 continue;
             }
             let sock = SocketAddr::V6(*v6);
-            if sock == src_addr || banned_set.contains(&sock.ip()) || st.peers.contains_key(&sock) {
+            if sock == src_addr
+                || st.is_self_endpoint(sock)
+                || banned_set.contains(&sock.ip())
+                || st.peers.contains_key(&sock)
+            {
                 continue;
             }
+            st.known_peer_addrs.insert(sock);
+            if src_hp {
+                st.record_peer_introducer(sock, src_addr);
+            }
             let _ = st.peer_feed_tx.send(sock);
-            queued += 1;
+            queued_peers.push(sock);
         }
-    }
-    if queued > 0 {
+        src_hp
+    };
+    if !queued_peers.is_empty() {
         log_event(
             event_tx,
             info_hash,
-            format!("[pex] received {queued} peer(s) from {src_addr}"),
+            format!(
+                "[pex] received {} peer(s) from {src_addr}",
+                queued_peers.len()
+            ),
         );
+        if introducer_supports_hp {
+            for sock in queued_peers {
+                maybe_send_holepunch_rendezvous(
+                    sock,
+                    Some(src_addr),
+                    info_hash,
+                    shared,
+                    settings,
+                    event_tx,
+                );
+            }
+        }
     }
 }
 
@@ -6203,6 +6885,8 @@ async fn handle_inbound_seeding_peer(
         run_gen,
         mut cancel_rx,
         mut choke_rx,
+        session_id,
+        mut holepunch_rx,
     ) = {
         let mut st = lock_state(&shared);
         if st.is_stopped_or_paused() {
@@ -6221,6 +6905,7 @@ async fn handle_inbound_seeding_peer(
             },
         );
         let choke_rx = st.choker.register_peer(addr);
+        let (session_id, holepunch_rx) = st.register_peer_session(addr);
         (
             st.meta.num_pieces(),
             st.our_bitfield.as_bytes().to_vec(),
@@ -6230,12 +6915,21 @@ async fn handle_inbound_seeding_peer(
             st.run_generation,
             st.cancel_tx.subscribe(),
             choke_rx,
+            session_id,
+            holepunch_rx,
         )
     };
-    let inbound_log = if transport == "uTP" {
-        format!("[utp] accepted inbound peer {addr} ({client_name})")
+    let mse_suffix = if conn.is_encrypted() {
+        " [mse: RC4]"
+    } else if conn.used_mse() {
+        " [mse: plaintext]"
     } else {
-        format!("[seed] inbound peer {addr} ({client_name}) connected")
+        ""
+    };
+    let inbound_log = if transport == "uTP" {
+        format!("[utp] accepted inbound peer {addr} ({client_name}){mse_suffix}")
+    } else {
+        format!("[seed] inbound peer {addr} ({client_name}) connected{mse_suffix}")
     };
     log_event(&event_tx, info_hash, inbound_log);
     emit_state_update_for_gen(&shared, info_hash, current_status, run_gen, &internal_tx);
@@ -6246,11 +6940,13 @@ async fn handle_inbound_seeding_peer(
 
     if conn.remote_supports_extensions() {
         let pex_on = is_pex_enabled(&shared, &settings);
+        let hp_on = is_holepunch_enabled(&shared, &settings);
         let meta_size = local_metadata_size(&shared);
         let _ = conn
             .send(&PeerMessage::Extended {
                 id: EXTENDED_HANDSHAKE_ID,
-                payload: ExtendedHandshake::local_with_pex(meta_size, pex_on).encode(),
+                payload: ExtendedHandshake::local_with_extensions(meta_size, pex_on, hp_on)
+                    .encode(),
             })
             .await;
     }
@@ -6260,6 +6956,7 @@ async fn handle_inbound_seeding_peer(
     let mut last_sent = Instant::now();
     let mut remote_ut_pex_id: Option<u8> = None;
     let mut remote_ut_metadata_id: Option<u8> = None;
+    let mut remote_ut_holepunch_id: Option<u8> = None;
     let mut last_pex_sent = Instant::now();
     let mut known_pex_peers: HashSet<SocketAddrV4> = HashSet::new();
 
@@ -6287,6 +6984,14 @@ async fn handle_inbound_seeding_peer(
             have_res = have_rx.recv() => {
                 if let Ok(piece_idx) = have_res {
                     conn.send(&PeerMessage::Have(piece_idx)).await?;
+                    last_sent = Instant::now();
+                }
+                continue;
+            }
+            Some(hp_msg) = holepunch_rx.recv() => {
+                if is_holepunch_enabled(&shared, &settings)
+                    && send_holepunch_msg(&mut conn, remote_ut_holepunch_id, &hp_msg).await?
+                {
                     last_sent = Instant::now();
                 }
                 continue;
@@ -6385,6 +7090,7 @@ async fn handle_inbound_seeding_peer(
                 if let Some(ids) = handle_ext_handshake(addr, &payload, &shared) {
                     remote_ut_pex_id = ids.ut_pex;
                     remote_ut_metadata_id = ids.ut_metadata;
+                    remote_ut_holepunch_id = ids.ut_holepunch;
                 }
             }
             PeerMessage::Extended {
@@ -6405,6 +7111,26 @@ async fn handle_inbound_seeding_peer(
                     addr, info_hash, &payload, &shared, &banned, &settings, &event_tx,
                 );
             }
+            PeerMessage::Extended {
+                id: LOCAL_UT_HOLEPUNCH_ID,
+                payload,
+            } => {
+                if handle_ut_holepunch_message(
+                    &mut conn,
+                    addr,
+                    remote_ut_holepunch_id,
+                    info_hash,
+                    &payload,
+                    &shared,
+                    &banned,
+                    &settings,
+                    &event_tx,
+                )
+                .await?
+                {
+                    last_sent = Instant::now();
+                }
+            }
             other => {
                 update_peer_and_availability(addr, &mut peer_state, &other, &shared);
                 let mut st = lock_state(&shared);
@@ -6418,12 +7144,11 @@ async fn handle_inbound_seeding_peer(
 
     let status = {
         let mut st = lock_state(&shared);
-        st.peers.remove(&addr);
-        st.peer_down_speeds.remove(&addr);
-        st.peer_up_speeds.remove(&addr);
-        let seeding = st.our_bitfield.is_complete();
-        let slots = effective_upload_slots(&st, &settings);
-        st.choker.unregister_peer(addr, seeding, slots);
+        if st.unregister_peer_session(addr, session_id) {
+            let seeding = st.our_bitfield.is_complete();
+            let slots = effective_upload_slots(&st, &settings);
+            st.choker.unregister_peer(addr, seeding, slots);
+        }
         st.status
     };
     emit_state_update_for_gen(&shared, info_hash, status, run_gen, &internal_tx);
@@ -6692,11 +7417,12 @@ fn spawn_torrent_worker(
         let mut active_set: JoinSet<()> = JoinSet::new();
         let dial_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS_PER_TORRENT));
         let mut completed_announced = started_as_seeder;
-        let (mut have_rx, mut peer_feed_rx, global_conns) = {
+        let (mut have_rx, mut peer_feed_rx, mut holepunch_dial_rx, global_conns) = {
             let st = lock_state(&shared);
             (
                 st.have_tx.subscribe(),
                 st.peer_feed_tx.subscribe(),
+                st.holepunch_dial_tx.subscribe(),
                 Arc::clone(&st.global_conns),
             )
         };
@@ -6745,7 +7471,10 @@ fn spawn_torrent_worker(
                     {
                         let st = lock_state(&shared_dht);
                         for p in res.peers {
-                            if !st.peers.contains_key(&p) && !st.is_on_bad_peer_cooldown(&p) {
+                            if !st.is_self_endpoint(p)
+                                && !st.peers.contains_key(&p)
+                                && !st.is_on_bad_peer_cooldown(&p)
+                            {
                                 let _ = st.peer_feed_tx.send(p);
                                 fed += 1;
                             }
@@ -6812,7 +7541,8 @@ fn spawn_torrent_worker(
                 };
                 let skip_peer = {
                     let st = lock_state(&shared);
-                    st.is_on_bad_peer_cooldown(&addr)
+                    st.is_self_endpoint(addr)
+                        || st.is_on_bad_peer_cooldown(&addr)
                         || (is_complete && st.is_on_seeder_cooldown(&addr))
                 };
                 if lock_banned(&banned).contains(&addr.ip()) || skip_peer {
@@ -6840,6 +7570,7 @@ fn spawn_torrent_worker(
                         info_hash,
                         peer_id,
                         run_gen,
+                        false,
                         cancel_peer,
                         dial_sem_peer,
                         shared_peer,
@@ -6863,8 +7594,10 @@ fn spawn_torrent_worker(
             }
 
             let dht_active = lock_dht(&dht).is_some() && is_dht_enabled_for_torrent(&shared);
+            let has_inbound_peers = !lock_state(&shared).peers.is_empty();
             if !is_complete
                 && !dht_active
+                && !has_inbound_peers
                 && tracker_set.is_empty()
                 && active_set.is_empty()
                 && peer_pool.is_empty()
@@ -6916,7 +7649,10 @@ fn spawn_torrent_worker(
                                 {
                                     let st = lock_state(&shared);
                                     for p in resp.peers {
-                                        if !st.is_on_seeder_cooldown(&p) && seen_peers.insert(p) {
+                                        if !st.is_self_endpoint(p)
+                                            && !st.is_on_seeder_cooldown(&p)
+                                            && seen_peers.insert(p)
+                                        {
                                             peer_pool.push_back(p);
                                             queued += 1;
                                         }
@@ -6983,10 +7719,59 @@ fn spawn_torrent_worker(
                 Ok(p) = peer_feed_rx.recv() => {
                     let skip = {
                         let st = lock_state(&shared);
-                        st.peers.contains_key(&p) || st.is_on_seeder_cooldown(&p)
+                        st.is_self_endpoint(p)
+                            || st.peers.contains_key(&p)
+                            || st.is_on_seeder_cooldown(&p)
                     };
                     if !skip && !peer_pool.contains(&p) {
                         peer_pool.push_back(p);
+                    }
+                }
+                Ok(hp_addr) = holepunch_dial_rx.recv() => {
+                    let can_dial = is_holepunch_enabled(&shared, &settings) && {
+                        let st = lock_state(&shared);
+                        let already_connected = if is_complete {
+                            st.peers.contains_key(&hp_addr)
+                        } else {
+                            st.outbound_peers.contains(&hp_addr)
+                        };
+                        !st.is_self_endpoint(hp_addr)
+                            && !already_connected
+                            && !st.is_on_bad_peer_cooldown(&hp_addr)
+                            && !(is_complete && st.is_on_seeder_cooldown(&hp_addr))
+                            && !lock_banned(&banned).contains(&hp_addr.ip())
+                    };
+                    if can_dial {
+                        let max_global = lock_settings(&settings).max_global_connections;
+                        if let Some(conn_guard) =
+                            GlobalConnGuard::try_acquire(&global_conns, max_global)
+                        {
+                            let shared_peer = Arc::clone(&shared);
+                            let banned_peer = Arc::clone(&banned);
+                            let settings_peer = Arc::clone(&settings);
+                            let internal_peer = internal_tx.clone();
+                            let event_peer = event_tx.clone();
+                            let cancel_peer = cancel_rx.clone();
+                            let dial_sem_peer = Arc::clone(&dial_sem);
+                            active_set.spawn(async move {
+                                let _conn_guard = conn_guard;
+                                let _ = run_peer_session(
+                                    hp_addr,
+                                    info_hash,
+                                    peer_id,
+                                    run_gen,
+                                    true,
+                                    cancel_peer,
+                                    dial_sem_peer,
+                                    shared_peer,
+                                    banned_peer,
+                                    settings_peer,
+                                    internal_peer,
+                                    event_peer,
+                                )
+                                .await;
+                            });
+                        }
                     }
                 }
                 Ok(_) = have_rx.recv(), if !completed_announced => {}
@@ -7035,7 +7820,10 @@ fn spawn_torrent_worker(
                             let should_announce = {
                                 let mut st = lock_state(&shared_dht);
                                 for p in res.peers {
-                                    if !st.peers.contains_key(&p) && !st.is_on_seeder_cooldown(&p) {
+                                    if !st.is_self_endpoint(p)
+                                        && !st.peers.contains_key(&p)
+                                        && !st.is_on_seeder_cooldown(&p)
+                                    {
                                         let _ = st.peer_feed_tx.send(p);
                                         fed += 1;
                                     }
@@ -7133,7 +7921,10 @@ fn spawn_torrent_worker(
                             {
                                 let st = lock_state(&shared_dht);
                                 for p in res.peers {
-                                    if !st.peers.contains_key(&p) && !st.is_on_bad_peer_cooldown(&p) {
+                                    if !st.is_self_endpoint(p)
+                                        && !st.peers.contains_key(&p)
+                                        && !st.is_on_bad_peer_cooldown(&p)
+                                    {
                                         let _ = st.peer_feed_tx.send(p);
                                         fed += 1;
                                     }
@@ -7211,7 +8002,8 @@ fn spawn_torrent_worker(
                                 {
                                     let st = lock_state(&shared_dht);
                                     for p in res.peers {
-                                        if !st.peers.contains_key(&p)
+                                        if !st.is_self_endpoint(p)
+                                            && !st.peers.contains_key(&p)
                                             && !st.is_on_bad_peer_cooldown(&p)
                                         {
                                             let _ = st.peer_feed_tx.send(p);
@@ -7369,7 +8161,9 @@ fn spawn_single_tracker_announce(
                     }
                     let mut fed = 0usize;
                     for peer_addr in &resp.peers {
-                        if !st.peers.contains_key(peer_addr) && !st.is_on_seeder_cooldown(peer_addr)
+                        if !st.is_self_endpoint(*peer_addr)
+                            && !st.peers.contains_key(peer_addr)
+                            && !st.is_on_seeder_cooldown(peer_addr)
                         {
                             let _ = st.peer_feed_tx.send(*peer_addr);
                             fed += 1;
@@ -7591,45 +8385,198 @@ async fn announce_event_to_trackers(
     aggregated
 }
 
+fn is_dial_timeout_err(err: &PeerConnError) -> bool {
+    matches!(err, PeerConnError::Timeout)
+        || matches!(err, PeerConnError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+struct DialOutcome {
+    result: Result<PeerConnection, PeerConnError>,
+    utp_timed_out: bool,
+    fell_back_plaintext: bool,
+}
+
+async fn dial_tcp_with_encryption(
+    addr: SocketAddr,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    encryption_mode: EncryptionMode,
+) -> (Result<PeerConnection, PeerConnError>, bool) {
+    match encryption_mode {
+        EncryptionMode::Disabled => (
+            PeerConnection::connect(addr, info_hash, peer_id).await,
+            false,
+        ),
+        EncryptionMode::Forced => (
+            PeerConnection::connect_encrypted(addr, info_hash, peer_id, EncryptionMode::Forced)
+                .await,
+            false,
+        ),
+        EncryptionMode::Enabled => {
+            match PeerConnection::connect_encrypted(
+                addr,
+                info_hash,
+                peer_id,
+                EncryptionMode::Enabled,
+            )
+            .await
+            {
+                Ok(conn) => (Ok(conn), false),
+                Err(PeerConnError::Mse(_)) => (
+                    PeerConnection::connect(addr, info_hash, peer_id).await,
+                    true,
+                ),
+                Err(err) => (Err(err), false),
+            }
+        }
+    }
+}
+
+async fn dial_utp_with_encryption(
+    mux: &UtpMux,
+    addr: SocketAddr,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    encryption_mode: EncryptionMode,
+) -> (Result<PeerConnection, PeerConnError>, bool) {
+    match encryption_mode {
+        EncryptionMode::Disabled => (
+            PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT).await,
+            false,
+        ),
+        EncryptionMode::Forced => (
+            PeerConnection::connect_utp_encrypted(
+                mux,
+                addr,
+                info_hash,
+                peer_id,
+                UTP_CONNECT_TIMEOUT,
+                EncryptionMode::Forced,
+            )
+            .await,
+            false,
+        ),
+        EncryptionMode::Enabled => {
+            match PeerConnection::connect_utp_encrypted(
+                mux,
+                addr,
+                info_hash,
+                peer_id,
+                UTP_CONNECT_TIMEOUT,
+                EncryptionMode::Enabled,
+            )
+            .await
+            {
+                Ok(conn) => (Ok(conn), false),
+                Err(PeerConnError::Mse(_)) => (
+                    PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT)
+                        .await,
+                    true,
+                ),
+                Err(err) => (Err(err), false),
+            }
+        }
+    }
+}
+
 async fn dial_peer_with_mode(
     addr: SocketAddr,
     info_hash: InfoHash,
     peer_id: PeerId,
     transport_mode: TransportMode,
+    encryption_mode: EncryptionMode,
     utp_mux: Option<&UtpMux>,
-) -> Result<PeerConnection, PeerConnError> {
+) -> DialOutcome {
     match transport_mode {
         TransportMode::PreferUtp => {
+            let mut utp_timed_out = false;
             if let Some(mux) = utp_mux {
-                if let Ok(conn) =
-                    PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT)
-                        .await
-                {
-                    return Ok(conn);
+                let (res, fell_back) =
+                    dial_utp_with_encryption(mux, addr, info_hash, peer_id, encryption_mode).await;
+                match res {
+                    Ok(conn) => {
+                        return DialOutcome {
+                            result: Ok(conn),
+                            utp_timed_out: false,
+                            fell_back_plaintext: fell_back,
+                        };
+                    }
+                    Err(err) => {
+                        utp_timed_out = is_dial_timeout_err(&err);
+                    }
                 }
             }
-            PeerConnection::connect(addr, info_hash, peer_id).await
+            let (result, fell_back_plaintext) =
+                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode).await;
+            DialOutcome {
+                result,
+                utp_timed_out,
+                fell_back_plaintext,
+            }
         }
-        TransportMode::PreferTcp => match PeerConnection::connect(addr, info_hash, peer_id).await {
-            Ok(conn) => Ok(conn),
-            Err(tcp_err) => {
-                if let Some(mux) = utp_mux {
-                    PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT)
-                        .await
-                } else {
-                    Err(tcp_err)
+        TransportMode::PreferTcp => {
+            let (tcp_res, tcp_fell_back) =
+                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode).await;
+            match tcp_res {
+                Ok(conn) => DialOutcome {
+                    result: Ok(conn),
+                    utp_timed_out: false,
+                    fell_back_plaintext: tcp_fell_back,
+                },
+                Err(tcp_err) => {
+                    if let Some(mux) = utp_mux {
+                        let (res, utp_fell_back) = dial_utp_with_encryption(
+                            mux,
+                            addr,
+                            info_hash,
+                            peer_id,
+                            encryption_mode,
+                        )
+                        .await;
+                        let timed_out = res.as_ref().err().is_some_and(is_dial_timeout_err);
+                        DialOutcome {
+                            result: res,
+                            utp_timed_out: timed_out,
+                            fell_back_plaintext: utp_fell_back,
+                        }
+                    } else {
+                        DialOutcome {
+                            result: Err(tcp_err),
+                            utp_timed_out: false,
+                            fell_back_plaintext: tcp_fell_back,
+                        }
+                    }
                 }
             }
-        },
-        TransportMode::TcpOnly => PeerConnection::connect(addr, info_hash, peer_id).await,
+        }
+        TransportMode::TcpOnly => {
+            let (result, fell_back_plaintext) =
+                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode).await;
+            DialOutcome {
+                result,
+                utp_timed_out: false,
+                fell_back_plaintext,
+            }
+        }
         TransportMode::UtpOnly => {
             let Some(mux) = utp_mux else {
-                return Err(PeerConnError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "uTP multiplexer is unavailable",
-                )));
+                return DialOutcome {
+                    result: Err(PeerConnError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "uTP multiplexer is unavailable",
+                    ))),
+                    utp_timed_out: false,
+                    fell_back_plaintext: false,
+                };
             };
-            PeerConnection::connect_utp(mux, addr, info_hash, peer_id, UTP_CONNECT_TIMEOUT).await
+            let (result, fell_back_plaintext) =
+                dial_utp_with_encryption(mux, addr, info_hash, peer_id, encryption_mode).await;
+            let utp_timed_out = result.as_ref().err().is_some_and(is_dial_timeout_err);
+            DialOutcome {
+                result,
+                utp_timed_out,
+                fell_back_plaintext,
+            }
         }
     }
 }
@@ -7640,6 +8587,7 @@ async fn run_peer_session(
     info_hash: InfoHash,
     peer_id: PeerId,
     run_gen: u64,
+    force_utp: bool,
     mut cancel_rx: watch::Receiver<bool>,
     dial_sem: Arc<Semaphore>,
     shared: Arc<Mutex<SharedDownloadState>>,
@@ -7648,12 +8596,26 @@ async fn run_peer_session(
     internal_tx: mpsc::Sender<InternalUpdate>,
     event_tx: broadcast::Sender<EngineEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if *cancel_rx.borrow() || lock_banned(&banned).contains(&addr.ip()) {
+    if *cancel_rx.borrow()
+        || lock_banned(&banned).contains(&addr.ip())
+        || lock_state(&shared).is_self_endpoint(addr)
+    {
         return Ok(());
     }
-    let transport_mode = lock_settings(&settings).transport_mode;
+    let (configured_mode, enable_utp, encryption_mode) = {
+        let s = lock_settings(&settings);
+        (s.transport_mode, s.enable_utp, s.encryption_mode)
+    };
+    let transport_mode = if force_utp {
+        if configured_mode == TransportMode::TcpOnly || !enable_utp {
+            return Ok(());
+        }
+        TransportMode::UtpOnly
+    } else {
+        configured_mode
+    };
     let utp_mux = lock_state(&shared).utp_mux.clone();
-    let mut conn = {
+    let (mut conn, fell_back_plaintext) = {
         let _dial_permit = tokio::select! {
             _ = cancel_rx.changed() => return Ok(()),
             res = dial_sem.acquire_owned() => match res {
@@ -7661,9 +8623,39 @@ async fn run_peer_session(
                 Err(_) => return Ok(()),
             },
         };
-        tokio::select! {
+        let outcome = tokio::select! {
             _ = cancel_rx.changed() => return Ok(()),
-            res = dial_peer_with_mode(addr, info_hash, peer_id, transport_mode, utp_mux.as_ref()) => res?,
+            res = dial_peer_with_mode(
+                addr,
+                info_hash,
+                peer_id,
+                transport_mode,
+                encryption_mode,
+                utp_mux.as_ref(),
+            ) => res,
+        };
+        match outcome.result {
+            Ok(c) => (c, outcome.fell_back_plaintext),
+            Err(err) => {
+                if encryption_mode == EncryptionMode::Forced
+                    && matches!(
+                        err,
+                        PeerConnError::Mse(_) | PeerConnError::EncryptionRequired
+                    )
+                {
+                    log_event(
+                        &event_tx,
+                        info_hash,
+                        format!("[mse] encrypted handshake failed for {addr}: {err}"),
+                    );
+                }
+                if outcome.utp_timed_out && !force_utp {
+                    maybe_send_holepunch_rendezvous(
+                        addr, None, info_hash, &shared, &settings, &event_tx,
+                    );
+                }
+                return Err(err.into());
+            }
         }
     };
     conn.attach_wire_counters(lock_state(&shared).traffic.wire());
@@ -7671,19 +8663,45 @@ async fn run_peer_session(
         return Ok(());
     }
     if conn.remote_peer_id() == &peer_id {
-        lock_state(&shared).mark_seeder_cooldown(addr);
+        let mut st = lock_state(&shared);
+        st.record_observed_external_ip(addr.ip());
+        st.mark_seeder_cooldown(addr);
         return Ok(());
     }
     let transport = conn.transport_kind().to_owned();
     let client_name = decode_peer_id(conn.remote_peer_id());
     let country = lookup_country(addr.ip()).to_owned();
-    let connect_log = if transport == "uTP" {
-        format!("[utp] connected to {addr} ({country} / {client_name})")
+    if fell_back_plaintext {
+        log_event(
+            &event_tx,
+            info_hash,
+            format!("[mse] fell back to plaintext for {addr} ({transport})"),
+        );
+    }
+    let mse_suffix = if conn.is_encrypted() {
+        " [mse: RC4]"
+    } else if conn.used_mse() {
+        " [mse: plaintext]"
     } else {
-        format!("[peer] connected to {addr} ({country} / {client_name})")
+        ""
+    };
+    let connect_log = if transport == "uTP" {
+        format!("[utp] connected to {addr} ({country} / {client_name}){mse_suffix}")
+    } else {
+        format!("[peer] connected to {addr} ({country} / {client_name}){mse_suffix}")
     };
     log_event(&event_tx, info_hash, connect_log);
-    let (num_pieces, our_bf_bytes, has_any, mut have_rx, mut priority_rx, cur_status, mut choke_rx) = {
+    let (
+        num_pieces,
+        our_bf_bytes,
+        has_any,
+        mut have_rx,
+        mut priority_rx,
+        cur_status,
+        mut choke_rx,
+        session_id,
+        mut holepunch_rx,
+    ) = {
         let mut st = lock_state(&shared);
         if st.run_generation != run_gen || st.is_stopped_or_paused() {
             return Ok(());
@@ -7701,6 +8719,8 @@ async fn run_peer_session(
             },
         );
         let choke_rx = st.choker.register_peer(addr);
+        let (session_id, holepunch_rx) = st.register_peer_session(addr);
+        st.outbound_peers.insert(addr);
         (
             st.meta.num_pieces(),
             st.our_bitfield.as_bytes().to_vec(),
@@ -7709,6 +8729,8 @@ async fn run_peer_session(
             st.priority_tx.subscribe(),
             st.status,
             choke_rx,
+            session_id,
+            holepunch_rx,
         )
     };
     emit_state_update_for_gen(&shared, info_hash, cur_status, run_gen, &internal_tx);
@@ -7718,14 +8740,16 @@ async fn run_peer_session(
         conn.send(&PeerMessage::Bitfield(our_bf_bytes)).await?;
     }
 
-    // Send BEP 10 extended handshake so remote peers also share their `v` client string, `ut_metadata`, & `ut_pex`.
+    // Send BEP 10 extended handshake so remote peers also share their `v` client string, `ut_metadata`, `ut_pex`, & `ut_holepunch`.
     if conn.remote_supports_extensions() {
         let pex_on = is_pex_enabled(&shared, &settings);
+        let hp_on = is_holepunch_enabled(&shared, &settings);
         let meta_size = local_metadata_size(&shared);
         let _ = conn
             .send(&PeerMessage::Extended {
                 id: EXTENDED_HANDSHAKE_ID,
-                payload: ExtendedHandshake::local_with_pex(meta_size, pex_on).encode(),
+                payload: ExtendedHandshake::local_with_extensions(meta_size, pex_on, hp_on)
+                    .encode(),
             })
             .await;
     }
@@ -7738,6 +8762,7 @@ async fn run_peer_session(
     let mut last_sent = Instant::now();
     let mut remote_ut_pex_id: Option<u8> = None;
     let mut remote_ut_metadata_id: Option<u8> = None;
+    let mut remote_ut_holepunch_id: Option<u8> = None;
     let mut last_pex_sent = Instant::now();
     let mut known_pex_peers: HashSet<SocketAddrV4> = HashSet::new();
     let mut peer_up_speed = SpeedWindow::new(SPEED_WINDOW_MS);
@@ -7795,6 +8820,14 @@ async fn run_peer_session(
                 have_res = have_rx.recv() => {
                     if let Ok(done_piece) = have_res {
                         conn.send(&PeerMessage::Have(done_piece)).await?;
+                        last_sent = Instant::now();
+                    }
+                    continue;
+                }
+                Some(hp_msg) = holepunch_rx.recv() => {
+                    if is_holepunch_enabled(&shared, &settings)
+                        && send_holepunch_msg(&mut conn, remote_ut_holepunch_id, &hp_msg).await?
+                    {
                         last_sent = Instant::now();
                     }
                     continue;
@@ -7909,6 +8942,7 @@ async fn run_peer_session(
                     if let Some(ids) = handle_ext_handshake(addr, &payload, &shared) {
                         remote_ut_pex_id = ids.ut_pex;
                         remote_ut_metadata_id = ids.ut_metadata;
+                        remote_ut_holepunch_id = ids.ut_holepunch;
                     }
                 }
                 PeerMessage::Extended {
@@ -7933,6 +8967,26 @@ async fn run_peer_session(
                     handle_pex_message(
                         addr, info_hash, &payload, &shared, &banned, &settings, &event_tx,
                     );
+                }
+                PeerMessage::Extended {
+                    id: LOCAL_UT_HOLEPUNCH_ID,
+                    payload,
+                } => {
+                    if handle_ut_holepunch_message(
+                        &mut conn,
+                        addr,
+                        remote_ut_holepunch_id,
+                        info_hash,
+                        &payload,
+                        &shared,
+                        &banned,
+                        &settings,
+                        &event_tx,
+                    )
+                    .await?
+                    {
+                        last_sent = Instant::now();
+                    }
                 }
                 other => {
                     if let PeerMessage::Piece { ref block, .. } = other {
@@ -8220,6 +9274,19 @@ async fn run_peer_session(
                             if sync_choke_state(&mut conn, &mut peer_state, &mut choke_rx).await.is_err() {
                                 conn_broken = true;
                                 break;
+                            }
+                            continue;
+                        }
+                        Some(hp_msg) = holepunch_rx.recv() => {
+                            if is_holepunch_enabled(&shared, &settings) {
+                                match send_holepunch_msg(&mut conn, remote_ut_holepunch_id, &hp_msg).await {
+                                    Ok(true) => last_sent = Instant::now(),
+                                    Ok(false) => {}
+                                    Err(_) => {
+                                        conn_broken = true;
+                                        break;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -8558,6 +9625,7 @@ async fn run_peer_session(
                             if let Some(ids) = handle_ext_handshake(addr, &payload, &shared) {
                                 remote_ut_pex_id = ids.ut_pex;
                                 remote_ut_metadata_id = ids.ut_metadata;
+                                remote_ut_holepunch_id = ids.ut_holepunch;
                             }
                         }
                         Ok(Ok(PeerMessage::Extended {
@@ -8584,6 +9652,31 @@ async fn run_peer_session(
                             handle_pex_message(
                                 addr, info_hash, &payload, &shared, &banned, &settings, &event_tx,
                             );
+                        }
+                        Ok(Ok(PeerMessage::Extended {
+                            id: LOCAL_UT_HOLEPUNCH_ID,
+                            payload,
+                        })) => {
+                            match handle_ut_holepunch_message(
+                                &mut conn,
+                                addr,
+                                remote_ut_holepunch_id,
+                                info_hash,
+                                &payload,
+                                &shared,
+                                &banned,
+                                &settings,
+                                &event_tx,
+                            )
+                            .await
+                            {
+                                Ok(true) => last_sent = Instant::now(),
+                                Ok(false) => {}
+                                Err(_) => {
+                                    conn_broken = true;
+                                    break;
+                                }
+                            }
                         }
                         Ok(Ok(other)) => {
                             if let PeerMessage::Piece { ref block, .. } = other {
@@ -8665,6 +9758,14 @@ async fn run_peer_session(
                 }
                 continue;
             }
+            Some(hp_msg) = holepunch_rx.recv() => {
+                if is_holepunch_enabled(&shared, &settings)
+                    && send_holepunch_msg(&mut conn, remote_ut_holepunch_id, &hp_msg).await?
+                {
+                    last_sent = Instant::now();
+                }
+                continue;
+            }
             recv_res = timeout(IDLE_POLL_TIMEOUT, conn.recv()) => {
                 match recv_res {
                     Ok(Ok(m)) => m,
@@ -8737,6 +9838,7 @@ async fn run_peer_session(
                 if let Some(ids) = handle_ext_handshake(addr, &payload, &shared) {
                     remote_ut_pex_id = ids.ut_pex;
                     remote_ut_metadata_id = ids.ut_metadata;
+                    remote_ut_holepunch_id = ids.ut_holepunch;
                 }
             }
             PeerMessage::Extended {
@@ -8754,6 +9856,26 @@ async fn run_peer_session(
                 handle_pex_message(
                     addr, info_hash, &payload, &shared, &banned, &settings, &event_tx,
                 );
+            }
+            PeerMessage::Extended {
+                id: LOCAL_UT_HOLEPUNCH_ID,
+                payload,
+            } => {
+                if handle_ut_holepunch_message(
+                    &mut conn,
+                    addr,
+                    remote_ut_holepunch_id,
+                    info_hash,
+                    &payload,
+                    &shared,
+                    &banned,
+                    &settings,
+                    &event_tx,
+                )
+                .await?
+                {
+                    last_sent = Instant::now();
+                }
             }
             other => {
                 if let PeerMessage::Piece { ref block, .. } = other {
@@ -8794,12 +9916,12 @@ async fn run_peer_session(
 
     let status_opt = {
         let mut st = lock_state(&shared);
-        st.peers.remove(&addr);
-        st.peer_down_speeds.remove(&addr);
-        st.peer_up_speeds.remove(&addr);
-        let seeding = st.our_bitfield.is_complete();
-        let slots = effective_upload_slots(&st, &settings);
-        st.choker.unregister_peer(addr, seeding, slots);
+        st.outbound_peers.remove(&addr);
+        if st.unregister_peer_session(addr, session_id) {
+            let seeding = st.our_bitfield.is_complete();
+            let slots = effective_upload_slots(&st, &settings);
+            st.choker.unregister_peer(addr, seeding, slots);
+        }
         if st.run_generation != run_gen || st.is_stopped_or_paused() {
             None
         } else if st.is_wanted_complete() {
@@ -8848,6 +9970,10 @@ fn lock_bad_peer_cooldowns(
     cooldowns
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_external_ips(ips: &SharedExternalIps) -> std::sync::MutexGuard<'_, HashSet<IpAddr>> {
+    ips.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn now_unix_secs() -> u64 {
@@ -10826,6 +11952,8 @@ mod tests {
             traffic: Arc::new(EngineTraffic::new()),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port: 0,
         };
         let shared = build_shared_state(
             meta,
@@ -11106,6 +12234,8 @@ mod tests {
             traffic: Arc::new(EngineTraffic::new()),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port: 0,
         };
         build_shared_state(
             meta,
@@ -12612,6 +13742,8 @@ mod tests {
             traffic: Arc::new(EngineTraffic::new()),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port: 0,
         };
 
         let public_shared = build_shared_state(
@@ -13357,6 +14489,8 @@ mod tests {
             traffic: Arc::clone(&traffic),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port: 0,
         };
         let shared = build_shared_state(
             meta,
@@ -13487,6 +14621,8 @@ mod tests {
             traffic: Arc::clone(&traffic),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port: 0,
         };
         let shared = build_shared_state(
             meta,
@@ -13683,6 +14819,8 @@ mod tests {
             traffic: Arc::new(EngineTraffic::new()),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port: 0,
         };
         let shared = build_shared_state(
             meta.clone(),
@@ -13760,5 +14898,415 @@ mod tests {
         assert!(should_apply_global_limit(&shared, &settings, lsd_peer));
         assert!(should_apply_global_limit(&shared, &settings, loopback_peer));
         assert!(effective_pipeline_depth(&shared, &settings, lsd_peer) < PIPELINE_DEPTH);
+    }
+
+    async fn test_holepunch_state(
+        listen_port: u16,
+    ) -> (
+        Arc<Mutex<SharedDownloadState>>,
+        SharedSettings,
+        BannedIps,
+        broadcast::Sender<EngineEvent>,
+        InfoHash,
+        u16,
+    ) {
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(65_536));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"hp_tighten.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(65_536));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x22; 20]));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (utp_mux, _accept_rx) = UtpMux::from_socket(Arc::new(udp), None, None).unwrap();
+        let utp_port = utp_mux.local_addr().port();
+
+        let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let (local_limit_tx, _) = watch::channel(false);
+        let res = EngineResources {
+            global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(4)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
+            bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            down_limiter: TokenBucketLimiter::new(0),
+            up_limiter: TokenBucketLimiter::new(0),
+            local_limit_tx: Arc::new(local_limit_tx),
+            traffic: Arc::new(EngineTraffic::new()),
+            lsd_announce_tx: lsd_tx,
+            utp_mux: Some(utp_mux),
+            observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
+            listen_port,
+        };
+        let shared = build_shared_state(
+            meta,
+            Path::new("/tmp"),
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            true,
+            res,
+        );
+        let settings: SharedSettings = Arc::new(Mutex::new(EngineSettings {
+            enable_utp: true,
+            enable_pex: true,
+            transport_mode: TransportMode::PreferUtp,
+            ..EngineSettings::default()
+        }));
+        let banned: BannedIps = Arc::new(Mutex::new(HashSet::new()));
+        let (event_tx, _event_rx) = broadcast::channel(64);
+        (shared, settings, banned, event_tx, info_hash, utp_port)
+    }
+
+    #[tokio::test]
+    async fn self_yourip_and_peer_id_endpoint_filtered_from_dialing_and_holepunch() {
+        let listen_port = 51413;
+        let (shared, settings, banned, event_tx, info_hash, utp_port) =
+            test_holepunch_state(listen_port).await;
+
+        let intro_addr: SocketAddr = "198.51.100.10:51413".parse().unwrap();
+        let (_sid, mut intro_rx) = {
+            let mut st = lock_state(&shared);
+            let pair = st.register_peer_session(intro_addr);
+            st.set_peer_holepunch_id(intro_addr, Some(LOCAL_UT_HOLEPUNCH_ID));
+            pair
+        };
+
+        let self_v4_ip: IpAddr = "203.0.113.77".parse().unwrap();
+        let self_v6_ip: IpAddr = "2001:db8::77".parse().unwrap();
+        let self_v4 = SocketAddr::new(self_v4_ip, listen_port);
+        let self_v4_utp = SocketAddr::new(self_v4_ip, utp_port);
+        let self_v6 = SocketAddr::new(self_v6_ip, listen_port);
+        let same_ip_other_port = SocketAddr::new(self_v4_ip, 60_000);
+        let other_ip_same_port: SocketAddr = "198.51.100.20:51413".parse().unwrap();
+
+        // Simulate a peer returning BEP 10 `yourip` (IPv4, then IPv6).
+        let hs_v4 = ExtendedHandshake {
+            ut_pex: Some(LOCAL_UT_PEX_ID),
+            ut_holepunch: Some(LOCAL_UT_HOLEPUNCH_ID),
+            yourip: Some(self_v4_ip),
+            ..ExtendedHandshake::default()
+        };
+        assert!(handle_ext_handshake(intro_addr, &hs_v4.encode(), &shared).is_some());
+        let hs_v6 = ExtendedHandshake {
+            ut_pex: Some(LOCAL_UT_PEX_ID),
+            ut_holepunch: Some(LOCAL_UT_HOLEPUNCH_ID),
+            yourip: Some(self_v6_ip),
+            ..ExtendedHandshake::default()
+        };
+        assert!(handle_ext_handshake(intro_addr, &hs_v6.encode(), &shared).is_some());
+
+        {
+            let st = lock_state(&shared);
+            assert!(st.is_self_endpoint(self_v4));
+            assert!(st.is_self_endpoint(self_v4_utp));
+            assert!(st.is_self_endpoint(self_v6));
+            // Same IP on a different port (e.g. peer behind same NAT) or different IP on same port
+            // must NOT be filtered out.
+            assert!(!st.is_self_endpoint(same_ip_other_port));
+            assert!(!st.is_self_endpoint(other_ip_same_port));
+        }
+
+        // PEX advertising self + a valid remote peer drops self and only feeds/rendezvous the remote peer.
+        let mut feed_rx = lock_state(&shared).peer_feed_tx.subscribe();
+        let pex = PexMessage {
+            added: vec![
+                "203.0.113.77:51413".parse().unwrap(),
+                "198.51.100.20:51413".parse().unwrap(),
+            ],
+            added_flags: vec![0, 0],
+            added6: vec!["[2001:db8::77]:51413".parse().unwrap()],
+            dropped: vec![],
+        };
+        handle_pex_message(
+            intro_addr,
+            info_hash,
+            &pex.encode(),
+            &shared,
+            &banned,
+            &settings,
+            &event_tx,
+        );
+        assert_eq!(feed_rx.try_recv().ok(), Some(other_ip_same_port));
+        assert!(feed_rx.try_recv().is_err());
+        assert_eq!(
+            intro_rx.try_recv().ok(),
+            Some(HolepunchMessage::Rendezvous(other_ip_same_port))
+        );
+        assert!(intro_rx.try_recv().is_err());
+
+        // Even if `peer_introducers` already recorded self before `yourip` arrived,
+        // `maybe_send_holepunch_rendezvous` refuses to hole-punch self.
+        lock_state(&shared).record_peer_introducer(self_v4, intro_addr);
+        assert!(!maybe_send_holepunch_rendezvous(
+            self_v4,
+            Some(intro_addr),
+            info_hash,
+            &shared,
+            &settings,
+            &event_tx,
+        ));
+        assert!(intro_rx.try_recv().is_err());
+
+        // Outbound dialing (`run_peer_session`) immediately skips self without connecting.
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let dial_sem = Arc::new(Semaphore::new(4));
+        let (internal_tx, _internal_rx) = mpsc::channel(8);
+        let our_peer_id: PeerId = *b"-PC0001-SELFCHECK123";
+        let dial_res = tokio::time::timeout(
+            Duration::from_millis(200),
+            run_peer_session(
+                self_v4,
+                info_hash,
+                our_peer_id,
+                1,
+                false,
+                cancel_rx.clone(),
+                Arc::clone(&dial_sem),
+                Arc::clone(&shared),
+                Arc::clone(&banned),
+                Arc::clone(&settings),
+                internal_tx.clone(),
+                event_tx.clone(),
+            ),
+        )
+        .await;
+        assert!(dial_res.is_ok());
+        assert!(dial_res.unwrap().is_ok());
+
+        // Matching our own `peer_id` on a live handshake records the remote IP as an observed self IP.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let self_tcp_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _peer_addr) = listener.accept().await.unwrap();
+            let _ = PeerConnection::accept(stream, info_hash, our_peer_id).await;
+        });
+        lock_settings(&settings).transport_mode = TransportMode::TcpOnly;
+        let _ = run_peer_session(
+            self_tcp_addr,
+            info_hash,
+            our_peer_id,
+            1,
+            false,
+            cancel_rx,
+            dial_sem,
+            Arc::clone(&shared),
+            Arc::clone(&banned),
+            Arc::clone(&settings),
+            internal_tx,
+            event_tx,
+        )
+        .await;
+        let _ = server_task.await;
+        assert!(
+            lock_state(&shared).is_self_endpoint(SocketAddr::new(self_tcp_addr.ip(), listen_port))
+        );
+    }
+
+    #[tokio::test]
+    async fn holepunch_rendezvous_targets_only_pex_introducers_respects_not_connected_cooldown_and_caps_burst(
+    ) {
+        let (shared, settings, banned, event_tx, info_hash, _utp_port) =
+            test_holepunch_state(51413).await;
+
+        let intro_a: SocketAddr = "198.51.100.1:51413".parse().unwrap();
+        let intro_b: SocketAddr = "198.51.100.2:51413".parse().unwrap();
+        let non_hp: SocketAddr = "198.51.100.3:51413".parse().unwrap();
+
+        let (mut rx_a, mut rx_b, mut rx_non_hp) = {
+            let mut st = lock_state(&shared);
+            let (_, rx_a) = st.register_peer_session(intro_a);
+            st.set_peer_holepunch_id(intro_a, Some(LOCAL_UT_HOLEPUNCH_ID));
+            let (_, rx_b) = st.register_peer_session(intro_b);
+            st.set_peer_holepunch_id(intro_b, Some(LOCAL_UT_HOLEPUNCH_ID));
+            let (_, rx_non_hp) = st.register_peer_session(non_hp);
+            st.set_peer_holepunch_id(non_hp, None);
+            (rx_a, rx_b, rx_non_hp)
+        };
+
+        // 1. DHT/tracker target (never introduced via PEX) must NOT broadcast Rendezvous to
+        //    arbitrary connected `ut_holepunch` peers.
+        let dht_target: SocketAddr = "203.0.113.50:51413".parse().unwrap();
+        assert!(!maybe_send_holepunch_rendezvous(
+            dht_target, None, info_hash, &shared, &settings, &event_tx,
+        ));
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+
+        // 2. Peer advertised via PEX by a non-`ut_holepunch` peer must NOT trigger Rendezvous
+        //    to unrelated `ut_holepunch` peers.
+        let non_hp_target_v4: SocketAddrV4 = "203.0.113.51:51413".parse().unwrap();
+        let non_hp_target = SocketAddr::V4(non_hp_target_v4);
+        let non_hp_pex = PexMessage {
+            added: vec![non_hp_target_v4],
+            added_flags: vec![0],
+            added6: vec![],
+            dropped: vec![],
+        };
+        handle_pex_message(
+            non_hp,
+            info_hash,
+            &non_hp_pex.encode(),
+            &shared,
+            &banned,
+            &settings,
+            &event_tx,
+        );
+        assert!(!maybe_send_holepunch_rendezvous(
+            non_hp_target,
+            None,
+            info_hash,
+            &shared,
+            &settings,
+            &event_tx,
+        ));
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+        assert!(rx_non_hp.try_recv().is_err());
+
+        // 3. PEX from `intro_a` targets ONLY `intro_a`, not `intro_b`.
+        let pex_target_v4: SocketAddrV4 = "203.0.113.60:51413".parse().unwrap();
+        let pex_target = SocketAddr::V4(pex_target_v4);
+        let pex_msg = PexMessage {
+            added: vec![pex_target_v4],
+            added_flags: vec![0],
+            added6: vec![],
+            dropped: vec![],
+        };
+        handle_pex_message(
+            intro_a,
+            info_hash,
+            &pex_msg.encode(),
+            &shared,
+            &banned,
+            &settings,
+            &event_tx,
+        );
+        assert_eq!(
+            rx_a.try_recv().ok(),
+            Some(HolepunchMessage::Rendezvous(pex_target))
+        );
+        assert!(rx_b.try_recv().is_err());
+
+        // Also advertise `pex_target` from `intro_b` (per-IP cooldown prevents immediate duplicate).
+        handle_pex_message(
+            intro_b,
+            info_hash,
+            &pex_msg.encode(),
+            &shared,
+            &banned,
+            &settings,
+            &event_tx,
+        );
+        assert!(rx_b.try_recv().is_err());
+
+        // 4. When `intro_a` replies `NotConnected`, `(intro_a, pex_target)` goes on cooldown
+        //    and retry fails over to `intro_b` instead of retrying `intro_a`.
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let id_local: PeerId = *b"-PC0001-HPUNITLOCAL1";
+        let id_remote: PeerId = *b"-PC0001-HPUNITINTROA";
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = err_listener.accept().await.unwrap();
+            PeerConnection::accept(stream, info_hash, id_remote)
+                .await
+                .unwrap()
+        });
+        let mut conn_a = PeerConnection::connect(err_addr, info_hash, id_local)
+            .await
+            .unwrap();
+        let _conn_remote = accept_task.await.unwrap();
+        let err_payload = HolepunchMessage::Error {
+            addr: pex_target,
+            code: HolepunchErrorCode::NotConnected,
+        }
+        .encode();
+        handle_ut_holepunch_message(
+            &mut conn_a,
+            intro_a,
+            Some(LOCAL_UT_HOLEPUNCH_ID),
+            info_hash,
+            &err_payload,
+            &shared,
+            &banned,
+            &settings,
+            &event_tx,
+        )
+        .await
+        .unwrap();
+        assert!(lock_state(&shared).is_on_holepunch_not_connected_cooldown(intro_a, pex_target));
+
+        assert!(maybe_send_holepunch_rendezvous(
+            pex_target,
+            Some(intro_a),
+            info_hash,
+            &shared,
+            &settings,
+            &event_tx,
+        ));
+        assert!(rx_a.try_recv().is_err());
+        assert_eq!(
+            rx_b.try_recv().ok(),
+            Some(HolepunchMessage::Rendezvous(pex_target))
+        );
+
+        // Once `intro_b` also returns `NotConnected`, no introducer remains eligible.
+        lock_state(&shared).mark_holepunch_not_connected(intro_b, pex_target);
+        assert!(!maybe_send_holepunch_rendezvous(
+            pex_target, None, info_hash, &shared, &settings, &event_tx,
+        ));
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+
+        // 5. Outbound Rendezvous burst rate is capped at `HOLEPUNCH_MAX_BURST_PER_WINDOW`.
+        let (shared_burst, settings_burst, banned_burst, event_tx_burst, ih_burst, _) =
+            test_holepunch_state(51414).await;
+        let (_sid, mut burst_rx) = {
+            let mut st = lock_state(&shared_burst);
+            let pair = st.register_peer_session(intro_a);
+            st.set_peer_holepunch_id(intro_a, Some(LOCAL_UT_HOLEPUNCH_ID));
+            pair
+        };
+        let burst_peers: Vec<SocketAddrV4> = (1..=(HOLEPUNCH_MAX_BURST_PER_WINDOW + 3))
+            .map(|i| SocketAddrV4::new(std::net::Ipv4Addr::new(203, 0, 113, 100 + i as u8), 51413))
+            .collect();
+        let burst_pex = PexMessage {
+            added: burst_peers.clone(),
+            added_flags: vec![0; burst_peers.len()],
+            added6: vec![],
+            dropped: vec![],
+        };
+        handle_pex_message(
+            intro_a,
+            ih_burst,
+            &burst_pex.encode(),
+            &shared_burst,
+            &banned_burst,
+            &settings_burst,
+            &event_tx_burst,
+        );
+        let mut sent_count = 0usize;
+        while burst_rx.try_recv().is_ok() {
+            sent_count += 1;
+        }
+        assert_eq!(sent_count, HOLEPUNCH_MAX_BURST_PER_WINDOW);
+        // Further Rendezvous attempts within the burst window are rejected.
+        let extra_target = SocketAddr::V4(*burst_peers.last().unwrap());
+        assert!(!maybe_send_holepunch_rendezvous(
+            extra_target,
+            Some(intro_a),
+            ih_burst,
+            &shared_burst,
+            &settings_burst,
+            &event_tx_burst,
+        ));
+        assert!(burst_rx.try_recv().is_err());
     }
 }

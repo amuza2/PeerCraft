@@ -1,10 +1,12 @@
-//! `bt-net`: Async HTTP/UDP tracker clients, TCP/uTP peer wire connections, BEP 14 LSD, BEP 14 LSD, and BEP 9 metadata fetch.
+//! `bt-net`: Async HTTP/UDP tracker clients, TCP/uTP peer wire connections, MSE/PE encryption, BEP 14 LSD, BEP 55 hole-punching, and BEP 9 metadata fetch.
 //!
 //! Depends only on `bt-core` and `tokio`; never imports `bt-ui` or `bt-storage`.
 
 pub mod dht;
+pub mod holepunch;
 pub mod lsd;
 pub mod metadata;
+pub mod mse;
 pub mod peer_conn;
 pub mod port_map;
 pub mod tracker;
@@ -13,15 +15,26 @@ pub mod utp;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use dht::{DhtClient, DhtTokenNode, GetPeersResult};
+pub use holepunch::{
+    HolepunchError, HolepunchErrorCode, HolepunchMessage, HOLEPUNCH_IPV4_LEN, HOLEPUNCH_IPV6_LEN,
+    LOCAL_UT_HOLEPUNCH_ID,
+};
 pub use lsd::{
     format_announce as format_lsd_announce, format_announce_multi as format_lsd_announce_multi,
     generate_lsd_cookie, parse_announce as parse_lsd_announce, LsdAnnouncement, LsdError,
     LsdSocket, LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_MULTICAST_ADDR_V4, LSD_MULTICAST_V4,
     LSD_PORT,
 };
-pub use metadata::{fetch_metadata, fetch_metadata_counted, MetadataFetchError};
+pub use metadata::{
+    fetch_metadata, fetch_metadata_counted, fetch_metadata_counted_with_encryption,
+    MetadataFetchError,
+};
+pub use mse::{
+    accept_mse, initiate_mse, MseCrypto, MseError, MseHandshakeResult, MseStream,
+    BT_PROTOCOL_HEADER, CRYPTO_PLAINTEXT, CRYPTO_RC4,
+};
 pub use peer_conn::{PeerConnError, PeerConnection, PeerStream};
-pub use port_map::{map_inbound_port, MappedPort};
+pub use port_map::{map_inbound_port, unmap_inbound_port, MappedPort};
 pub use tracker::{
     announce, announce_counted, derive_http_scrape_url, http_announce, http_scrape, scrape,
     scrape_counted, udp_announce, udp_scrape, AnnounceEvent, AnnounceRequest, AnnounceResponse,
