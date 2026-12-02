@@ -70,7 +70,9 @@ pub fn render_preferences_modal(
         .with_min_inner_size([560.0, 400.0]);
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
-        if vp_ctx.input(|i| i.viewport().close_requested()) {
+        if vp_ctx.input(|i| i.viewport().close_requested())
+            || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             close_now = true;
         }
 
@@ -600,7 +602,9 @@ pub fn render_properties_modal(
         .with_min_inner_size([440.0, 440.0]);
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
-        if vp_ctx.input(|i| i.viewport().close_requested()) {
+        if vp_ctx.input(|i| i.viewport().close_requested())
+            || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             cancelled = true;
         }
 
@@ -1837,7 +1841,9 @@ pub fn render_create_torrent_modal(
         .with_min_inner_size([460.0, 440.0]);
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
-        if vp_ctx.input(|i| i.viewport().close_requested()) {
+        if vp_ctx.input(|i| i.viewport().close_requested())
+            || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             action = Some(if is_running {
                 CreateTorrentAction::CancelJob
             } else {
@@ -2084,6 +2090,10 @@ pub fn render_existing_files_modal(
     ctx: &egui::Context,
     existing_paths: &[PathBuf],
 ) -> Option<ExistingFilesAction> {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return Some(ExistingFilesAction::GoBack);
+    }
+
     let mut action = None;
 
     let screen_rect = ctx.screen_rect();

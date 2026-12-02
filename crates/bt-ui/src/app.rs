@@ -42,6 +42,7 @@ use crate::tray::{send_completion_notification, TrayCommand, TrayController};
 use crate::PeercraftUi;
 
 const SPEED_HISTORY_CAPACITY: usize = 90;
+const SEARCH_FILTER_ID: &str = "toolbar_search_filter";
 
 /// Channel delivering resolved `(Metainfo, raw_info_bytes)` from a background magnet preview.
 pub type MagnetPreviewRx = mpsc::Receiver<Result<(Metainfo, Vec<u8>), String>>;
@@ -223,6 +224,7 @@ pub struct PeercraftApp {
     category: SidebarCategory,
     selected_label: Option<String>,
     selected_hash: Option<InfoHash>,
+    scroll_selected_into_view: bool,
     selected_peer_addr: Option<String>,
     selected_tracker_url: Option<String>,
     queue_order: Vec<InfoHash>,
@@ -305,6 +307,7 @@ impl PeercraftApp {
             category: SidebarCategory::All,
             selected_label: None,
             selected_hash: None,
+            scroll_selected_into_view: false,
             selected_peer_addr: None,
             selected_tracker_url: None,
             queue_order: Vec::new(),
@@ -890,11 +893,19 @@ impl PeercraftApp {
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
-                        if ui.button("Add Torrent...").clicked() {
+                        if ui
+                            .button("Add Torrent... (Ctrl+O)")
+                            .on_hover_text("Open a .torrent file (Ctrl+O)")
+                            .clicked()
+                        {
                             ui.close_menu();
                             self.open_torrent_file_dialog();
                         }
-                        if ui.button("Add Torrent from URL...").clicked() {
+                        if ui
+                            .button("Add Torrent from URL... (Ctrl+M)")
+                            .on_hover_text("Add a magnet link or URL (Ctrl+M)")
+                            .clicked()
+                        {
                             self.show_magnet_prompt = true;
                             ui.close_menu();
                         }
@@ -912,7 +923,11 @@ impl PeercraftApp {
                     });
 
                     ui.menu_button("Options", |ui| {
-                        if ui.button("Preferences...").clicked() {
+                        if ui
+                            .button("Preferences... (Ctrl+,)")
+                            .on_hover_text("Open Preferences (Ctrl+,)")
+                            .clicked()
+                        {
                             self.show_preferences_modal = true;
                             ui.close_menu();
                         }
@@ -938,10 +953,6 @@ impl PeercraftApp {
     }
 
     fn render_toolbar(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            self.show_toolbar = true;
-            self.focus_search_requested = true;
-        }
         if !self.show_toolbar {
             return;
         }
@@ -952,32 +963,31 @@ impl PeercraftApp {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let has_sel = self.selected_hash.is_some();
 
-                    if icons::toolbar_button(ui, Icon::AddTorrent, "Add .torrent", true).clicked() {
+                    if icons::toolbar_button(ui, Icon::AddTorrent, "Add .torrent (Ctrl+O)", true)
+                        .clicked()
+                    {
                         self.open_torrent_file_dialog();
                     }
-                    if icons::toolbar_button(ui, Icon::AddUrl, "Add URL / Magnet", true).clicked() {
+                    if icons::toolbar_button(ui, Icon::AddUrl, "Add URL / Magnet (Ctrl+M)", true)
+                        .clicked()
+                    {
                         self.show_magnet_prompt = true;
                     }
                     ui.separator();
-                    if icons::toolbar_button(ui, Icon::Remove, "Remove", has_sel).clicked() {
-                        if let Some(h) = self.selected_hash {
-                            let name = self
-                                .ui
-                                .snapshot
-                                .torrents
-                                .iter()
-                                .find(|t| t.info_hash == h)
-                                .map(|t| t.name.clone())
-                                .unwrap_or_else(|| h.to_hex());
-                            self.confirm_remove = Some(RemoveConfirmDialog::new(vec![(h, name)]));
-                        }
+                    if icons::toolbar_button(ui, Icon::Remove, "Remove (Delete)", has_sel).clicked()
+                    {
+                        self.request_remove_selected();
                     }
-                    if icons::toolbar_button(ui, Icon::Start, "Start", has_sel).clicked() {
+                    if icons::toolbar_button(ui, Icon::Start, "Start / Resume (Space)", has_sel)
+                        .clicked()
+                    {
                         if let Some(h) = self.selected_hash {
                             self.ui.resume_torrent(h);
                         }
                     }
-                    if icons::toolbar_button(ui, Icon::Pause, "Pause", has_sel).clicked() {
+                    if icons::toolbar_button(ui, Icon::Pause, "Pause / Resume (Space)", has_sel)
+                        .clicked()
+                    {
                         if let Some(h) = self.selected_hash {
                             self.ui.pause_torrent(h);
                         }
@@ -997,7 +1007,9 @@ impl PeercraftApp {
                         self.move_selected(1);
                     }
                     ui.separator();
-                    if icons::toolbar_button(ui, Icon::Preferences, "Preferences", true).clicked() {
+                    if icons::toolbar_button(ui, Icon::Preferences, "Preferences (Ctrl+,)", true)
+                        .clicked()
+                    {
                         self.show_preferences_modal = true;
                     }
 
@@ -1034,25 +1046,18 @@ impl PeercraftApp {
                                 |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.search_query)
-                                            .id(egui::Id::new("toolbar_search_filter"))
-                                            .hint_text("Filter torrents...")
+                                            .id(egui::Id::new(SEARCH_FILTER_ID))
+                                            .hint_text("Filter torrents... (Ctrl+F)")
                                             .vertical_align(Align::Center)
                                             .desired_width(180.0),
                                     )
+                                    .on_hover_text("Filter torrents by name or label (Ctrl+F or /)")
                                 },
                             )
                             .inner;
                         if self.focus_search_requested {
                             search_resp.request_focus();
                             self.focus_search_requested = false;
-                        }
-                        if search_resp.has_focus()
-                            && ctx.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                            })
-                        {
-                            self.search_query.clear();
-                            search_resp.surrender_focus();
                         }
                     });
                 });
@@ -1651,6 +1656,9 @@ impl PeercraftApp {
                                             });
 
                                             let resp = row.response();
+                                            if self.scroll_selected_into_view && is_selected {
+                                                resp.scroll_to_me(Some(egui::Align::Center));
+                                            }
                                             if let Some((tail_painter, item_spacing)) = tail_ctx {
                                                 paint_row_tail_extension(
                                                     &tail_painter,
@@ -1677,12 +1685,20 @@ impl PeercraftApp {
                                             resp.context_menu(|ui| {
                                                 // Keep torrent selected while interacting with its context menu.
                                                 row_clicked = true;
-                                                if ui.button("Start").clicked() {
+                                                if ui
+                                                    .button("Start")
+                                                    .on_hover_text("Resume torrent (Space toggles Pause / Resume)")
+                                                    .clicked()
+                                                {
                                                     action_cmd =
                                                         Some(EngineCommand::Resume(t.info_hash));
                                                     ui.close_menu();
                                                 }
-                                                if ui.button("Pause").clicked() {
+                                                if ui
+                                                    .button("Pause")
+                                                    .on_hover_text("Pause torrent (Space toggles Pause / Resume)")
+                                                    .clicked()
+                                                {
                                                     action_cmd =
                                                         Some(EngineCommand::Pause(t.info_hash));
                                                     ui.close_menu();
@@ -1814,7 +1830,11 @@ impl PeercraftApp {
                                                     }
                                                 });
                                                 ui.separator();
-                                                if ui.button("Remove...").clicked() {
+                                                if ui
+                                                    .button("Remove... (Delete)")
+                                                    .on_hover_text("Remove selected torrent (Delete)")
+                                                    .clicked()
+                                                {
                                                     request_remove =
                                                         Some((t.info_hash, t.name.clone()));
                                                     ui.close_menu();
@@ -1851,12 +1871,10 @@ impl PeercraftApp {
                     });
             });
 
+            self.scroll_selected_into_view = false;
+
             // Click empty space inside the torrent table area (below rows) to deselect.
-            if !row_clicked
-                && clicked_sort.is_none()
-                && self.add_dialog.is_none()
-                && self.confirm_remove.is_none()
-            {
+            if !row_clicked && clicked_sort.is_none() && !self.has_open_modal() {
                 let clicked_empty = ctx.input(|i| {
                     i.pointer.primary_clicked()
                         && i.pointer
@@ -2011,7 +2029,11 @@ impl PeercraftApp {
             .with_min_inner_size([480.0, 380.0]);
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
-            if vp_ctx.input(|i| i.viewport().close_requested()) {
+            if vp_ctx.input(|i| i.viewport().close_requested())
+                || (!has_warning
+                    && vp_ctx
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+            {
                 cancelled = true;
             }
 
@@ -2528,6 +2550,186 @@ impl PeercraftApp {
             }
         }
     }
+
+    fn has_open_modal(&self) -> bool {
+        self.existing_files_warning.is_some()
+            || self.confirm_remove.is_some()
+            || self.label_modal.is_some()
+            || self.add_dialog.is_some()
+            || self.create_torrent_dialog.is_some()
+            || self.properties_dialog.is_some()
+            || self.show_magnet_prompt
+            || self.show_preferences_modal
+            || self.show_about_modal
+    }
+
+    /// Closes the topmost open modal or dialog and returns `true` if one was closed.
+    fn close_topmost_modal(&mut self) -> bool {
+        if self.existing_files_warning.take().is_some() {
+            return true;
+        }
+        if self.confirm_remove.take().is_some() {
+            return true;
+        }
+        if self.label_modal.take().is_some() {
+            return true;
+        }
+        if self.show_magnet_prompt {
+            self.show_magnet_prompt = false;
+            return true;
+        }
+        if self.show_about_modal {
+            self.show_about_modal = false;
+            return true;
+        }
+        if self.properties_dialog.take().is_some() {
+            return true;
+        }
+        if self.show_preferences_modal {
+            self.show_preferences_modal = false;
+            return true;
+        }
+        if self.add_dialog.take().is_some() {
+            return true;
+        }
+        if let Some(ref mut dialog) = self.create_torrent_dialog {
+            if let Some(ref job) = dialog.active_job {
+                job.cancel.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        self.create_torrent_dialog.take().is_some()
+    }
+
+    fn request_remove_selected(&mut self) {
+        if let Some(h) = self.selected_hash {
+            let name = self
+                .ui
+                .snapshot
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == h)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| h.to_hex());
+            self.confirm_remove = Some(RemoveConfirmDialog::new(vec![(h, name)]));
+        }
+    }
+
+    fn toggle_pause_resume_selected(&mut self) {
+        let Some(h) = self.selected_hash else {
+            return;
+        };
+        let Some(status) = self
+            .ui
+            .snapshot
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == h)
+            .map(|t| t.status)
+        else {
+            return;
+        };
+        if should_pause_on_toggle(status) {
+            self.ui.pause_torrent(h);
+        } else {
+            self.ui.resume_torrent(h);
+        }
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        // Escape closes the topmost open modal first; otherwise clears/unfocuses the search filter.
+        if self.has_open_modal() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.close_topmost_modal();
+            }
+            return;
+        }
+
+        let search_id = egui::Id::new(SEARCH_FILTER_ID);
+        let search_focused = ctx.memory(|m| m.has_focus(search_id));
+        if (search_focused || !self.search_query.is_empty())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.search_query.clear();
+            if search_focused {
+                ctx.memory_mut(|m| m.surrender_focus(search_id));
+            }
+            return;
+        }
+
+        // Command/Ctrl shortcuts when no modal is open.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.show_toolbar = true;
+            self.focus_search_requested = true;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.open_torrent_file_dialog();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::M)) {
+            self.show_magnet_prompt = true;
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.show_preferences_modal = true;
+            return;
+        }
+
+        // Bare-key shortcuts are strictly gated when any widget wants keyboard input.
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
+            // Prevent the accompanying Text("/") event from leaking into the search TextEdit.
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|ev| !matches!(ev, egui::Event::Text(text) if text == "/"));
+            });
+            self.show_toolbar = true;
+            self.focus_search_requested = true;
+            return;
+        }
+
+        let nav_action = ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                Some(SelectionNav::Delta(1))
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                Some(SelectionNav::Delta(-1))
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                Some(SelectionNav::Home)
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                Some(SelectionNav::End)
+            } else {
+                None
+            }
+        });
+        if let Some(nav) = nav_action {
+            let visible_hashes: Vec<InfoHash> = self
+                .filtered_sorted_torrents()
+                .iter()
+                .map(|t| t.info_hash)
+                .collect();
+            let next = apply_selection_nav(self.selected_hash, &visible_hashes, nav);
+            if next != self.selected_hash {
+                self.selected_hash = next;
+                self.scroll_selected_into_view = next.is_some();
+            }
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            self.toggle_pause_resume_selected();
+            return;
+        }
+
+        if self.selected_hash.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+        {
+            self.request_remove_selected();
+        }
+    }
 }
 
 impl eframe::App for PeercraftApp {
@@ -2573,36 +2775,13 @@ impl eframe::App for PeercraftApp {
             }
         }
 
+        self.handle_keyboard_shortcuts(ctx);
         self.render_menu_bar(ctx);
         self.render_toolbar(ctx);
         self.render_status_bar(ctx);
         self.render_detail_pane(ctx);
         self.render_sidebar(ctx);
         self.render_torrent_table(ctx);
-        if self.confirm_remove.is_none()
-            && self.add_dialog.is_none()
-            && self.create_torrent_dialog.is_none()
-            && self.properties_dialog.is_none()
-            && self.label_modal.is_none()
-            && !self.show_magnet_prompt
-            && !self.show_preferences_modal
-            && !self.show_about_modal
-            && !ctx.wants_keyboard_input()
-        {
-            if let Some(h) = self.selected_hash {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
-                    let name = self
-                        .ui
-                        .snapshot
-                        .torrents
-                        .iter()
-                        .find(|t| t.info_hash == h)
-                        .map(|t| t.name.clone())
-                        .unwrap_or_else(|| h.to_hex());
-                    self.confirm_remove = Some(RemoveConfirmDialog::new(vec![(h, name)]));
-                }
-            }
-        }
         self.render_modals(ctx);
         self.handle_dropped_files(ctx);
 
@@ -2616,6 +2795,72 @@ impl eframe::App for PeercraftApp {
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionNav {
+    Delta(isize),
+    Home,
+    End,
+}
+
+/// Steps the selected torrent index by `delta` within the currently visible list.
+///
+/// - Returns `None` when `visible_hashes` is empty.
+/// - When `current` is `None` or not present in `visible_hashes`, selects the first
+///   item for `delta >= 0` and the last item for `delta < 0`.
+/// - Clamps cleanly at the top (`0`) and bottom (`len - 1`) without wrapping or panicking.
+fn step_selection(
+    current: Option<InfoHash>,
+    visible_hashes: &[InfoHash],
+    delta: isize,
+) -> Option<InfoHash> {
+    if visible_hashes.is_empty() {
+        return None;
+    }
+    let last = visible_hashes.len() - 1;
+    let idx = match current.and_then(|h| visible_hashes.iter().position(|v| *v == h)) {
+        Some(pos) => {
+            if delta >= 0 {
+                pos.saturating_add(delta as usize).min(last)
+            } else {
+                pos.saturating_sub(delta.unsigned_abs())
+            }
+        }
+        None => {
+            if delta < 0 {
+                last
+            } else {
+                0
+            }
+        }
+    };
+    visible_hashes.get(idx).copied()
+}
+
+/// Applies keyboard list navigation (`ArrowUp`, `ArrowDown`, `Home`, `End`) over `visible_hashes`.
+fn apply_selection_nav(
+    current: Option<InfoHash>,
+    visible_hashes: &[InfoHash],
+    nav: SelectionNav,
+) -> Option<InfoHash> {
+    match nav {
+        SelectionNav::Delta(delta) => step_selection(current, visible_hashes, delta),
+        SelectionNav::Home => visible_hashes.first().copied(),
+        SelectionNav::End => visible_hashes.last().copied(),
+    }
+}
+
+/// Returns `true` when toggling a torrent with `Space` should pause it, or `false` to resume.
+fn should_pause_on_toggle(status: TorrentStatus) -> bool {
+    matches!(
+        status,
+        TorrentStatus::FetchingMetadata
+            | TorrentStatus::Checking
+            | TorrentStatus::Queued
+            | TorrentStatus::Downloading
+            | TorrentStatus::Seeding
+    )
 }
 
 /// Returns `(connected_seeds, swarm_seeds)` for the main torrent table.
@@ -3828,9 +4073,10 @@ mod tests {
     use crate::theme;
 
     use super::{
-        downloading_pill_colors, format_swarm_count, matches_search_query, sort_peers,
-        sort_trackers, speed_graph_palette, speed_plot_y_ceiling, speed_sample_from_snapshot,
-        table_row_tail_fill, toggle_sort, torrent_peer_counts, torrent_seed_counts, PeerSortColumn,
+        apply_selection_nav, downloading_pill_colors, format_swarm_count, matches_search_query,
+        should_pause_on_toggle, sort_peers, sort_trackers, speed_graph_palette,
+        speed_plot_y_ceiling, speed_sample_from_snapshot, step_selection, table_row_tail_fill,
+        toggle_sort, torrent_peer_counts, torrent_seed_counts, PeerSortColumn, SelectionNav,
         SpeedSample, TrackerSortColumn, MIN_SPEED_Y_CEILING_BPS,
     };
 
@@ -4272,5 +4518,81 @@ mod tests {
         assert_eq!(sample_active.up_bps, 80_000);
         assert_eq!(sample_active.down_incl_overhead_bps, 1_512_000);
         assert_eq!(sample_active.up_incl_overhead_bps, 84_000);
+    }
+
+    #[test]
+    fn step_selection_handles_empty_and_missing_current() {
+        let h0 = InfoHash::new([0x01; 20]);
+        let h1 = InfoHash::new([0x02; 20]);
+        let h2 = InfoHash::new([0x03; 20]);
+        let unknown = InfoHash::new([0xFF; 20]);
+        let visible = [h0, h1, h2];
+
+        // Empty list always yields None.
+        assert_eq!(step_selection(None, &[], 1), None);
+        assert_eq!(step_selection(Some(h0), &[], -1), None);
+        assert_eq!(apply_selection_nav(Some(h0), &[], SelectionNav::Home), None);
+        assert_eq!(apply_selection_nav(None, &[], SelectionNav::End), None);
+
+        // No current selection: ArrowDown selects first, ArrowUp selects last.
+        assert_eq!(step_selection(None, &visible, 1), Some(h0));
+        assert_eq!(step_selection(None, &visible, -1), Some(h2));
+        assert_eq!(
+            apply_selection_nav(None, &visible, SelectionNav::Home),
+            Some(h0)
+        );
+        assert_eq!(
+            apply_selection_nav(None, &visible, SelectionNav::End),
+            Some(h2)
+        );
+
+        // Stale / filtered-out selection recovers cleanly to first or last.
+        assert_eq!(step_selection(Some(unknown), &visible, 1), Some(h0));
+        assert_eq!(step_selection(Some(unknown), &visible, -1), Some(h2));
+    }
+
+    #[test]
+    fn step_selection_steps_and_clamps_at_bounds() {
+        let h0 = InfoHash::new([0x10; 20]);
+        let h1 = InfoHash::new([0x20; 20]);
+        let h2 = InfoHash::new([0x30; 20]);
+        let visible = [h0, h1, h2];
+
+        // ArrowDown steps forward and clamps at the last item.
+        assert_eq!(step_selection(Some(h0), &visible, 1), Some(h1));
+        assert_eq!(step_selection(Some(h1), &visible, 1), Some(h2));
+        assert_eq!(step_selection(Some(h2), &visible, 1), Some(h2));
+
+        // ArrowUp steps backward and clamps at the first item.
+        assert_eq!(step_selection(Some(h2), &visible, -1), Some(h1));
+        assert_eq!(step_selection(Some(h1), &visible, -1), Some(h0));
+        assert_eq!(step_selection(Some(h0), &visible, -1), Some(h0));
+
+        // Home and End jump directly to the top/bottom bounds.
+        assert_eq!(
+            apply_selection_nav(Some(h1), &visible, SelectionNav::Home),
+            Some(h0)
+        );
+        assert_eq!(
+            apply_selection_nav(Some(h0), &visible, SelectionNav::End),
+            Some(h2)
+        );
+
+        // Extreme deltas saturate without overflow or panic.
+        assert_eq!(step_selection(Some(h1), &visible, isize::MAX), Some(h2));
+        assert_eq!(step_selection(Some(h1), &visible, isize::MIN), Some(h0));
+    }
+
+    #[test]
+    fn should_pause_on_toggle_matches_active_and_inactive_statuses() {
+        assert!(should_pause_on_toggle(TorrentStatus::FetchingMetadata));
+        assert!(should_pause_on_toggle(TorrentStatus::Checking));
+        assert!(should_pause_on_toggle(TorrentStatus::Queued));
+        assert!(should_pause_on_toggle(TorrentStatus::Downloading));
+        assert!(should_pause_on_toggle(TorrentStatus::Seeding));
+
+        assert!(!should_pause_on_toggle(TorrentStatus::Paused));
+        assert!(!should_pause_on_toggle(TorrentStatus::Stopped));
+        assert!(!should_pause_on_toggle(TorrentStatus::Error));
     }
 }
