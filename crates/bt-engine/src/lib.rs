@@ -119,6 +119,13 @@ fn tracker_next_announce_secs(interval: u64, min_interval: Option<u64>) -> u64 {
         .max(TRACKER_MIN_ANNOUNCE_SECS)
 }
 
+/// Returns `true` when `addr` is a valid, dialable peer socket address.
+///
+/// Rejects port `0`, unspecified addresses (`0.0.0.0` / `::`), and multicast addresses.
+pub(crate) fn is_dialable_peer_addr(addr: SocketAddr) -> bool {
+    addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+}
+
 /// Minimum spacing between DHT `get_peers` lookups for one torrent.
 fn dht_lookup_cooldown(seeding: bool, connected_peers: usize) -> Duration {
     if seeding || connected_peers >= DHT_HEALTHY_PEER_COUNT {
@@ -2757,7 +2764,8 @@ impl TorrentEngine {
                                                         }
                                                         let mut fed = 0usize;
                                                         for peer_addr in &resp.peers {
-                                                            if !st.is_self_endpoint(*peer_addr)
+                                                            if is_dialable_peer_addr(*peer_addr)
+                                                                && !st.is_self_endpoint(*peer_addr)
                                                                 && !st.peers.contains_key(peer_addr)
                                                                 && !st
                                                                     .is_on_seeder_cooldown(peer_addr)
@@ -2997,7 +3005,12 @@ impl TorrentEngine {
                                                             }
                                                             let mut fed = 0usize;
                                                             for peer_addr in &resp.peers {
-                                                                if !st.peers.contains_key(peer_addr)
+                                                                if is_dialable_peer_addr(*peer_addr)
+                                                                    && !st
+                                                                        .is_self_endpoint(*peer_addr)
+                                                                    && !st
+                                                                        .peers
+                                                                        .contains_key(peer_addr)
                                                                     && !st.is_on_seeder_cooldown(
                                                                         peer_addr,
                                                                     )
@@ -6098,7 +6111,8 @@ fn dispatch_lsd_announcement(
             let mut st = lock_state(&shared);
             st.lsd_local_peers.insert(ann.peer_addr.ip());
             (
-                st.is_self_endpoint(ann.peer_addr)
+                !is_dialable_peer_addr(ann.peer_addr)
+                    || st.is_self_endpoint(ann.peer_addr)
                     || st.peers.contains_key(&ann.peer_addr)
                     || st.is_on_bad_peer_cooldown(&ann.peer_addr),
                 st.peer_feed_tx.clone(),
@@ -6305,10 +6319,7 @@ fn maybe_send_holepunch_rendezvous(
     settings: &SharedSettings,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> bool {
-    if !is_holepunch_enabled(shared, settings)
-        || target_addr.port() == 0
-        || target_addr.ip().is_unspecified()
-    {
+    if !is_holepunch_enabled(shared, settings) || !is_dialable_peer_addr(target_addr) {
         return false;
     }
     let chosen = {
@@ -6405,7 +6416,7 @@ async fn handle_ut_holepunch_message(
                 );
                 return Ok(sent);
             }
-            if target_addr.port() == 0 || target_addr.ip().is_unspecified() {
+            if !is_dialable_peer_addr(target_addr) {
                 let sent = send_holepunch_msg(
                     conn,
                     remote_ut_holepunch_id,
@@ -6476,8 +6487,7 @@ async fn handle_ut_holepunch_message(
             }
         }
         HolepunchMessage::Connect(peer_addr) => {
-            if peer_addr.port() == 0
-                || peer_addr.ip().is_unspecified()
+            if !is_dialable_peer_addr(peer_addr)
                 || peer_addr == src_addr
                 || (peer_addr.ip().is_loopback() && !src_addr.ip().is_loopback())
                 || lock_banned(banned).contains(&peer_addr.ip())
@@ -6587,13 +6597,12 @@ fn handle_pex_message(
             if we_are_seeding && (flags & PEX_FLAG_SEED) != 0 {
                 continue;
             }
-            if v4.port() == 0
-                || v4.ip().is_unspecified()
+            let sock = SocketAddr::V4(*v4);
+            if !is_dialable_peer_addr(sock)
                 || (v4.ip().is_loopback() && !src_addr.ip().is_loopback())
             {
                 continue;
             }
-            let sock = SocketAddr::V4(*v4);
             if sock == src_addr
                 || st.is_self_endpoint(sock)
                 || banned_set.contains(&sock.ip())
@@ -6612,13 +6621,12 @@ fn handle_pex_message(
             if queued_peers.len() >= MAX_PEX_PEERS_PER_MSG {
                 break;
             }
-            if v6.port() == 0
-                || v6.ip().is_unspecified()
+            let sock = SocketAddr::V6(*v6);
+            if !is_dialable_peer_addr(sock)
                 || (v6.ip().is_loopback() && !src_addr.ip().is_loopback())
             {
                 continue;
             }
-            let sock = SocketAddr::V6(*v6);
             if sock == src_addr
                 || st.is_self_endpoint(sock)
                 || banned_set.contains(&sock.ip())
@@ -7471,7 +7479,8 @@ fn spawn_torrent_worker(
                     {
                         let st = lock_state(&shared_dht);
                         for p in res.peers {
-                            if !st.is_self_endpoint(p)
+                            if is_dialable_peer_addr(p)
+                                && !st.is_self_endpoint(p)
                                 && !st.peers.contains_key(&p)
                                 && !st.is_on_bad_peer_cooldown(&p)
                             {
@@ -7541,7 +7550,8 @@ fn spawn_torrent_worker(
                 };
                 let skip_peer = {
                     let st = lock_state(&shared);
-                    st.is_self_endpoint(addr)
+                    !is_dialable_peer_addr(addr)
+                        || st.is_self_endpoint(addr)
                         || st.is_on_bad_peer_cooldown(&addr)
                         || (is_complete && st.is_on_seeder_cooldown(&addr))
                 };
@@ -7649,7 +7659,8 @@ fn spawn_torrent_worker(
                                 {
                                     let st = lock_state(&shared);
                                     for p in resp.peers {
-                                        if !st.is_self_endpoint(p)
+                                        if is_dialable_peer_addr(p)
+                                            && !st.is_self_endpoint(p)
                                             && !st.is_on_seeder_cooldown(&p)
                                             && seen_peers.insert(p)
                                         {
@@ -7719,7 +7730,8 @@ fn spawn_torrent_worker(
                 Ok(p) = peer_feed_rx.recv() => {
                     let skip = {
                         let st = lock_state(&shared);
-                        st.is_self_endpoint(p)
+                        !is_dialable_peer_addr(p)
+                            || st.is_self_endpoint(p)
                             || st.peers.contains_key(&p)
                             || st.is_on_seeder_cooldown(&p)
                     };
@@ -7735,7 +7747,8 @@ fn spawn_torrent_worker(
                         } else {
                             st.outbound_peers.contains(&hp_addr)
                         };
-                        !st.is_self_endpoint(hp_addr)
+                        is_dialable_peer_addr(hp_addr)
+                            && !st.is_self_endpoint(hp_addr)
                             && !already_connected
                             && !st.is_on_bad_peer_cooldown(&hp_addr)
                             && !(is_complete && st.is_on_seeder_cooldown(&hp_addr))
@@ -7820,7 +7833,8 @@ fn spawn_torrent_worker(
                             let should_announce = {
                                 let mut st = lock_state(&shared_dht);
                                 for p in res.peers {
-                                    if !st.is_self_endpoint(p)
+                                    if is_dialable_peer_addr(p)
+                                        && !st.is_self_endpoint(p)
                                         && !st.peers.contains_key(&p)
                                         && !st.is_on_seeder_cooldown(&p)
                                     {
@@ -7921,7 +7935,8 @@ fn spawn_torrent_worker(
                             {
                                 let st = lock_state(&shared_dht);
                                 for p in res.peers {
-                                    if !st.is_self_endpoint(p)
+                                    if is_dialable_peer_addr(p)
+                                        && !st.is_self_endpoint(p)
                                         && !st.peers.contains_key(&p)
                                         && !st.is_on_bad_peer_cooldown(&p)
                                     {
@@ -8002,7 +8017,8 @@ fn spawn_torrent_worker(
                                 {
                                     let st = lock_state(&shared_dht);
                                     for p in res.peers {
-                                        if !st.is_self_endpoint(p)
+                                        if is_dialable_peer_addr(p)
+                                            && !st.is_self_endpoint(p)
                                             && !st.peers.contains_key(&p)
                                             && !st.is_on_bad_peer_cooldown(&p)
                                         {
@@ -8161,7 +8177,8 @@ fn spawn_single_tracker_announce(
                     }
                     let mut fed = 0usize;
                     for peer_addr in &resp.peers {
-                        if !st.is_self_endpoint(*peer_addr)
+                        if is_dialable_peer_addr(*peer_addr)
+                            && !st.is_self_endpoint(*peer_addr)
                             && !st.peers.contains_key(peer_addr)
                             && !st.is_on_seeder_cooldown(peer_addr)
                         {
@@ -8353,7 +8370,7 @@ async fn announce_event_to_trackers(
                     ),
                 );
                 for peer in resp.peers {
-                    if seen.insert(peer) {
+                    if is_dialable_peer_addr(peer) && seen.insert(peer) {
                         aggregated.push(peer);
                         if let Some(tx) = peer_feed_tx {
                             let _ = tx.send(peer);
@@ -8597,6 +8614,7 @@ async fn run_peer_session(
     event_tx: broadcast::Sender<EngineEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if *cancel_rx.borrow()
+        || !is_dialable_peer_addr(addr)
         || lock_banned(&banned).contains(&addr.ip())
         || lock_state(&shared).is_self_endpoint(addr)
     {
@@ -15308,5 +15326,192 @@ mod tests {
             &event_tx_burst,
         ));
         assert!(burst_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn filters_invalid_and_bogus_peer_addresses_before_dialing() {
+        // 1. Direct predicate checks for port 0, unspecified (v4/v6), multicast (v4/v6), and valid peers.
+        let bogus_addrs: [SocketAddr; 7] = [
+            "0.0.0.0:0".parse().unwrap(),
+            "0.0.0.0:65535".parse().unwrap(),
+            "[::]:0".parse().unwrap(),
+            "[::]:51413".parse().unwrap(),
+            "198.51.100.1:0".parse().unwrap(),
+            "224.0.0.1:51413".parse().unwrap(),
+            "[ff02::1]:51413".parse().unwrap(),
+        ];
+        for addr in bogus_addrs {
+            assert!(
+                !is_dialable_peer_addr(addr),
+                "expected bogus peer address {addr} to be rejected"
+            );
+        }
+        for valid in [
+            "127.0.0.1:51413".parse::<SocketAddr>().unwrap(),
+            "198.51.100.10:6881".parse::<SocketAddr>().unwrap(),
+            "[2001:db8::1]:51413".parse::<SocketAddr>().unwrap(),
+        ] {
+            assert!(
+                is_dialable_peer_addr(valid),
+                "expected valid peer address {valid} to be accepted"
+            );
+        }
+
+        // 2. Magnet metadata fetcher filters 0.0.0.0:0, 0.0.0.0:65535, [::]:0, and multicast
+        //    returned by a tracker before spawning any metadata dial task.
+        let mock_tracker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = mock_tracker.local_addr().unwrap();
+        let peer_dict = |ip: &str, port: i64| {
+            let mut d = std::collections::BTreeMap::new();
+            d.insert(b"ip".to_vec(), BencodeValue::Bytes(ip.as_bytes().to_vec()));
+            d.insert(b"port".to_vec(), BencodeValue::Int(port));
+            BencodeValue::Dict(d)
+        };
+        let mut resp_dict = std::collections::BTreeMap::new();
+        resp_dict.insert(b"interval".to_vec(), BencodeValue::Int(60));
+        resp_dict.insert(
+            b"peers".to_vec(),
+            BencodeValue::List(vec![
+                peer_dict("0.0.0.0", 0),
+                peer_dict("0.0.0.0", 65535),
+                peer_dict("::", 0),
+                peer_dict("224.0.0.1", 51413),
+            ]),
+        );
+        let body = BencodeValue::Dict(resp_dict).encode();
+        let body_for_server = body.clone();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = mock_tracker.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_for_server.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body_for_server).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let tracker_url = format!("http://{tracker_addr}/announce");
+        let ih = InfoHash::new([0x42; 20]);
+        let peer_id: PeerId = *b"-PC0001-BOGUSFILTER1";
+        let wire = Arc::new(WireCounters::new());
+        let (event_tx, mut event_rx) = broadcast::channel(64);
+        let fetch_res = magnet::fetch(
+            ih,
+            std::slice::from_ref(&tracker_url),
+            peer_id,
+            51413,
+            None,
+            EncryptionMode::Enabled,
+            wire,
+            &event_tx,
+        )
+        .await;
+        assert_eq!(fetch_res.unwrap_err(), "no peers found via trackers or DHT");
+        while let Ok(ev) = event_rx.try_recv() {
+            if let EngineEvent::Log { message, .. } = ev {
+                assert!(
+                    !message.contains("[metadata]"),
+                    "bogus peers must not trigger metadata dial attempts: {message}"
+                );
+            }
+        }
+
+        // 3. `announce_event_to_trackers` drops all bogus peers before returning or forwarding.
+        let (feed_tx, mut feed_rx) = broadcast::channel(16);
+        let settings: SharedSettings = Arc::new(Mutex::new(EngineSettings::default()));
+        let aggregated = announce_event_to_trackers(
+            &[vec![tracker_url]],
+            ih,
+            peer_id,
+            51413,
+            0,
+            0,
+            1024,
+            None,
+            &settings,
+            Some(&feed_tx),
+            None,
+            None,
+            &event_tx,
+        )
+        .await;
+        assert!(aggregated.is_empty());
+        assert!(feed_rx.try_recv().is_err());
+        let _ = server_task.await;
+
+        // 4. `handle_pex_message` and `run_peer_session` drop bogus peers without dialing.
+        let (shared, hp_settings, banned, hp_event_tx, hp_ih, _utp_port) =
+            test_holepunch_state(51413).await;
+        let intro_addr: SocketAddr = "198.51.100.10:51413".parse().unwrap();
+        let (_sid, mut intro_rx) = {
+            let mut st = lock_state(&shared);
+            let pair = st.register_peer_session(intro_addr);
+            st.set_peer_holepunch_id(intro_addr, Some(LOCAL_UT_HOLEPUNCH_ID));
+            pair
+        };
+        let mut pex_feed_rx = lock_state(&shared).peer_feed_tx.subscribe();
+        let bogus_pex = PexMessage {
+            added: vec![
+                "0.0.0.0:0".parse().unwrap(),
+                "0.0.0.0:65535".parse().unwrap(),
+                "224.0.0.1:51413".parse().unwrap(),
+            ],
+            added_flags: vec![0, 0, 0],
+            added6: vec![
+                "[::]:0".parse().unwrap(),
+                "[ff02::1]:51413".parse().unwrap(),
+            ],
+            dropped: vec![],
+        };
+        handle_pex_message(
+            intro_addr,
+            hp_ih,
+            &bogus_pex.encode(),
+            &shared,
+            &banned,
+            &hp_settings,
+            &hp_event_tx,
+        );
+        assert!(pex_feed_rx.try_recv().is_err());
+        assert!(intro_rx.try_recv().is_err());
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let dial_sem = Arc::new(Semaphore::new(4));
+        let (internal_tx, _internal_rx) = mpsc::channel(8);
+        for addr in [
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
+            "0.0.0.0:65535".parse::<SocketAddr>().unwrap(),
+            "[::]:0".parse::<SocketAddr>().unwrap(),
+            "224.0.0.1:51413".parse::<SocketAddr>().unwrap(),
+        ] {
+            let res = tokio::time::timeout(
+                Duration::from_millis(200),
+                run_peer_session(
+                    addr,
+                    hp_ih,
+                    peer_id,
+                    1,
+                    false,
+                    cancel_rx.clone(),
+                    Arc::clone(&dial_sem),
+                    Arc::clone(&shared),
+                    Arc::clone(&banned),
+                    Arc::clone(&hp_settings),
+                    internal_tx.clone(),
+                    hp_event_tx.clone(),
+                ),
+            )
+            .await;
+            assert!(res.is_ok(), "run_peer_session hung on bogus peer {addr}");
+            assert!(res.unwrap().is_ok());
+        }
     }
 }

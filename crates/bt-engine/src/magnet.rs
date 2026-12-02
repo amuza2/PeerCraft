@@ -14,6 +14,8 @@ use bt_net::{
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::is_dialable_peer_addr;
+
 const MAX_PARALLEL_METADATA_PEERS: usize = 16;
 
 /// Result of a magnet metadata fetch, delivered back to the engine coordinator.
@@ -220,6 +222,9 @@ async fn fetch_inner(
             let Some(addr) = pending_peers.pop_front() else {
                 break;
             };
+            if !is_dialable_peer_addr(addr) {
+                continue;
+            }
             let wire = Arc::clone(&wire_counters);
             peer_set.spawn(async move {
                 (
@@ -255,7 +260,7 @@ async fn fetch_inner(
                                 ),
                             );
                             for peer in resp.peers {
-                                if seen_peers.insert(peer) {
+                                if is_dialable_peer_addr(peer) && seen_peers.insert(peer) {
                                     pending_peers.push_back(peer);
                                 }
                             }
@@ -274,7 +279,7 @@ async fn fetch_inner(
                 match dht_res {
                     Some(peers) => {
                         for peer in peers {
-                            if seen_peers.insert(peer) {
+                            if is_dialable_peer_addr(peer) && seen_peers.insert(peer) {
                                 pending_peers.push_back(peer);
                             }
                         }
