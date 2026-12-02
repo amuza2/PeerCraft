@@ -55,6 +55,8 @@ pub struct SavedTorrent {
     pub sequential_download: bool,
     /// Deterministic 1-based queue position across torrents.
     pub queue_position: usize,
+    /// Per-torrent BEP 5 DHT enabled flag (defaults to `true` on legacy sessions).
+    pub enable_dht: bool,
 }
 
 /// Default config path for Peercraft's session state file.
@@ -270,6 +272,10 @@ fn encode_torrents(entries: &[SavedTorrent]) -> Vec<BencodeValue> {
                     BencodeValue::Int(entry.queue_position as i64),
                 );
             }
+            d.insert(
+                b"enable_dht".to_vec(),
+                BencodeValue::Int(i64::from(entry.enable_dht)),
+            );
             BencodeValue::Dict(d)
         })
         .collect()
@@ -480,6 +486,10 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             .and_then(BencodeValue::as_int)
             .map(|v| v.max(0) as usize)
             .unwrap_or(0);
+        let enable_dht = d
+            .get(b"enable_dht".as_slice())
+            .and_then(BencodeValue::as_int)
+            .is_none_or(|v| v != 0);
 
         out.push(SavedTorrent {
             torrent_bytes,
@@ -496,6 +506,7 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             custom_trackers,
             sequential_download,
             queue_position,
+            enable_dht,
         });
     }
     out
@@ -552,6 +563,7 @@ mod tests {
                 custom_trackers: vec!["http://tracker.example.com/announce".to_owned()],
                 sequential_download: true,
                 queue_position: 1,
+                enable_dht: true,
             },
             SavedTorrent {
                 torrent_bytes: None,
@@ -570,6 +582,7 @@ mod tests {
                 custom_trackers: Vec::new(),
                 sequential_download: false,
                 queue_position: 2,
+                enable_dht: false,
             },
         ];
 
@@ -691,6 +704,37 @@ mod tests {
         let legacy = load_session_state(&path);
         assert!(legacy.bad_peer_cooldowns.is_empty());
         assert_eq!(legacy.transport_mode, None);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_session_without_enable_dht_defaults_to_true() {
+        let path = std::env::temp_dir().join(format!(
+            "peercraft-session-legacy-dht-{}.bencode",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let mut item = BTreeMap::new();
+        item.insert(
+            b"torrent_bytes".to_vec(),
+            BencodeValue::Bytes(b"legacy-bytes".to_vec()),
+        );
+        item.insert(
+            b"download_dir".to_vec(),
+            BencodeValue::Bytes(b"/tmp/downloads".to_vec()),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"torrents".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(item)]),
+        );
+        fs::write(&path, BencodeValue::Dict(root).encode()).unwrap();
+
+        let loaded = load_session(&path);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].enable_dht);
 
         let _ = fs::remove_file(&path);
     }

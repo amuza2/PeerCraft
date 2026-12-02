@@ -386,7 +386,8 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings) {
                 ui.add_enabled(
                     settings.alt_upload_when_not_downloading,
                     egui::DragValue::new(&mut settings.alt_upload_kbps).range(0..=1_000_000),
-                );
+                )
+                .on_hover_text("0 = unlimited");
             });
         });
     });

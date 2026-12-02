@@ -43,6 +43,7 @@ use tokio::time::{interval, timeout};
 
 use crate::choker::{Choker, RECHOKE_INTERVAL};
 use crate::magnet::{log_event, spawn_metadata_fetcher, MetadataOutcome};
+pub use crate::rate_limit::is_local_peer_addr;
 use crate::rate_limit::TokenBucketLimiter;
 use crate::session::{
     load_session_state, load_settings, save_session_state, save_settings, SavedTorrent,
@@ -507,6 +508,9 @@ struct EngineResources {
     bad_peer_cooldowns: SharedBadPeerCooldowns,
     down_limiter: TokenBucketLimiter,
     up_limiter: TokenBucketLimiter,
+    /// Live broadcast of `EngineSettings::limit_local_peer_bandwidth` so local peers waiting
+    /// on a global limiter wake immediately when local bandwidth limiting is disabled.
+    local_limit_tx: Arc<watch::Sender<bool>>,
     traffic: SharedTraffic,
     lsd_announce_tx: mpsc::Sender<InfoHash>,
     utp_mux: Option<UtpMux>,
@@ -569,6 +573,8 @@ pub struct EngineHandle {
     dht: SharedDht,
     registry: SharedRegistry,
     traffic: SharedTraffic,
+    settings: SharedSettings,
+    up_limiter: TokenBucketLimiter,
 }
 
 impl EngineHandle {
@@ -631,6 +637,12 @@ impl EngineHandle {
         *lock_dht(&self.dht) = client;
     }
 
+    /// Returns the live effective global upload cap in bytes/sec (`0` = unlimited),
+    /// reflecting `alt_upload_when_not_downloading` / `alt_upload_kbps` transitions.
+    pub fn effective_upload_rate_limit_bps(&self) -> u64 {
+        self.up_limiter.rate_bps()
+    }
+
     /// Builds a BEP 53 magnet URI for `info_hash` using its live name and tracker list
     /// (including manually added trackers).
     pub fn torrent_magnet_uri(&self, info_hash: InfoHash) -> Option<String> {
@@ -671,7 +683,11 @@ impl EngineHandle {
         let (tx, rx) = oneshot::channel();
         let peer_id = self.peer_id;
         let port = self.listen_addr.map_or(6881, |a| a.port());
-        let dht = lock_dht(&self.dht).clone();
+        let dht = if lock_settings(&self.settings).enable_dht_new_torrents {
+            lock_dht(&self.dht).clone()
+        } else {
+            None
+        };
         let wire_counters = self.traffic.wire();
         let event_tx = self.event_tx.clone();
         tokio::spawn(async move {
@@ -742,6 +758,9 @@ struct SharedDownloadState {
     peer_up_speeds: HashMap<SocketAddr, SpeedWindow>,
     choker: Choker,
     disconnected_peers: HashSet<SocketAddr>,
+    /// Peer IPs discovered via BEP 14 Local Peer Discovery (LSD), treated as local peers
+    /// for `limit_local_peer_bandwidth`.
+    lsd_local_peers: HashSet<IpAddr>,
     have_tx: broadcast::Sender<u32>,
     block_event_tx: broadcast::Sender<BlockEvent>,
     peer_feed_tx: broadcast::Sender<SocketAddr>,
@@ -768,6 +787,7 @@ struct SharedDownloadState {
     dead_trackers: SharedDeadTrackers,
     global_down_limiter: TokenBucketLimiter,
     global_up_limiter: TokenBucketLimiter,
+    local_limit_tx: Arc<watch::Sender<bool>>,
     torrent_down_limiter: TokenBucketLimiter,
     torrent_up_limiter: TokenBucketLimiter,
     traffic: SharedTraffic,
@@ -787,6 +807,10 @@ impl SharedDownloadState {
             self.status,
             TorrentStatus::Stopped | TorrentStatus::Paused | TorrentStatus::Queued
         )
+    }
+
+    fn is_local_peer(&self, addr: SocketAddr) -> bool {
+        is_local_peer_addr(addr.ip()) || self.lsd_local_peers.contains(&addr.ip())
     }
 
     fn begin_new_run(&mut self) -> u64 {
@@ -1565,6 +1589,7 @@ impl TorrentEngine {
             };
 
         let (lsd_announce_tx, lsd_announce_rx) = mpsc::channel::<InfoHash>(128);
+        let (local_limit_tx, _) = watch::channel(initial_settings.limit_local_peer_bandwidth);
         let engine_res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
             tracker_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TRACKER_ANNOUNCES)),
@@ -1574,8 +1599,11 @@ impl TorrentEngine {
                 initial_settings.max_download_kbps.saturating_mul(1024),
             ),
             up_limiter: TokenBucketLimiter::new(
-                initial_settings.max_upload_kbps.saturating_mul(1024),
+                initial_settings
+                    .effective_upload_kbps(false)
+                    .saturating_mul(1024),
             ),
+            local_limit_tx: Arc::new(local_limit_tx),
             traffic,
             lsd_announce_tx,
             utp_mux,
@@ -1762,6 +1790,7 @@ impl TorrentEngine {
                             downloaded_bytes: saved.downloaded_bytes,
                             custom_trackers: saved.custom_trackers,
                             file_priorities: saved.file_priorities,
+                            enable_dht: saved.enable_dht,
                         });
                         add_torrent_bytes_with_desired(
                             &bytes,
@@ -1784,6 +1813,7 @@ impl TorrentEngine {
                         handle_add_magnet(
                             &uri,
                             opts,
+                            saved.enable_dht,
                             peer_id,
                             effective_port,
                             &dht_coord,
@@ -1819,6 +1849,7 @@ impl TorrentEngine {
                     &event_tx_bg,
                     &snapshot_tx,
                 );
+                sync_global_upload_limit(&torrents, &settings_coord, &res_coord.up_limiter);
             }
 
             loop {
@@ -1951,6 +1982,7 @@ impl TorrentEngine {
                                 }
                             }
                         }
+                        sync_global_upload_limit(&torrents, &settings_coord, &res_coord.up_limiter);
                         let dht_nodes = current_dht_nodes(&dht_coord);
                         if dht_nodes != last_dht_nodes {
                             last_dht_nodes = dht_nodes;
@@ -2064,9 +2096,12 @@ impl TorrentEngine {
                                     download_dir,
                                     ..AddTorrentOptions::default()
                                 };
+                                let initial_enable_dht =
+                                    lock_settings(&settings_coord).enable_dht_new_torrents;
                                 handle_add_magnet(
                                     &uri,
                                     opts,
+                                    initial_enable_dht,
                                     peer_id,
                                     effective_port,
                                     &dht_coord,
@@ -2080,9 +2115,12 @@ impl TorrentEngine {
                                 should_eval_queue = true;
                             }
                             EngineCommand::AddMagnetConfigured { uri, options } => {
+                                let initial_enable_dht =
+                                    lock_settings(&settings_coord).enable_dht_new_torrents;
                                 handle_add_magnet(
                                     &uri,
                                     options,
+                                    initial_enable_dht,
                                     peer_id,
                                     effective_port,
                                     &dht_coord,
@@ -2251,6 +2289,13 @@ impl TorrentEngine {
                                     let dedup_tiers = tiers_from_trackers(&new_trackers);
                                     let mut props = props;
                                     props.tracker_tiers = dedup_tiers.clone();
+                                    if entry
+                                        .shared
+                                        .as_ref()
+                                        .is_some_and(|shared| lock_state(shared).meta.info.private)
+                                    {
+                                        props.enable_dht = false;
+                                    }
                                     entry.snapshot.trackers = new_trackers.clone();
                                     entry.snapshot.properties = props.clone();
                                     if let Some(ref shared) = entry.shared {
@@ -3170,12 +3215,20 @@ impl TorrentEngine {
                                 } else {
                                     settings.enable_utp = true;
                                 }
-                                let (upnp, nat_pmp, enable_dht, down_bps, up_bps) = (
+                                let (
+                                    upnp,
+                                    nat_pmp,
+                                    enable_dht,
+                                    down_bps,
+                                    up_bps,
+                                    limit_local_peer_bandwidth,
+                                ) = (
                                     settings.enable_upnp,
                                     settings.enable_nat_pmp,
                                     settings.enable_dht,
                                     settings.max_download_kbps.saturating_mul(1024),
                                     settings.max_upload_kbps.saturating_mul(1024),
+                                    settings.limit_local_peer_bandwidth,
                                 );
                                 if let Some(ref sp) = settings_path {
                                     let _ = save_settings(sp, &settings);
@@ -3196,8 +3249,13 @@ impl TorrentEngine {
                                         }
                                     }
                                 }
+                                res_coord.local_limit_tx.send_replace(limit_local_peer_bandwidth);
                                 res_coord.down_limiter.set_rate_bps(down_bps);
-                                res_coord.up_limiter.set_rate_bps(up_bps);
+                                sync_global_upload_limit(
+                                    &torrents,
+                                    &settings_coord,
+                                    &res_coord.up_limiter,
+                                );
                                 for entry in torrents.values() {
                                     if let Some(ref shared) = entry.shared {
                                         let mut st = lock_state(shared);
@@ -3509,12 +3567,18 @@ impl TorrentEngine {
                                                 info_hash,
                                                 "[magnet] retrying metadata fetch".to_owned(),
                                             );
+                                            let magnet_dht = if entry.snapshot.properties.enable_dht
+                                            {
+                                                lock_dht(&dht_coord).clone()
+                                            } else {
+                                                None
+                                            };
                                             entry.task = Some(spawn_metadata_fetcher(
                                                 info_hash,
                                                 entry.magnet_trackers.clone(),
                                                 peer_id,
                                                 effective_port,
-                                                lock_dht(&dht_coord).clone(),
+                                                magnet_dht,
                                                 res_coord.traffic.wire(),
                                                 meta_tx.clone(),
                                                 event_tx_bg.clone(),
@@ -3621,6 +3685,7 @@ impl TorrentEngine {
                                 &snapshot_tx,
                             );
                         }
+                        sync_global_upload_limit(&torrents, &settings_coord, &res_coord.up_limiter);
                         if should_persist {
                             if let Some(ref sp) = session_path {
                                 persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
@@ -3652,6 +3717,8 @@ impl TorrentEngine {
                                     entry.selected_files =
                                         file_prios.iter().map(|p| p.is_wanted()).collect();
                                     let canonical_dir = canonicalize_dir(&entry.download_dir);
+                                    let enable_dht =
+                                        !meta.info.private && entry.snapshot.properties.enable_dht;
                                     let shared = build_shared_state(
                                         meta.clone(),
                                         &canonical_dir,
@@ -3660,6 +3727,7 @@ impl TorrentEngine {
                                         TorrentStatus::Downloading,
                                         TorrentStatus::Downloading,
                                         &file_prios,
+                                        enable_dht,
                                         res_coord.clone(),
                                     );
                                     lock_registry(&reg_coord).insert(info_hash, Arc::clone(&shared));
@@ -3675,6 +3743,7 @@ impl TorrentEngine {
                                     entry.snapshot.trackers = build_initial_trackers(&meta);
                                     entry.snapshot.properties = TorrentProperties {
                                         tracker_tiers: meta.tracker_tiers(),
+                                        enable_dht,
                                         ..TorrentProperties::default()
                                     };
                                     entry.snapshot.save_dir = canonical_dir.clone();
@@ -3719,6 +3788,11 @@ impl TorrentEngine {
                                         &event_tx_bg,
                                         &snapshot_tx,
                                     );
+                                    sync_global_upload_limit(
+                                        &torrents,
+                                        &settings_coord,
+                                        &res_coord.up_limiter,
+                                    );
                                     if let Some(ref sp) = session_path {
                                         persist_torrents(sp, &torrents, &dht_coord, &res_coord, &settings_coord);
                                     }
@@ -3748,6 +3822,11 @@ impl TorrentEngine {
                                         &internal_tx,
                                         &event_tx_bg,
                                         &snapshot_tx,
+                                    );
+                                    sync_global_upload_limit(
+                                        &torrents,
+                                        &settings_coord,
+                                        &res_coord.up_limiter,
                                     );
                                 }
                             }
@@ -3809,6 +3888,11 @@ impl TorrentEngine {
                                     &event_tx_bg,
                                     &snapshot_tx,
                                 );
+                                sync_global_upload_limit(
+                                    &torrents,
+                                    &settings_coord,
+                                    &res_coord.up_limiter,
+                                );
                             }
                             if status_changed || pieces_changed {
                                 if let Some(ref sp) = session_path {
@@ -3832,6 +3916,8 @@ impl TorrentEngine {
             dht: shared_dht,
             registry,
             traffic: engine_res.traffic,
+            settings: shared_settings,
+            up_limiter: engine_res.up_limiter,
         }
     }
 }
@@ -3916,6 +4002,12 @@ fn persist_torrents(
                 };
             let custom_trackers: Vec<String> =
                 m.snapshot.trackers.iter().map(|t| t.url.clone()).collect();
+            let enable_dht = if let Some(ref shared) = m.shared {
+                let st = lock_state(shared);
+                st.properties.enable_dht && !st.meta.info.private
+            } else {
+                m.snapshot.properties.enable_dht
+            };
             SavedTorrent {
                 torrent_bytes: m.torrent_bytes.clone(),
                 magnet_uri: m.magnet_uri.clone(),
@@ -3931,6 +4023,7 @@ fn persist_torrents(
                 custom_trackers,
                 sequential_download: m.snapshot.sequential_download,
                 queue_position: m.snapshot.queue_position,
+                enable_dht,
             }
         })
         .collect();
@@ -4076,6 +4169,7 @@ fn build_shared_state(
     status: TorrentStatus,
     desired_status: TorrentStatus,
     file_priorities: &[FilePriority],
+    enable_dht: bool,
     res: EngineResources,
 ) -> Arc<Mutex<SharedDownloadState>> {
     let num_pieces = meta.num_pieces();
@@ -4084,6 +4178,7 @@ fn build_shared_state(
     let wanted_pieces = wanted_bitfield_from_priorities(&piece_priorities);
     let properties = TorrentProperties {
         tracker_tiers: meta.tracker_tiers(),
+        enable_dht: enable_dht && !meta.info.private,
         ..TorrentProperties::default()
     };
     let (have_tx, _) = broadcast::channel(256);
@@ -4123,6 +4218,7 @@ fn build_shared_state(
         peer_up_speeds: HashMap::new(),
         choker: Choker::new(),
         disconnected_peers: HashSet::new(),
+        lsd_local_peers: HashSet::new(),
         have_tx,
         block_event_tx,
         peer_feed_tx,
@@ -4141,6 +4237,7 @@ fn build_shared_state(
         dead_trackers: res.dead_trackers,
         global_down_limiter: res.down_limiter,
         global_up_limiter: res.up_limiter,
+        local_limit_tx: res.local_limit_tx,
         torrent_down_limiter: TokenBucketLimiter::new(0),
         torrent_up_limiter: TokenBucketLimiter::new(0),
         traffic: res.traffic,
@@ -4350,6 +4447,7 @@ fn handle_add_torrent_file(
 fn handle_add_magnet(
     uri: &str,
     options: AddTorrentOptions,
+    initial_enable_dht: bool,
     peer_id: PeerId,
     listen_port: u16,
     dht: &SharedDht,
@@ -4415,6 +4513,7 @@ fn handle_add_magnet(
                 files: Vec::new(),
                 properties: TorrentProperties {
                     tracker_tiers: magnet_trackers.iter().map(|u| vec![u.clone()]).collect(),
+                    enable_dht: initial_enable_dht,
                     ..TorrentProperties::default()
                 },
                 sequential_download: options.sequential_download,
@@ -4429,12 +4528,17 @@ fn handle_add_magnet(
                         magnet_trackers.len()
                     ),
                 );
+                let magnet_dht = if initial_enable_dht {
+                    lock_dht(dht).clone()
+                } else {
+                    None
+                };
                 Some(spawn_metadata_fetcher(
                     info_hash,
                     magnet_trackers.clone(),
                     peer_id,
                     listen_port,
-                    lock_dht(dht).clone(),
+                    magnet_dht,
                     traffic.wire(),
                     meta_tx.clone(),
                     event_tx.clone(),
@@ -4488,6 +4592,7 @@ struct FastResumeData {
     downloaded_bytes: u64,
     custom_trackers: Vec<String>,
     file_priorities: Vec<FilePriority>,
+    enable_dht: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4578,8 +4683,14 @@ fn add_torrent_bytes_with_desired(
             let selected_files: Vec<bool> = file_priorities.iter().map(|p| p.is_wanted()).collect();
             let files = build_file_snapshots(&meta, &file_priorities);
             let trackers = build_initial_trackers(&meta);
+            let initial_enable_dht = !meta.info.private
+                && fast_resume.as_ref().map_or_else(
+                    || lock_settings(settings).enable_dht_new_torrents,
+                    |fr| fr.enable_dht,
+                );
             let properties = TorrentProperties {
                 tracker_tiers: meta.tracker_tiers(),
+                enable_dht: initial_enable_dht,
                 ..TorrentProperties::default()
             };
             let canonical_dir = canonicalize_dir(&options.download_dir);
@@ -4592,6 +4703,7 @@ fn add_torrent_bytes_with_desired(
                 TorrentStatus::Checking,
                 desired_after_check,
                 &file_priorities,
+                initial_enable_dht,
                 res.clone(),
             );
 
@@ -5211,12 +5323,17 @@ fn evaluate_queue(
             } else {
                 entry.desired_status = TorrentStatus::Downloading;
                 entry.snapshot.status = TorrentStatus::FetchingMetadata;
+                let magnet_dht = if entry.snapshot.properties.enable_dht {
+                    lock_dht(dht_coord).clone()
+                } else {
+                    None
+                };
                 entry.task = Some(spawn_metadata_fetcher(
                     ih,
                     entry.magnet_trackers.clone(),
                     peer_id,
                     effective_port,
-                    lock_dht(dht_coord).clone(),
+                    magnet_dht,
                     traffic.wire(),
                     meta_tx.clone(),
                     event_tx.clone(),
@@ -5609,7 +5726,8 @@ fn dispatch_lsd_announcement(
             continue;
         }
         let (skip, tx) = {
-            let st = lock_state(&shared);
+            let mut st = lock_state(&shared);
+            st.lsd_local_peers.insert(ann.peer_addr.ip());
             (
                 st.peers.contains_key(&ann.peer_addr) || st.is_on_bad_peer_cooldown(&ann.peer_addr),
                 st.peer_feed_tx.clone(),
@@ -5933,27 +6051,90 @@ async fn maybe_send_pex_update(
     Ok(true)
 }
 
-/// Acquires `bytes` from both the global and per-torrent [`TokenBucketLimiter`]s,
+/// Returns `true` if any managed torrent is actively downloading wanted pieces or fetching metadata.
+fn has_active_downloads(torrents: &HashMap<InfoHash, ManagedTorrent>) -> bool {
+    torrents.values().any(|entry| {
+        matches!(
+            entry.snapshot.status,
+            TorrentStatus::Downloading | TorrentStatus::FetchingMetadata
+        )
+    })
+}
+
+/// Synchronizes the global upload [`TokenBucketLimiter`] with `settings.max_upload_kbps`
+/// or `settings.alt_upload_kbps` (when `alt_upload_when_not_downloading` is enabled and no
+/// torrent is actively downloading).
+fn sync_global_upload_limit(
+    torrents: &HashMap<InfoHash, ManagedTorrent>,
+    settings: &SharedSettings,
+    up_limiter: &TokenBucketLimiter,
+) -> u64 {
+    let target_bps = {
+        let s = lock_settings(settings);
+        s.effective_upload_kbps(has_active_downloads(torrents))
+            .saturating_mul(1024)
+    };
+    if up_limiter.rate_bps() != target_bps {
+        up_limiter.set_rate_bps(target_bps);
+    }
+    target_bps
+}
+
+/// Returns `true` if the global token-bucket limiters should be enforced for `peer_addr`.
+/// Local peers (loopback, RFC 1918, link-local, or BEP 14 LSD-discovered) bypass the global
+/// limiters when `EngineSettings::limit_local_peer_bandwidth` is `false`.
+fn should_apply_global_limit(
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    settings: &SharedSettings,
+    peer_addr: SocketAddr,
+) -> bool {
+    if lock_settings(settings).limit_local_peer_bandwidth {
+        return true;
+    }
+    !lock_state(shared).is_local_peer(peer_addr)
+}
+
+/// Acquires `bytes` from the global (unless bypassed for a local peer with
+/// `limit_local_peer_bandwidth = false`) and per-torrent [`TokenBucketLimiter`]s,
 /// aborting immediately if `cancel_rx` fires.
 async fn acquire_bandwidth(
     shared: &Arc<Mutex<SharedDownloadState>>,
+    settings: &SharedSettings,
+    peer_addr: SocketAddr,
     bytes: usize,
     is_upload: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> bool {
-    let (global_lim, torrent_lim) = {
+    let apply_global = should_apply_global_limit(shared, settings, peer_addr);
+    let (global_lim, torrent_lim, mut local_limit_rx, is_local) = {
         let st = lock_state(shared);
-        if is_upload {
+        let is_local = st.is_local_peer(peer_addr);
+        let (global_lim, torrent_lim) = if is_upload {
             (st.global_up_limiter.clone(), st.torrent_up_limiter.clone())
         } else {
             (
                 st.global_down_limiter.clone(),
                 st.torrent_down_limiter.clone(),
             )
-        }
+        };
+        (
+            global_lim,
+            torrent_lim,
+            st.local_limit_tx.subscribe(),
+            is_local,
+        )
     };
-    if !global_lim.acquire(bytes, cancel_rx).await {
-        return false;
+    if apply_global {
+        if is_local {
+            if !global_lim
+                .acquire_while(bytes, cancel_rx, &mut local_limit_rx)
+                .await
+            {
+                return false;
+            }
+        } else if !global_lim.acquire(bytes, cancel_rx).await {
+            return false;
+        }
     }
     torrent_lim.acquire(bytes, cancel_rx).await
 }
@@ -5970,12 +6151,21 @@ fn compute_pipeline_depth(rate_bps: u64, active_peers: usize) -> usize {
 }
 
 /// Computes the live per-peer block pipeline depth for `shared` from the tighter of the
-/// global and per-torrent download limiters (`0` = unlimited).
-fn effective_pipeline_depth(shared: &Arc<Mutex<SharedDownloadState>>) -> usize {
+/// global (when applicable to `peer_addr`) and per-torrent download limiters (`0` = unlimited).
+fn effective_pipeline_depth(
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    settings: &SharedSettings,
+    peer_addr: SocketAddr,
+) -> usize {
+    let apply_global = should_apply_global_limit(shared, settings, peer_addr);
     let (global_rate, torrent_rate, active_peers) = {
         let st = lock_state(shared);
         (
-            st.global_down_limiter.rate_bps(),
+            if apply_global {
+                st.global_down_limiter.rate_bps()
+            } else {
+                0
+            },
             st.torrent_down_limiter.rate_bps(),
             st.peers.len(),
         )
@@ -6158,7 +6348,16 @@ async fn handle_inbound_seeding_peer(
                 length,
             } => {
                 if !peer_state.am_choking && length > 0 && length <= DEFAULT_BLOCK_SIZE {
-                    if !acquire_bandwidth(&shared, length as usize, true, &mut cancel_rx).await {
+                    if !acquire_bandwidth(
+                        &shared,
+                        &settings,
+                        addr,
+                        length as usize,
+                        true,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
                         break;
                     }
                     serve_upload_request(
@@ -7673,7 +7872,15 @@ async fn run_peer_session(
                         && length > 0
                         && (length as usize) <= MAX_UPLOAD_BLOCK_LEN
                     {
-                        if !acquire_bandwidth(&shared, length as usize, true, &mut cancel_rx).await
+                        if !acquire_bandwidth(
+                            &shared,
+                            &settings,
+                            addr,
+                            length as usize,
+                            true,
+                            &mut cancel_rx,
+                        )
+                        .await
                         {
                             break;
                         }
@@ -7967,7 +8174,7 @@ async fn run_peer_session(
 
                     // Dynamically clamp in-flight block requests to the active download cap,
                     // skipping any blocks already received by another endgame peer.
-                    let pipeline_depth = effective_pipeline_depth(&shared);
+                    let pipeline_depth = effective_pipeline_depth(&shared, &settings, addr);
                     while in_flight_blocks < pipeline_depth && next_to_send < blocks.len() {
                         if local_done[next_to_send] {
                             next_to_send += 1;
@@ -8143,7 +8350,15 @@ async fn run_peer_session(
                             begin,
                             block,
                         })) if index == piece_idx => {
-                            if !acquire_bandwidth(&shared, block.len(), false, &mut cancel_rx).await
+                            if !acquire_bandwidth(
+                                &shared,
+                                &settings,
+                                addr,
+                                block.len(),
+                                false,
+                                &mut cancel_rx,
+                            )
+                            .await
                             {
                                 conn_broken = true;
                                 break;
@@ -8303,6 +8518,8 @@ async fn run_peer_session(
                             {
                                 if !acquire_bandwidth(
                                     &shared,
+                                    &settings,
+                                    addr,
                                     length as usize,
                                     true,
                                     &mut cancel_rx,
@@ -8370,8 +8587,15 @@ async fn run_peer_session(
                         }
                         Ok(Ok(other)) => {
                             if let PeerMessage::Piece { ref block, .. } = other {
-                                if !acquire_bandwidth(&shared, block.len(), false, &mut cancel_rx)
-                                    .await
+                                if !acquire_bandwidth(
+                                    &shared,
+                                    &settings,
+                                    addr,
+                                    block.len(),
+                                    false,
+                                    &mut cancel_rx,
+                                )
+                                .await
                                 {
                                     conn_broken = true;
                                     break;
@@ -8477,7 +8701,16 @@ async fn run_peer_session(
             } => {
                 if !peer_state.am_choking && length > 0 && (length as usize) <= MAX_UPLOAD_BLOCK_LEN
                 {
-                    if !acquire_bandwidth(&shared, length as usize, true, &mut cancel_rx).await {
+                    if !acquire_bandwidth(
+                        &shared,
+                        &settings,
+                        addr,
+                        length as usize,
+                        true,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
                         break;
                     }
                     serve_upload_request(
@@ -10581,6 +10814,7 @@ mod tests {
         let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
 
         let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let (local_limit_tx, _) = watch::channel(false);
         let res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
             tracker_sem: Arc::new(Semaphore::new(4)),
@@ -10588,6 +10822,7 @@ mod tests {
             bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             down_limiter: TokenBucketLimiter::new(0),
             up_limiter: TokenBucketLimiter::new(0),
+            local_limit_tx: Arc::new(local_limit_tx),
             traffic: Arc::new(EngineTraffic::new()),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
@@ -10600,6 +10835,7 @@ mod tests {
             TorrentStatus::Downloading,
             TorrentStatus::Downloading,
             &[FilePriority::Normal],
+            true,
             res,
         );
         let banned: BannedIps = Arc::new(Mutex::new(HashSet::new()));
@@ -10858,6 +11094,7 @@ mod tests {
 
     fn tracker_test_state(meta: Metainfo) -> Arc<Mutex<SharedDownloadState>> {
         let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let (local_limit_tx, _) = watch::channel(false);
         let res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
             tracker_sem: Arc::new(Semaphore::new(4)),
@@ -10865,6 +11102,7 @@ mod tests {
             bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             down_limiter: TokenBucketLimiter::new(0),
             up_limiter: TokenBucketLimiter::new(0),
+            local_limit_tx: Arc::new(local_limit_tx),
             traffic: Arc::new(EngineTraffic::new()),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
@@ -10877,6 +11115,7 @@ mod tests {
             TorrentStatus::Downloading,
             TorrentStatus::Downloading,
             &[FilePriority::Normal],
+            true,
             res,
         )
     }
@@ -12361,6 +12600,7 @@ mod tests {
 
         let tmp_dir = std::env::temp_dir().join("peercraft_lsd_dispatch_unit");
         let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let (local_limit_tx, _) = watch::channel(false);
         let res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
             tracker_sem: Arc::new(Semaphore::new(4)),
@@ -12368,6 +12608,7 @@ mod tests {
             bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             down_limiter: TokenBucketLimiter::new(0),
             up_limiter: TokenBucketLimiter::new(0),
+            local_limit_tx: Arc::new(local_limit_tx),
             traffic: Arc::new(EngineTraffic::new()),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
@@ -12381,6 +12622,7 @@ mod tests {
             TorrentStatus::Downloading,
             TorrentStatus::Downloading,
             &[FilePriority::Normal],
+            true,
             res.clone(),
         );
         let private_shared = build_shared_state(
@@ -12391,6 +12633,7 @@ mod tests {
             TorrentStatus::Downloading,
             TorrentStatus::Downloading,
             &[FilePriority::Normal],
+            true,
             res,
         );
 
@@ -12963,9 +13206,11 @@ mod tests {
         let engine = TorrentEngine::spawn(0);
         let mut events = engine.subscribe_events();
 
-        // Phase 1: Apply 200 kB/s (204,800 B/s) download cap before adding torrent.
+        // Phase 1: Apply 200 kB/s (204,800 B/s) download cap before adding torrent
+        // (enforcing limits on loopback peer via `limit_local_peer_bandwidth: true`).
         let throttled_settings = EngineSettings {
             max_download_kbps: 200,
+            limit_local_peer_bandwidth: true,
             ..EngineSettings::default()
         };
         engine
@@ -13099,6 +13344,7 @@ mod tests {
         let info_hash = meta.info_hash;
 
         let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let (local_limit_tx, _) = watch::channel(false);
         let traffic = Arc::new(EngineTraffic::new());
         let res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
@@ -13107,6 +13353,7 @@ mod tests {
             bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             down_limiter: TokenBucketLimiter::new(0),
             up_limiter: TokenBucketLimiter::new(0),
+            local_limit_tx: Arc::new(local_limit_tx),
             traffic: Arc::clone(&traffic),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
@@ -13119,6 +13366,7 @@ mod tests {
             TorrentStatus::Downloading,
             TorrentStatus::Downloading,
             &[FilePriority::Normal],
+            true,
             res,
         );
         let dht: SharedDht = Arc::new(Mutex::new(None));
@@ -13225,6 +13473,7 @@ mod tests {
         fs::create_dir_all(&tmp_dir).unwrap();
 
         let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let (local_limit_tx, _) = watch::channel(false);
         let traffic = Arc::new(EngineTraffic::new());
         let dht: SharedDht = Arc::new(Mutex::new(None));
         let res = EngineResources {
@@ -13234,6 +13483,7 @@ mod tests {
             bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             down_limiter: TokenBucketLimiter::new(0),
             up_limiter: TokenBucketLimiter::new(0),
+            local_limit_tx: Arc::new(local_limit_tx),
             traffic: Arc::clone(&traffic),
             lsd_announce_tx: lsd_tx,
             utp_mux: None,
@@ -13246,6 +13496,7 @@ mod tests {
             TorrentStatus::Downloading,
             TorrentStatus::Downloading,
             &[FilePriority::Normal],
+            true,
             res,
         );
 
@@ -13403,5 +13654,111 @@ mod tests {
 
         drop(st);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lsd_discovered_peer_is_marked_local_and_respects_limit_local_peer_bandwidth() {
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(65_536));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"lsd_local_bw.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(65_536));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11; 20]));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+
+        let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let (local_limit_tx, _) = watch::channel(false);
+        let res = EngineResources {
+            global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(4)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
+            bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            down_limiter: TokenBucketLimiter::new(32 * 1024),
+            up_limiter: TokenBucketLimiter::new(32 * 1024),
+            local_limit_tx: Arc::new(local_limit_tx),
+            traffic: Arc::new(EngineTraffic::new()),
+            lsd_announce_tx: lsd_tx,
+            utp_mux: None,
+        };
+        let shared = build_shared_state(
+            meta.clone(),
+            Path::new("/tmp"),
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            true,
+            res,
+        );
+
+        let registry: SharedRegistry = Arc::new(Mutex::new(HashMap::new()));
+        lock_registry(&registry).insert(meta.info_hash, Arc::clone(&shared));
+        let banned: BannedIps = Arc::new(Mutex::new(HashSet::new()));
+        let settings: SharedSettings = Arc::new(Mutex::new(EngineSettings {
+            enable_lpd: true,
+            limit_local_peer_bandwidth: false,
+            ..EngineSettings::default()
+        }));
+        let (event_tx, _event_rx) = broadcast::channel(16);
+
+        let lsd_peer: SocketAddr = "198.51.100.42:51413".parse().unwrap();
+        let lsd_peer_inbound: SocketAddr = "198.51.100.42:60123".parse().unwrap();
+        let remote_peer: SocketAddr = "198.51.100.99:51413".parse().unwrap();
+        let loopback_peer: SocketAddr = "127.0.0.1:51413".parse().unwrap();
+
+        // Before LSD announcement, public IP is remote.
+        assert!(!lock_state(&shared).is_local_peer(lsd_peer));
+        assert!(should_apply_global_limit(&shared, &settings, lsd_peer));
+        assert!(!should_apply_global_limit(
+            &shared,
+            &settings,
+            loopback_peer
+        ));
+        assert_eq!(
+            effective_pipeline_depth(&shared, &settings, loopback_peer),
+            PIPELINE_DEPTH
+        );
+
+        // Dispatch BEP 14 LSD announcement from `198.51.100.42:51413`.
+        let ann = LsdAnnouncement {
+            peer_addr: lsd_peer,
+            port: lsd_peer.port(),
+            info_hashes: vec![meta.info_hash],
+            cookie: Some("local-bw-test".to_owned()),
+        };
+        assert_eq!(
+            dispatch_lsd_announcement(&ann, &registry, &banned, &settings, &event_tx),
+            1
+        );
+
+        // Now both the announced port and any inbound port from that IP are treated as local.
+        assert!(lock_state(&shared).is_local_peer(lsd_peer));
+        assert!(lock_state(&shared).is_local_peer(lsd_peer_inbound));
+        assert!(!lock_state(&shared).is_local_peer(remote_peer));
+
+        // With `limit_local_peer_bandwidth = false`, LSD peer bypasses global cap & pipeline clamp.
+        assert!(!should_apply_global_limit(&shared, &settings, lsd_peer));
+        assert!(!should_apply_global_limit(
+            &shared,
+            &settings,
+            lsd_peer_inbound
+        ));
+        assert!(should_apply_global_limit(&shared, &settings, remote_peer));
+        assert_eq!(
+            effective_pipeline_depth(&shared, &settings, lsd_peer),
+            PIPELINE_DEPTH
+        );
+        assert!(effective_pipeline_depth(&shared, &settings, remote_peer) < PIPELINE_DEPTH);
+
+        // Flipping `limit_local_peer_bandwidth = true` enforces global limit on local & LSD peers.
+        lock_settings(&settings).limit_local_peer_bandwidth = true;
+        assert!(should_apply_global_limit(&shared, &settings, lsd_peer));
+        assert!(should_apply_global_limit(&shared, &settings, loopback_peer));
+        assert!(effective_pipeline_depth(&shared, &settings, lsd_peer) < PIPELINE_DEPTH);
     }
 }

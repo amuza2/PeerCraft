@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bt_core::{
     sha1, BencodeValue, Bitfield, EngineCommand, EngineEvent, EngineSettings, InfoHash, Metainfo,
-    PeerMessage, TorrentStatus, TransportMode,
+    PeerMessage, TorrentProperties, TorrentStatus, TransportMode,
 };
 use bt_engine::{EngineHandle, TorrentEngine};
 use bt_net::{PeerConnection, PeerStream, UtpMux};
@@ -48,6 +48,7 @@ fn test_settings(mode: TransportMode, down_kbps: u64, up_kbps: u64) -> EngineSet
         transport_mode: mode,
         max_download_kbps: down_kbps,
         max_upload_kbps: up_kbps,
+        limit_local_peer_bandwidth: true,
         ..EngineSettings::default()
     }
 }
@@ -1422,6 +1423,866 @@ async fn corrupt_peer_escalating_cooldowns_session_ban_and_throughput_rollback()
             "session-banned IP must remain permanently blocked from reconnecting"
         );
 
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+fn build_single_file_torrent_with_private(
+    name: &str,
+    payload: &[u8],
+    piece_len: usize,
+    tracker_url: &str,
+    private: bool,
+) -> (Vec<u8>, Metainfo) {
+    let mut pieces_hashes = Vec::new();
+    for chunk in payload.chunks(piece_len) {
+        pieces_hashes.extend_from_slice(&sha1(chunk));
+    }
+
+    let mut info = BTreeMap::new();
+    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(name.as_bytes().to_vec()),
+    );
+    info.insert(
+        b"piece length".to_vec(),
+        BencodeValue::Int(piece_len as i64),
+    );
+    info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_hashes));
+    if private {
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        BencodeValue::Bytes(tracker_url.as_bytes().to_vec()),
+    );
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let bytes = BencodeValue::Dict(root).encode();
+    let meta = Metainfo::from_bytes(&bytes).expect("valid single-file torrent");
+    (bytes, meta)
+}
+
+#[tokio::test]
+async fn alt_upload_when_not_downloading_switches_between_downloading_seeding_and_settings_updates()
+{
+    let piece_len = 65_536usize;
+    let seed_payload: Vec<u8> = (0..(piece_len * 2))
+        .map(|i| ((i * 17 + 3) % 251) as u8)
+        .collect();
+    let dl_payload: Vec<u8> = (0..(piece_len * 2))
+        .map(|i| ((i * 29 + 11) % 251) as u8)
+        .collect();
+
+    let dead_tracker = "http://127.0.0.1:1/announce";
+    let (seed_bytes, seed_meta) =
+        build_single_file_torrent("alt_seed.bin", &seed_payload, piece_len, dead_tracker);
+    let (dl_bytes, dl_meta) =
+        build_single_file_torrent("alt_dl.bin", &dl_payload, piece_len, dead_tracker);
+
+    let tmp_dir = unique_temp_dir("alt-upload-switch");
+    // Pre-populate seed file on disk so torrent 1 enters Seeding immediately.
+    fs::write(tmp_dir.join("alt_seed.bin"), &seed_payload).unwrap();
+
+    let engine = TorrentEngine::spawn(0);
+    let mut events = engine.subscribe_events();
+
+    let mut settings = test_settings(TransportMode::TcpOnly, 0, 100);
+    settings.alt_upload_when_not_downloading = true;
+    settings.alt_upload_kbps = 500;
+    apply_settings(&engine, &mut events, settings.clone()).await;
+
+    // With zero active downloads, effective upload cap must use `alt_upload_kbps` (500 KiB/s).
+    assert_eq!(engine.effective_upload_rate_limit_bps(), 500 * 1024);
+
+    // Add pre-seeded torrent -> transitions to Seeding (still zero active downloads).
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: seed_bytes,
+            download_dir: tmp_dir.clone(),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = events.recv().await {
+            if let EngineEvent::StatusChanged {
+                info_hash,
+                status: TorrentStatus::Seeding,
+            } = ev
+            {
+                if info_hash == seed_meta.info_hash {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("pre-seeded torrent should enter Seeding");
+    assert_eq!(
+        engine.effective_upload_rate_limit_bps(),
+        500 * 1024,
+        "seed-only engine must remain on alt_upload_kbps"
+    );
+
+    // Add an incomplete torrent -> transitions to Downloading -> must switch back to `max_upload_kbps` (100 KiB/s).
+    let mut snap_rx = engine.snapshots();
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: dl_bytes,
+            download_dir: tmp_dir.clone(),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if snap_rx
+                .borrow()
+                .torrents
+                .iter()
+                .any(|t| t.info_hash == dl_meta.info_hash && t.status == TorrentStatus::Downloading)
+            {
+                break;
+            }
+            let _ = snap_rx.changed().await;
+        }
+    })
+    .await
+    .expect("incomplete torrent should enter Downloading");
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if engine.effective_upload_rate_limit_bps() == 100 * 1024 {
+                break;
+            }
+            let _ = snap_rx.changed().await;
+        }
+    })
+    .await
+    .expect("starting a download must switch upload cap to max_upload_kbps");
+
+    // Pause the downloading torrent -> zero active downloads -> immediately switches back to `alt_upload_kbps`.
+    engine
+        .send(EngineCommand::Pause(dl_meta.info_hash))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if engine.effective_upload_rate_limit_bps() == 500 * 1024 {
+                break;
+            }
+            let _ = snap_rx.changed().await;
+        }
+    })
+    .await
+    .expect("pausing the only download must switch back to alt_upload_kbps");
+
+    // Resume the downloading torrent -> switches back to `max_upload_kbps`.
+    engine
+        .send(EngineCommand::Resume(dl_meta.info_hash))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if engine.effective_upload_rate_limit_bps() == 100 * 1024 {
+                break;
+            }
+            let _ = snap_rx.changed().await;
+        }
+    })
+    .await
+    .expect("resuming download must switch back to max_upload_kbps");
+
+    // UpdateSettings while downloading: changing `max_upload_kbps` updates live cap immediately.
+    settings.max_upload_kbps = 220;
+    apply_settings(&engine, &mut events, settings.clone()).await;
+    assert_eq!(engine.effective_upload_rate_limit_bps(), 220 * 1024);
+
+    // Remove downloading torrent -> seed-only again -> switches to `alt_upload_kbps` (500 KiB/s).
+    engine
+        .remove_torrent_with_files(dl_meta.info_hash, false)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if engine.effective_upload_rate_limit_bps() == 500 * 1024 {
+                break;
+            }
+            let _ = snap_rx.changed().await;
+        }
+    })
+    .await
+    .expect("removing last active download must switch back to alt_upload_kbps");
+
+    // UpdateSettings while idle/seeding: `alt_upload_kbps = 0` switches to unlimited (0 B/s).
+    settings.alt_upload_kbps = 0;
+    apply_settings(&engine, &mut events, settings.clone()).await;
+    assert_eq!(
+        engine.effective_upload_rate_limit_bps(),
+        0,
+        "alt_upload_kbps = 0 must mean unlimited when not downloading"
+    );
+
+    // Adding a magnet (FetchingMetadata) counts as actively downloading -> switches back to `max_upload_kbps`.
+    let magnet_uri =
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=alt_mag&tr=http%3A%2F%2F127.0.0.1%3A1%2Fannounce";
+    engine
+        .send(EngineCommand::AddMagnet {
+            uri: magnet_uri.to_owned(),
+            download_dir: tmp_dir.clone(),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if engine.effective_upload_rate_limit_bps() == 220 * 1024 {
+                break;
+            }
+            let _ = snap_rx.changed().await;
+        }
+    })
+    .await
+    .expect("FetchingMetadata magnet must count as active download and use max_upload_kbps");
+
+    // Disabling `alt_upload_when_not_downloading` keeps `max_upload_kbps` even after magnet is removed.
+    let mag_hash = InfoHash::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
+    engine
+        .remove_torrent_with_files(mag_hash, false)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if engine.effective_upload_rate_limit_bps() == 0 {
+                break;
+            }
+            let _ = snap_rx.changed().await;
+        }
+    })
+    .await
+    .expect("removing magnet should return to alt_upload_kbps = 0");
+
+    settings.alt_upload_when_not_downloading = false;
+    apply_settings(&engine, &mut events, settings).await;
+    assert_eq!(
+        engine.effective_upload_rate_limit_bps(),
+        220 * 1024,
+        "disabling alt_upload_when_not_downloading must restore max_upload_kbps immediately"
+    );
+
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn enable_dht_new_torrents_controls_new_torrents_preserves_session_and_isolates_private() {
+    let piece_len = 65_536usize;
+    let payload_a = vec![0x11u8; piece_len];
+    let payload_b = vec![0x22u8; piece_len];
+    let payload_c = vec![0x33u8; piece_len];
+    let payload_d = vec![0x44u8; piece_len];
+    let payload_e = vec![0x55u8; piece_len];
+    let dead_tracker = "http://127.0.0.1:1/announce";
+
+    let (bytes_a, meta_a) = build_single_file_torrent_with_private(
+        "pub_a.bin",
+        &payload_a,
+        piece_len,
+        dead_tracker,
+        false,
+    );
+    let (bytes_b, meta_b) = build_single_file_torrent_with_private(
+        "pub_b.bin",
+        &payload_b,
+        piece_len,
+        dead_tracker,
+        false,
+    );
+    let (bytes_c, meta_c) = build_single_file_torrent_with_private(
+        "priv_c.bin",
+        &payload_c,
+        piece_len,
+        dead_tracker,
+        true,
+    );
+    let (bytes_d, meta_d) = build_single_file_torrent_with_private(
+        "pub_d.bin",
+        &payload_d,
+        piece_len,
+        dead_tracker,
+        false,
+    );
+    let (bytes_e, meta_e) = build_single_file_torrent_with_private(
+        "priv_e.bin",
+        &payload_e,
+        piece_len,
+        dead_tracker,
+        true,
+    );
+    let magnet_uri =
+        "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=dht_mag&tr=http%3A%2F%2F127.0.0.1%3A1%2Fannounce";
+    let mag_hash = InfoHash::from_hex("fedcba9876543210fedcba9876543210fedcba98").unwrap();
+
+    let tmp_dir = unique_temp_dir("enable-dht-new-torrents");
+    let session_path = tmp_dir.join("session.bencode");
+    let settings_path = tmp_dir.join("settings.bencode");
+
+    // Seed initial settings with `enable_dht_new_torrents = true` (network DHT kept off for offline test).
+    let mut initial_settings = test_settings(TransportMode::TcpOnly, 0, 0);
+    initial_settings.enable_dht_new_torrents = true;
+    bt_engine::session::save_settings(&settings_path, &initial_settings).unwrap();
+
+    // Session 1: Add public A (gets enable_dht = true) and private C (must stay enable_dht = false),
+    // then flip `enable_dht_new_torrents = false` and add public B + magnet M (both get enable_dht = false).
+    {
+        let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+        let mut events = engine.subscribe_events();
+        let mut snap_rx = engine.snapshots();
+
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: bytes_a,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: bytes_c,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        let snap = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = snap_rx.borrow().clone();
+                if s.torrents.iter().any(|t| t.info_hash == meta_a.info_hash)
+                    && s.torrents.iter().any(|t| t.info_hash == meta_c.info_hash)
+                {
+                    return s;
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("torrents A and C should appear in snapshot");
+
+        let ta = snap
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == meta_a.info_hash)
+            .unwrap();
+        let tc = snap
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == meta_c.info_hash)
+            .unwrap();
+        assert!(
+            ta.properties.enable_dht,
+            "new public torrent must inherit enable_dht_new_torrents = true"
+        );
+        assert!(
+            !tc.properties.enable_dht,
+            "private = 1 torrent must NEVER enable DHT even when enable_dht_new_torrents = true"
+        );
+
+        // Attempting to force enable_dht = true on a private torrent via UpdateTorrentProperties must stay blocked.
+        let mut forced_props = TorrentProperties {
+            enable_dht: true,
+            ..tc.properties.clone()
+        };
+        forced_props.tracker_tiers = vec![vec![dead_tracker.to_owned()]];
+        engine
+            .send(EngineCommand::UpdateTorrentProperties {
+                info_hash: meta_c.info_hash,
+                properties: Box::new(forced_props),
+            })
+            .await
+            .unwrap();
+
+        // Flip `enable_dht_new_torrents = false` and add public B and magnet M.
+        let mut disabled_new = initial_settings.clone();
+        disabled_new.enable_dht_new_torrents = false;
+        apply_settings(&engine, &mut events, disabled_new).await;
+
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: bytes_b,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+        engine
+            .send(EngineCommand::AddMagnet {
+                uri: magnet_uri.to_owned(),
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        let snap2 = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = snap_rx.borrow().clone();
+                if s.torrents.iter().any(|t| t.info_hash == meta_b.info_hash)
+                    && s.torrents.iter().any(|t| t.info_hash == mag_hash)
+                {
+                    return s;
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("torrent B and magnet M should appear in snapshot");
+
+        assert!(
+            snap2
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_a.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "existing torrent A must keep enable_dht = true"
+        );
+        assert!(
+            !snap2
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_b.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "new public torrent B must have enable_dht = false when enable_dht_new_torrents = false"
+        );
+        assert!(
+            !snap2
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == mag_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "new magnet M must have enable_dht = false when enable_dht_new_torrents = false"
+        );
+        assert!(
+            !snap2
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_c.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "private torrent C must remain enable_dht = false even after UpdateTorrentProperties"
+        );
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Session 2: Reload from `session.bencode` while `enable_dht_new_torrents = false` ->
+    // restored A must stay `true`, restored B & M & C must stay `false`, new public D gets `false`,
+    // and flipping back to `true` still keeps new private E at `false`.
+    {
+        let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+        let mut events = engine.subscribe_events();
+        let mut snap_rx = engine.snapshots();
+
+        let restored = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = snap_rx.borrow().clone();
+                if s.torrents.len() == 4 {
+                    return s;
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("all 4 persisted torrents should restore from session.bencode");
+
+        assert!(
+            restored
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_a.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "restored public torrent A must preserve its persisted enable_dht = true despite enable_dht_new_torrents = false"
+        );
+        assert!(
+            !restored
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_b.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "restored public torrent B must preserve its persisted enable_dht = false"
+        );
+        assert!(
+            !restored
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == mag_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "restored magnet M must preserve its persisted enable_dht = false"
+        );
+        assert!(
+            !restored
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_c.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "restored private torrent C must remain enable_dht = false"
+        );
+
+        // Add new public torrent D while `enable_dht_new_torrents = false` -> disabled.
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: bytes_d,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+        let with_d = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = snap_rx.borrow().clone();
+                if s.torrents.iter().any(|t| t.info_hash == meta_d.info_hash) {
+                    return s;
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !with_d
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_d.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht
+        );
+
+        // Flip `enable_dht_new_torrents = true` and add new private torrent E -> must stay blocked.
+        let mut enabled_new = initial_settings;
+        enabled_new.enable_dht_new_torrents = true;
+        apply_settings(&engine, &mut events, enabled_new).await;
+
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: bytes_e,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+        let with_e = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = snap_rx.borrow().clone();
+                if s.torrents.iter().any(|t| t.info_hash == meta_e.info_hash) {
+                    return s;
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !with_e
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == meta_e.info_hash)
+                .unwrap()
+                .properties
+                .enable_dht,
+            "private = 1 torrent E must remain DHT-blocked when enable_dht_new_torrents = true"
+        );
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn limit_local_peer_bandwidth_bypasses_or_enforces_200kbps_cap_on_loopback() {
+    let piece_len = 65_536usize;
+    let num_pieces = 16usize; // 1 MiB
+    let payload: Vec<u8> = (0..(piece_len * num_pieces))
+        .map(|i| ((i * 53 + 13) % 251) as u8)
+        .collect();
+
+    // 1. Download on 127.0.0.1 with 200 KiB/s global cap and `limit_local_peer_bandwidth = false`:
+    //    must bypass the 200 KiB/s cap and finish rapidly while accurately accounting payload + overhead.
+    {
+        let (_, probe) = build_single_file_torrent(
+            "local_bypass.bin",
+            &payload,
+            piece_len,
+            "http://127.0.0.1:1/announce",
+        );
+        let info_hash = probe.info_hash;
+        let seeder = MockSeeder::spawn(
+            ListenKind::TcpOnly,
+            info_hash,
+            payload.clone(),
+            piece_len,
+            *b"-PC0001-LOCALBYP0001",
+            SeederBehavior::default(),
+        )
+        .await;
+        let tracker = MockTracker::spawn(vec![seeder.addr]).await;
+        let (torrent_bytes, _) =
+            build_single_file_torrent("local_bypass.bin", &payload, piece_len, &tracker.url());
+
+        let tmp_dir = unique_temp_dir("local-bw-bypass");
+        let engine = TorrentEngine::spawn(0);
+        let mut events = engine.subscribe_events();
+        let mut settings = test_settings(TransportMode::TcpOnly, 200, 0);
+        settings.limit_local_peer_bandwidth = false;
+        apply_settings(&engine, &mut events, settings).await;
+
+        let started_at = Instant::now();
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = events.recv().await {
+                if let EngineEvent::StatusChanged {
+                    info_hash: ih,
+                    status: TorrentStatus::Seeding,
+                } = ev
+                {
+                    if ih == info_hash {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("bypassed 1 MiB loopback download should finish quickly");
+
+        let elapsed = started_at.elapsed();
+        let throughput_kbps = (payload.len() as f64 / elapsed.as_secs_f64()) / 1024.0;
+        assert!(
+            elapsed < Duration::from_millis(2_000) && throughput_kbps > 500.0,
+            "limit_local_peer_bandwidth = false must bypass 200 KiB/s global cap on 127.0.0.1, got {throughput_kbps:.1} KiB/s in {elapsed:?}"
+        );
+
+        // Wait for 1s metrics snapshot tick and confirm verified payload & wire overhead counters.
+        let mut snap_rx = engine.snapshots();
+        let snap = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = snap_rx.borrow().clone();
+                if s.payload_down_bytes == payload.len() as u64 && s.overhead_down_bytes > 0 {
+                    return s;
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("payload and overhead counters must still be recorded when bypassing global cap");
+        assert_eq!(snap.torrents[0].downloaded_bytes, payload.len() as u64);
+        assert_eq!(fs::read(tmp_dir.join("local_bypass.bin")).unwrap(), payload);
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // 2. Download on 127.0.0.1 with 200 KiB/s global cap and `limit_local_peer_bandwidth = true`:
+    //    must throttle sustained throughput to ~200 KiB/s.
+    {
+        let (_, probe) = build_single_file_torrent(
+            "local_throttled.bin",
+            &payload,
+            piece_len,
+            "http://127.0.0.1:1/announce",
+        );
+        let info_hash = probe.info_hash;
+        let seeder = MockSeeder::spawn(
+            ListenKind::TcpOnly,
+            info_hash,
+            payload.clone(),
+            piece_len,
+            *b"-PC0001-LOCALTHR0001",
+            SeederBehavior::default(),
+        )
+        .await;
+        let tracker = MockTracker::spawn(vec![seeder.addr]).await;
+        let (torrent_bytes, _) =
+            build_single_file_torrent("local_throttled.bin", &payload, piece_len, &tracker.url());
+
+        let tmp_dir = unique_temp_dir("local-bw-throttled");
+        let engine = TorrentEngine::spawn(0);
+        let mut events = engine.subscribe_events();
+        let mut settings = test_settings(TransportMode::TcpOnly, 200, 0);
+        settings.limit_local_peer_bandwidth = true;
+        apply_settings(&engine, &mut events, settings).await;
+
+        let started_at = Instant::now();
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut verified = 0usize;
+        let mut t2: Option<Instant> = None;
+        let mut t12: Option<Instant> = None;
+        timeout(Duration::from_secs(12), async {
+            while let Ok(ev) = events.recv().await {
+                match ev {
+                    EngineEvent::PieceVerified { info_hash: ih, .. } if ih == info_hash => {
+                        verified += 1;
+                        if verified == 2 {
+                            t2 = Some(Instant::now());
+                        } else if verified == 12 {
+                            t12 = Some(Instant::now());
+                        }
+                    }
+                    EngineEvent::StatusChanged {
+                        info_hash: ih,
+                        status: TorrentStatus::Seeding,
+                    } if ih == info_hash => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("throttled 1 MiB loopback download should finish within 12s");
+
+        let steady_secs = t12
+            .unwrap()
+            .saturating_duration_since(t2.unwrap())
+            .as_secs_f64();
+        let steady_kbps = ((10 * piece_len) as f64 / steady_secs) / 1024.0;
+        assert!(
+            (150.0..=250.0).contains(&steady_kbps),
+            "limit_local_peer_bandwidth = true must throttle 127.0.0.1 to ~200 KiB/s, got {steady_kbps:.1} KiB/s"
+        );
+        assert!(started_at.elapsed().as_secs_f64() >= 3.8);
+        assert_eq!(
+            fs::read(tmp_dir.join("local_throttled.bin")).unwrap(),
+            payload
+        );
+
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // 3. Live `UpdateSettings` toggle (`limit_local_peer_bandwidth`: true -> false) mid-upload
+    //    on 127.0.0.1 without reconnecting the peer.
+    {
+        let tmp_dir = unique_temp_dir("local-bw-live-upload");
+        let file_name = "local_live_up.bin";
+        fs::write(tmp_dir.join(file_name), &payload).unwrap();
+        let (torrent_bytes, meta) = build_single_file_torrent(
+            file_name,
+            &payload,
+            piece_len,
+            "http://127.0.0.1:1/announce",
+        );
+        let info_hash = meta.info_hash;
+
+        let engine = TorrentEngine::spawn(0);
+        let mut events = engine.subscribe_events();
+        let mut settings = test_settings(TransportMode::TcpOnly, 0, 200);
+        settings.limit_local_peer_bandwidth = true;
+        apply_settings(&engine, &mut events, settings.clone()).await;
+
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = events.recv().await {
+                if let EngineEvent::StatusChanged {
+                    info_hash: ih,
+                    status: TorrentStatus::Seeding,
+                } = ev
+                {
+                    if ih == info_hash {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("seeder should enter Seeding");
+
+        let listen_addr = engine.listen_addr().expect("TCP listen addr");
+        let mut conn = PeerConnection::connect(listen_addr, info_hash, *b"-PC0001-LOCALUP00001")
+            .await
+            .expect("connect TCP leecher");
+        conn.send(&PeerMessage::Interested).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(conn.recv().await.unwrap(), PeerMessage::Unchoke) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("seeder must unchoke leecher");
+
+        // Drain initial 50 KiB burst (4 blocks), then pull 20 blocks (320 KiB) under 200 KiB/s cap.
+        pull_blocks_pipelined(&mut conn, 0, 4, piece_len, &payload).await;
+        let t_throttled = Instant::now();
+        pull_blocks_pipelined(&mut conn, 4, 20, piece_len, &payload).await;
+        let throttled_secs = t_throttled.elapsed().as_secs_f64();
+        let throttled_kbps = ((20 * 16_384) as f64 / throttled_secs) / 1024.0;
+        assert!(
+            (140.0..=260.0).contains(&throttled_kbps),
+            "phase 1 upload with limit_local_peer_bandwidth = true should throttle near 200 KiB/s, got {throttled_kbps:.1} KiB/s"
+        );
+
+        // Live toggle `limit_local_peer_bandwidth = false` while keeping `max_upload_kbps = 200`.
+        settings.limit_local_peer_bandwidth = false;
+        apply_settings(&engine, &mut events, settings).await;
+
+        // Pull remaining 40 blocks (640 KiB) on the EXACT SAME connection -> must unthrottle immediately!
+        let t_unthrottled = Instant::now();
+        pull_blocks_pipelined(&mut conn, 24, 40, piece_len, &payload).await;
+        let unthrottled_secs = t_unthrottled.elapsed().as_secs_f64();
+        let unthrottled_kbps = ((40 * 16_384) as f64 / unthrottled_secs) / 1024.0;
+        assert!(
+            unthrottled_kbps > 500.0,
+            "live toggle to limit_local_peer_bandwidth = false must unthrottle active upload without reconnecting, got {unthrottled_kbps:.1} KiB/s"
+        );
+
+        let mut snap_rx = engine.snapshots();
+        let snap = timeout(Duration::from_secs(3), async {
+            loop {
+                let s = snap_rx.borrow().clone();
+                if s.payload_up_bytes >= (64 * 16_384) as u64 {
+                    return s;
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("uploaded payload bytes must still be counted accurately after local bypass");
+        assert!(snap.overhead_up_bytes > 0);
+
+        drop(conn);
         engine.send(EngineCommand::Shutdown).await.unwrap();
         let _ = fs::remove_dir_all(&tmp_dir);
     }

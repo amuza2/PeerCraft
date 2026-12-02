@@ -195,6 +195,17 @@ impl Default for EngineSettings {
 }
 
 impl EngineSettings {
+    /// Returns the effective global upload cap in kB/s (`0` = unlimited), switching to
+    /// `alt_upload_kbps` when `alt_upload_when_not_downloading` is enabled and no torrent
+    /// is actively downloading.
+    pub const fn effective_upload_kbps(&self, has_active_downloads: bool) -> u64 {
+        if self.alt_upload_when_not_downloading && !has_active_downloads {
+            self.alt_upload_kbps
+        } else {
+            self.max_upload_kbps
+        }
+    }
+
     /// Encodes settings into canonical Bencode bytes for disk persistence.
     pub fn encode(&self) -> Vec<u8> {
         let mut d = BTreeMap::new();
@@ -516,6 +527,10 @@ mod tests {
             listen_port: 51413,
             max_download_kbps: 2500,
             max_upload_kbps: 500,
+            alt_upload_when_not_downloading: true,
+            alt_upload_kbps: 1200,
+            enable_dht_new_torrents: false,
+            limit_local_peer_bandwidth: true,
             proxy_type: ProxyType::Socks5,
             proxy_host: "127.0.0.1".to_owned(),
             encryption_mode: EncryptionMode::Forced,
@@ -556,5 +571,26 @@ mod tests {
         let rt = EngineSettings::decode(&custom.encode());
         assert!(!rt.close_to_tray);
         assert!(!rt.desktop_notifications);
+    }
+
+    #[test]
+    fn effective_upload_kbps_switches_on_download_activity() {
+        let mut s = EngineSettings {
+            max_upload_kbps: 150,
+            alt_upload_when_not_downloading: false,
+            alt_upload_kbps: 500,
+            ..EngineSettings::default()
+        };
+        assert_eq!(s.effective_upload_kbps(true), 150);
+        assert_eq!(s.effective_upload_kbps(false), 150);
+
+        s.alt_upload_when_not_downloading = true;
+        assert_eq!(s.effective_upload_kbps(true), 150);
+        assert_eq!(s.effective_upload_kbps(false), 500);
+
+        // `0` means unlimited when not downloading.
+        s.alt_upload_kbps = 0;
+        assert_eq!(s.effective_upload_kbps(true), 150);
+        assert_eq!(s.effective_upload_kbps(false), 0);
     }
 }
