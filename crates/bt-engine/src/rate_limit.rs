@@ -20,14 +20,9 @@ const MAX_SLEEP_SECS: f64 = 0.050;
 /// `192.168.0.0/16`), or link-local (`169.254.0.0/16`, `fe80::/10`), including
 /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`).
 pub fn is_local_peer_addr(ip: IpAddr) -> bool {
-    match ip {
+    match bt_core::normalize_ip(ip) {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
-            }
-            v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80,
     }
 }
 

@@ -6,11 +6,11 @@
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bt_core::InfoHash;
+use bt_core::{normalize_ip, InfoHash};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
 
@@ -19,11 +19,17 @@ use crate::WireCounters;
 /// BEP 14 IPv4 multicast group address (`239.192.152.143`).
 pub const LSD_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 192, 152, 143);
 
+/// BEP 14 IPv6 site-local multicast group address (`ff15::efc0:988f`).
+pub const LSD_MULTICAST_V6: Ipv6Addr = Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0, 0xefc0, 0x988f);
+
 /// BEP 14 UDP multicast port (`6771`).
 pub const LSD_PORT: u16 = 6771;
 
 /// BEP 14 IPv4 multicast destination socket address (`239.192.152.143:6771`).
 pub const LSD_MULTICAST_ADDR_V4: SocketAddrV4 = SocketAddrV4::new(LSD_MULTICAST_V4, LSD_PORT);
+
+/// BEP 14 IPv6 multicast destination socket address (`[ff15::efc0:988f]:6771`).
+pub const LSD_MULTICAST_ADDR_V6: SocketAddrV6 = SocketAddrV6::new(LSD_MULTICAST_V6, LSD_PORT, 0, 0);
 
 /// Recommended BEP 14 periodic re-announce interval (`5 minutes`).
 pub const LSD_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(300);
@@ -101,10 +107,43 @@ pub fn format_announce(listen_port: u16, info_hash: InfoHash, cookie: &str) -> V
 
 /// Formats a BEP 14 `BT-SEARCH` IPv4 multicast announcement for one or more torrents.
 pub fn format_announce_multi(listen_port: u16, info_hashes: &[InfoHash], cookie: &str) -> Vec<u8> {
+    format_announce_for_host(
+        &LSD_MULTICAST_ADDR_V4.to_string(),
+        listen_port,
+        info_hashes,
+        cookie,
+    )
+}
+
+/// Formats a BEP 14 `BT-SEARCH` IPv6 multicast announcement (`[ff15::efc0:988f]:6771`) for a single torrent.
+pub fn format_announce_v6(listen_port: u16, info_hash: InfoHash, cookie: &str) -> Vec<u8> {
+    format_announce_multi_v6(listen_port, &[info_hash], cookie)
+}
+
+/// Formats a BEP 14 `BT-SEARCH` IPv6 multicast announcement (`[ff15::efc0:988f]:6771`) for one or more torrents.
+pub fn format_announce_multi_v6(
+    listen_port: u16,
+    info_hashes: &[InfoHash],
+    cookie: &str,
+) -> Vec<u8> {
+    format_announce_for_host(
+        &LSD_MULTICAST_ADDR_V6.to_string(),
+        listen_port,
+        info_hashes,
+        cookie,
+    )
+}
+
+fn format_announce_for_host(
+    host: &str,
+    listen_port: u16,
+    info_hashes: &[InfoHash],
+    cookie: &str,
+) -> Vec<u8> {
     let mut msg = String::with_capacity(128 + info_hashes.len() * 52);
     msg.push_str(REQUEST_LINE);
     msg.push_str("\r\nHost: ");
-    msg.push_str(&LSD_MULTICAST_ADDR_V4.to_string());
+    msg.push_str(host);
     msg.push_str("\r\nPort: ");
     msg.push_str(&listen_port.to_string());
     msg.push_str("\r\n");
@@ -192,33 +231,41 @@ pub fn parse_announce(
     }
 
     Ok(Some(LsdAnnouncement {
-        peer_addr: SocketAddr::new(src_addr.ip(), port),
+        peer_addr: SocketAddr::new(normalize_ip(src_addr.ip()), port),
         port,
         info_hashes,
         cookie,
     }))
 }
 
-/// Async BEP 14 IPv4 multicast UDP socket with `SO_REUSEADDR` (+ `SO_REUSEPORT` on Unix)
-/// and multicast loopback enabled.
+/// Async BEP 14 dual-stack multicast UDP socket (`239.192.152.143:6771` + optional
+/// `[ff15::efc0:988f]:6771`) with `SO_REUSEADDR` (+ `SO_REUSEPORT` on Unix) and multicast loopback.
 pub struct LsdSocket {
     socket: UdpSocket,
     multicast_addr: SocketAddrV4,
+    socket_v6: Option<UdpSocket>,
+    multicast_addr_v6: SocketAddrV6,
     cookie: String,
 }
 
 impl LsdSocket {
-    /// Binds `0.0.0.0:6771` with `SO_REUSEADDR` (and `SO_REUSEPORT` on Unix), joins
-    /// `239.192.152.143`, and enables multicast loopback so multiple BitTorrent clients on
-    /// the same host share port `6771` and receive each other's broadcasts.
+    /// Binds `0.0.0.0:6771` (`239.192.152.143`) and attempts to bind a paired IPv6-only
+    /// `[::]:6771` (`ff15::efc0:988f`) multicast socket. If the host has no IPv6 multicast
+    /// route or IPv6 is disabled, gracefully continues with IPv4-only LSD.
     pub fn bind() -> std::io::Result<Self> {
-        Self::bind_on(
+        let mut lsd = Self::bind_on(
             SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LSD_PORT),
             LSD_MULTICAST_ADDR_V4,
+        )?;
+        lsd.socket_v6 = bind_lsd_v6_socket(
+            SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, LSD_PORT, 0, 0),
+            LSD_MULTICAST_ADDR_V6,
         )
+        .ok();
+        Ok(lsd)
     }
 
-    /// Binds a custom IPv4 socket address and joins `multicast_addr`.
+    /// Binds a custom IPv4 socket address and joins `multicast_addr` (IPv4-only).
     pub fn bind_on(bind_addr: SocketAddrV4, multicast_addr: SocketAddrV4) -> std::io::Result<Self> {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         sock.set_reuse_address(true)?;
@@ -243,8 +290,15 @@ impl LsdSocket {
         Ok(Self {
             socket,
             multicast_addr,
+            socket_v6: None,
+            multicast_addr_v6: LSD_MULTICAST_ADDR_V6,
             cookie: generate_lsd_cookie(),
         })
+    }
+
+    /// Returns `true` when IPv6 multicast `[ff15::efc0:988f]:6771` is also active.
+    pub fn has_ipv6(&self) -> bool {
+        self.socket_v6.is_some()
     }
 
     /// Returns this socket's random BEP 14 cookie used to filter self-broadcasts.
@@ -252,22 +306,30 @@ impl LsdSocket {
         &self.cookie
     }
 
-    /// Broadcasts a BEP 14 `BT-SEARCH` packet for `info_hash` and `listen_port`.
+    /// Broadcasts a BEP 14 `BT-SEARCH` packet for `info_hash` and `listen_port` on IPv4
+    /// (and IPv6 site-local multicast when active).
     pub async fn announce(
         &self,
         listen_port: u16,
         info_hash: InfoHash,
         wire: Option<&WireCounters>,
     ) -> std::io::Result<usize> {
-        let packet = format_announce(listen_port, info_hash, &self.cookie);
-        let sent = self.socket.send_to(&packet, self.multicast_addr).await?;
-        if let Some(w) = wire {
-            w.record_tx(sent as u64);
+        let packet_v4 = format_announce(listen_port, info_hash, &self.cookie);
+        let mut total_sent = self.socket.send_to(&packet_v4, self.multicast_addr).await?;
+        if let Some(ref sock_v6) = self.socket_v6 {
+            let packet_v6 = format_announce_v6(listen_port, info_hash, &self.cookie);
+            // Ignore transient IPv6 multicast route errors so IPv4 LSD continues unaffected.
+            if let Ok(n6) = sock_v6.send_to(&packet_v6, self.multicast_addr_v6).await {
+                total_sent += n6;
+            }
         }
-        Ok(sent)
+        if let Some(w) = wire {
+            w.record_tx(total_sent as u64);
+        }
+        Ok(total_sent)
     }
 
-    /// Receives the next datagram from the multicast group.
+    /// Receives the next datagram from either the IPv4 or IPv6 multicast group.
     ///
     /// Returns `Ok(None)` for self-broadcasts (matching our own cookie) or malformed packets
     /// so transient LAN UDP noise never interrupts the listener loop.
@@ -275,16 +337,51 @@ impl LsdSocket {
         &self,
         wire: Option<&WireCounters>,
     ) -> std::io::Result<Option<LsdAnnouncement>> {
-        let mut buf = [0u8; 2048];
-        let (len, src_addr) = self.socket.recv_from(&mut buf).await?;
+        let mut buf_v4 = [0u8; 2048];
+        let mut buf_v6 = [0u8; 2048];
+        let (data, src_addr) = if let Some(ref sock_v6) = self.socket_v6 {
+            tokio::select! {
+                res = self.socket.recv_from(&mut buf_v4) => {
+                    let (len, src) = res?;
+                    (&buf_v4[..len], src)
+                }
+                res = sock_v6.recv_from(&mut buf_v6) => {
+                    let (len, src) = res?;
+                    (&buf_v6[..len], src)
+                }
+            }
+        } else {
+            let (len, src) = self.socket.recv_from(&mut buf_v4).await?;
+            (&buf_v4[..len], src)
+        };
         if let Some(w) = wire {
-            w.record_rx(len as u64);
+            w.record_rx(data.len() as u64);
         }
-        match parse_announce(&buf[..len], src_addr, Some(&self.cookie)) {
+        match parse_announce(data, src_addr, Some(&self.cookie)) {
             Ok(ann) => Ok(ann),
             Err(_) => Ok(None),
         }
     }
+}
+
+fn bind_lsd_v6_socket(
+    bind_addr: SocketAddrV6,
+    multicast_addr: SocketAddrV6,
+) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_only_v6(true)?;
+    sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&SockAddr::from(bind_addr))?;
+    if sock.join_multicast_v6(multicast_addr.ip(), 0).is_err() {
+        sock.join_multicast_v6(multicast_addr.ip(), 1)?;
+    }
+    sock.set_multicast_loop_v6(true)?;
+    let _ = sock.set_multicast_hops_v6(1);
+    let std_udp: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_udp)
 }
 
 #[cfg(test)]
@@ -516,5 +613,41 @@ mod tests {
         let sock_a = LsdSocket::bind().expect("first LsdSocket bind on 0.0.0.0:6771");
         let sock_b = LsdSocket::bind().expect("second concurrent LsdSocket bind on 0.0.0.0:6771");
         assert_ne!(sock_a.cookie(), sock_b.cookie());
+    }
+
+    #[test]
+    fn formats_and_parses_ipv6_lsd_and_normalizes_ipv4_mapped_source() {
+        use std::net::Ipv6Addr;
+
+        let ih = InfoHash::new([0xcd; 20]);
+        let raw = super::format_announce_v6(51413, ih, "v6cookie12345678");
+        let text = std::str::from_utf8(&raw).expect("valid utf8");
+        assert!(text.contains("Host: [ff15::efc0:988f]:6771\r\n"));
+
+        let v6_src = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 6771);
+        let parsed = parse_announce(&raw, v6_src, Some("other"))
+            .expect("valid v6 packet")
+            .expect("not self");
+        assert_eq!(
+            parsed.peer_addr,
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+                51413
+            )
+        );
+        assert_eq!(parsed.info_hashes, vec![ih]);
+
+        // IPv4-mapped IPv6 source normalizes to IPv4.
+        let mapped_src = SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(192, 168, 1, 55).to_ipv6_mapped()),
+            6771,
+        );
+        let parsed_mapped = parse_announce(&raw, mapped_src, Some("other"))
+            .expect("valid mapped packet")
+            .expect("not self");
+        assert_eq!(
+            parsed_mapped.peer_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55)), 51413)
+        );
     }
 }

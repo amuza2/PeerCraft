@@ -1,6 +1,7 @@
 //! BEP 3 Peer Wire Protocol framing, handshake, and pure peer state machine.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::bitfield::Bitfield;
 use crate::sha1::InfoHash;
@@ -19,6 +20,19 @@ pub const EXTENDED_MESSAGE_ID: u8 = 20;
 
 /// 20-byte peer identifier.
 pub type PeerId = [u8; 20];
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their canonical `IpAddr::V4` form.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Normalizes a socket address by converting any IPv4-mapped IPv6 IP to IPv4 while preserving the port.
+pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(normalize_ip(addr.ip()), addr.port())
+}
 
 /// BEP 3 68-byte peer handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,5 +483,36 @@ mod tests {
         assert!(state.can_request());
         state.on_remote_message(&PeerMessage::Have(3));
         assert!(state.bitfield.has_piece(3));
+    }
+
+    #[test]
+    fn normalizes_ipv4_mapped_ipv6_addresses() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let mapped_ip = IpAddr::V6(Ipv4Addr::new(203, 0, 113, 42).to_ipv6_mapped());
+        assert_eq!(
+            normalize_ip(mapped_ip),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+        );
+
+        let mapped_sock = SocketAddr::new(mapped_ip, 51413);
+        assert_eq!(
+            normalize_socket_addr(mapped_sock),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 51413)
+        );
+        assert_eq!(
+            normalize_socket_addr(mapped_sock).to_string(),
+            "203.0.113.42:51413"
+        );
+
+        let native_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1));
+        assert_eq!(normalize_ip(native_v6), native_v6);
+        assert_eq!(
+            normalize_socket_addr(SocketAddr::new(native_v6, 6881)),
+            SocketAddr::new(native_v6, 6881)
+        );
+
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert_eq!(normalize_ip(v4), v4);
     }
 }

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bt_core::{EncryptionMode, EngineEvent, InfoHash, Metainfo, PeerId};
+use bt_core::{normalize_socket_addr, EncryptionMode, EngineEvent, InfoHash, Metainfo, PeerId};
 use bt_net::{
     announce_counted_with_proxy, fetch_metadata_counted_with_proxy, AnnounceEvent, AnnounceRequest,
     DhtClient, ProxyConfig, WireCounters,
@@ -283,6 +283,7 @@ async fn fetch_inner(
                                 ),
                             );
                             for peer in resp.peers {
+                                let peer = normalize_socket_addr(peer);
                                 if is_dialable_peer_addr(peer) && seen_peers.insert(peer) {
                                     pending_peers.push_back(peer);
                                 }
@@ -302,6 +303,7 @@ async fn fetch_inner(
                 match dht_res {
                     Some(peers) => {
                         for peer in peers {
+                            let peer = normalize_socket_addr(peer);
                             if is_dialable_peer_addr(peer) && seen_peers.insert(peer) {
                                 pending_peers.push_back(peer);
                             }

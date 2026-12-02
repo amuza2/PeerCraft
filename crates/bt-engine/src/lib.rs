@@ -12,7 +12,7 @@ pub mod session;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,18 +24,20 @@ use bt_core::extension::{
     PEX_FLAG_SEED,
 };
 use bt_core::{
-    blocks_for_piece, compute_piece_priorities, decode_peer_id, lookup_country,
-    sanitize_client_version, AddTorrentOptions, BencodeValue, Bitfield, BlockSpec, EncryptionMode,
-    EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority,
-    FileSnapshot, InfoHash, MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState,
-    PiecePicker, ProxyType, SpeedWindow, TorrentPriority, TorrentProperties, TorrentSnapshot,
-    TorrentStatus, TrackerSnapshot, TransportMode, DEFAULT_BLOCK_SIZE,
+    blocks_for_piece, compute_piece_priorities, decode_peer_id, lookup_country, normalize_ip,
+    normalize_socket_addr, sanitize_client_version, AddTorrentOptions, BencodeValue, Bitfield,
+    BlockSpec, EncryptionMode, EngineCommand, EngineEvent, EngineSettings, EngineSnapshot,
+    FileMode, FilePriority, FileSnapshot, InfoHash, MagnetLink, Metainfo, PeerId, PeerMessage,
+    PeerSnapshot, PeerState, PiecePicker, ProxyType, SpeedWindow, TorrentPriority,
+    TorrentProperties, TorrentSnapshot, TorrentStatus, TrackerSnapshot, TransportMode,
+    DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
-    announce_counted_with_proxy, announce_with_proxy, map_inbound_port, scrape_counted_with_proxy,
-    unmap_inbound_port, AnnounceEvent, AnnounceRequest, DhtClient, LsdAnnouncement, LsdSocket,
-    MappedPort, PeerConnError, PeerConnection, PeerStream, ProxyConfig, UtpMux, UtpStream,
-    WireCounters, LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_PORT,
+    announce_counted_with_proxy, announce_with_proxy, bind_tcp_v6_only, bind_udp_v6_only,
+    map_inbound_port, scrape_counted_with_proxy, unmap_inbound_port, AnnounceEvent,
+    AnnounceRequest, DhtClient, LsdAnnouncement, LsdSocket, MappedPort, PeerConnError,
+    PeerConnection, PeerStream, ProxyConfig, UtpMux, UtpStream, WireCounters,
+    LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_MULTICAST_V6, LSD_PORT,
 };
 use bt_storage::{FilePieceStore, PieceStore};
 use tokio::net::TcpListener;
@@ -123,6 +125,7 @@ fn tracker_next_announce_secs(interval: u64, min_interval: Option<u64>) -> u64 {
 ///
 /// Rejects port `0`, unspecified addresses (`0.0.0.0` / `::`), and multicast addresses.
 pub(crate) fn is_dialable_peer_addr(addr: SocketAddr) -> bool {
+    let addr = normalize_socket_addr(addr);
     addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
 }
 
@@ -541,6 +544,7 @@ struct EngineResources {
     utp_mux: Option<UtpMux>,
     observed_external_ips: SharedExternalIps,
     listen_port: u16,
+    listen_port_v6: Option<u16>,
     proxy: SharedProxy,
 }
 
@@ -601,7 +605,9 @@ pub struct EngineHandle {
     snapshot_rx: watch::Receiver<EngineSnapshot>,
     event_tx: broadcast::Sender<EngineEvent>,
     listen_addr: Option<SocketAddr>,
+    listen_addr_v6: Option<SocketAddr>,
     utp_listen_addr: Option<SocketAddr>,
+    utp_listen_addr_v6: Option<SocketAddr>,
     peer_id: PeerId,
     dht: SharedDht,
     registry: SharedRegistry,
@@ -655,14 +661,24 @@ impl EngineHandle {
         self.event_tx.subscribe()
     }
 
-    /// Returns the bound TCP listener address for inbound seeding connections, if bound.
+    /// Returns the bound IPv4 TCP listener address for inbound seeding connections, if bound.
     pub const fn listen_addr(&self) -> Option<SocketAddr> {
         self.listen_addr
     }
 
-    /// Returns the bound UDP listener address for BEP 29 uTP peer connections, if bound.
+    /// Returns the bound IPv6 (`[::]`) TCP listener address for inbound seeding connections, if bound.
+    pub const fn listen_addr_v6(&self) -> Option<SocketAddr> {
+        self.listen_addr_v6
+    }
+
+    /// Returns the bound IPv4 UDP listener address for BEP 29 uTP peer connections, if bound.
     pub const fn utp_listen_addr(&self) -> Option<SocketAddr> {
         self.utp_listen_addr
+    }
+
+    /// Returns the bound IPv6 (`[::]`) UDP listener address for BEP 29 uTP peer connections, if bound.
+    pub const fn utp_listen_addr_v6(&self) -> Option<SocketAddr> {
+        self.utp_listen_addr_v6
     }
 
     /// Replaces the engine's active BEP 5 DHT client (useful for custom bootstrap or tests).
@@ -715,7 +731,10 @@ impl EngineHandle {
     ) -> oneshot::Receiver<Result<(Metainfo, Vec<u8>), String>> {
         let (tx, rx) = oneshot::channel();
         let peer_id = self.peer_id;
-        let port = self.listen_addr.map_or(6881, |a| a.port());
+        let port = self
+            .listen_addr
+            .or(self.listen_addr_v6)
+            .map_or(6881, |a| a.port());
         let (enable_dht_new, encryption_mode, proxy) = {
             let s = lock_settings(&self.settings);
             (
@@ -837,8 +856,10 @@ struct SharedDownloadState {
     holepunch_not_connected_cooldowns: HashMap<(SocketAddr, SocketAddr), Instant>,
     /// Engine-wide observed external IP addresses (from BEP 10 `yourip` or own `peer_id` matches).
     observed_external_ips: SharedExternalIps,
-    /// Local listening port used alongside `observed_external_ips` to filter self endpoints.
+    /// Local IPv4 listening port used alongside `observed_external_ips` to filter self endpoints.
     listen_port: u16,
+    /// Local IPv6 listening port (if bound on `[::]`) used alongside `observed_external_ips`.
+    listen_port_v6: Option<u16>,
     /// Engine-wide active proxy configuration (kept in sync with `EngineSettings`).
     proxy: SharedProxy,
     have_tx: broadcast::Sender<u32>,
@@ -891,10 +912,12 @@ impl SharedDownloadState {
     }
 
     fn is_local_peer(&self, addr: SocketAddr) -> bool {
-        is_local_peer_addr(addr.ip()) || self.lsd_local_peers.contains(&addr.ip())
+        let ip = normalize_ip(addr.ip());
+        is_local_peer_addr(ip) || self.lsd_local_peers.contains(&ip)
     }
 
     fn record_observed_external_ip(&self, ip: IpAddr) {
+        let ip = normalize_ip(ip);
         if ip.is_unspecified() {
             return;
         }
@@ -909,18 +932,23 @@ impl SharedDownloadState {
             return false;
         }
         (self.listen_port != 0 && port == self.listen_port)
-            || self
-                .utp_mux
-                .as_ref()
-                .is_some_and(|mux| mux.local_addr().port() == port)
+            || self.listen_port_v6.is_some_and(|p| p != 0 && p == port)
+            || self.utp_mux.as_ref().is_some_and(|mux| {
+                mux.local_addr().port() == port
+                    || mux.local_addr_v4().is_some_and(|a| a.port() == port)
+                    || mux.local_addr_v6().is_some_and(|a| a.port() == port)
+            })
     }
 
     fn is_self_endpoint(&self, addr: SocketAddr) -> bool {
+        let addr = normalize_socket_addr(addr);
         self.is_self_listen_port(addr.port())
             && lock_external_ips(&self.observed_external_ips).contains(&addr.ip())
     }
 
     fn record_peer_introducer(&mut self, target: SocketAddr, introducer: SocketAddr) {
+        let target = normalize_socket_addr(target);
+        let introducer = normalize_socket_addr(introducer);
         if target == introducer {
             return;
         }
@@ -934,6 +962,8 @@ impl SharedDownloadState {
     }
 
     fn mark_holepunch_not_connected(&mut self, introducer: SocketAddr, target: SocketAddr) {
+        let introducer = normalize_socket_addr(introducer);
+        let target = normalize_socket_addr(target);
         let now = Instant::now();
         self.holepunch_not_connected_cooldowns
             .retain(|_, t| now.saturating_duration_since(*t) < HOLEPUNCH_NOT_CONNECTED_COOLDOWN);
@@ -950,6 +980,8 @@ impl SharedDownloadState {
         introducer: SocketAddr,
         target: SocketAddr,
     ) -> bool {
+        let introducer = normalize_socket_addr(introducer);
+        let target = normalize_socket_addr(target);
         self.holepunch_not_connected_cooldowns
             .get(&(introducer, target))
             .is_some_and(|t| t.elapsed() < HOLEPUNCH_NOT_CONNECTED_COOLDOWN)
@@ -1004,6 +1036,7 @@ impl SharedDownloadState {
     }
 
     fn try_claim_rendezvous_slot(&mut self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
         let now = Instant::now();
         while self
             .holepunch_recent_sends
@@ -1040,19 +1073,21 @@ impl SharedDownloadState {
     }
 
     fn mark_seeder_cooldown(&mut self, addr: SocketAddr) {
-        self.seeder_cooldowns.insert(addr, Instant::now());
+        self.seeder_cooldowns
+            .insert(normalize_socket_addr(addr), Instant::now());
     }
 
     fn is_on_seeder_cooldown(&self, addr: &SocketAddr) -> bool {
+        let addr = normalize_socket_addr(*addr);
         self.seeder_cooldowns
-            .get(addr)
+            .get(&addr)
             .is_some_and(|t| t.elapsed() < KNOWN_SEEDER_COOLDOWN)
     }
 
     /// Escalates a peer IP's corrupt-piece penalty:
     /// 1st disconnect -> 5m cooldown, 2nd disconnect -> 30m cooldown, 3rd+ -> permanent session ban.
     fn mark_bad_peer_cooldown(&mut self, addr: SocketAddr, banned: &BannedIps) -> BadPeerPenalty {
-        let ip = addr.ip();
+        let ip = normalize_ip(addr.ip());
         let now_secs = now_unix_secs();
         let mut map = lock_bad_peer_cooldowns(&self.bad_peer_cooldowns);
         let offenses = map.get(&ip).map_or(1, |(count, _)| count.saturating_add(1));
@@ -1098,6 +1133,7 @@ impl SharedDownloadState {
         let mut seen_ips: HashSet<IpAddr> = HashSet::new();
         let mut outcomes = Vec::new();
         for peer in unique_peers {
+            let peer = normalize_socket_addr(peer);
             let ip = peer.ip();
             if !seen_ips.insert(ip) {
                 continue;
@@ -1523,8 +1559,9 @@ impl SharedDownloadState {
 
     fn is_on_bad_peer_cooldown(&self, addr: &SocketAddr) -> bool {
         let now_secs = now_unix_secs();
+        let ip = normalize_ip(addr.ip());
         lock_bad_peer_cooldowns(&self.bad_peer_cooldowns)
-            .get(&addr.ip())
+            .get(&ip)
             .is_some_and(|(_, until)| now_secs < *until)
     }
 
@@ -1740,11 +1777,25 @@ pub struct TorrentEngine;
 impl TorrentEngine {
     /// Spawns the engine without disk session persistence (ideal for tests and CLI).
     pub fn spawn(listen_port: u16) -> EngineHandle {
-        Self::spawn_with_session(listen_port, None)
+        Self::spawn_inner(listen_port, None, true)
     }
 
     /// Spawns the engine coordinator with optional session persistence at `session_path`.
     pub fn spawn_with_session(listen_port: u16, session_path: Option<PathBuf>) -> EngineHandle {
+        Self::spawn_inner(listen_port, session_path, true)
+    }
+
+    /// Spawns the engine in IPv4-only mode without binding `[::]` listeners (useful for
+    /// IPv4-only fallback testing and hosts without IPv6 stacks).
+    pub fn spawn_ipv4_only(listen_port: u16) -> EngineHandle {
+        Self::spawn_inner(listen_port, None, false)
+    }
+
+    fn spawn_inner(
+        listen_port: u16,
+        session_path: Option<PathBuf>,
+        enable_ipv6: bool,
+    ) -> EngineHandle {
         let listener = std::net::TcpListener::bind(("0.0.0.0", listen_port))
             .or_else(|_| std::net::TcpListener::bind(("0.0.0.0", 0)))
             .ok()
@@ -1759,6 +1810,26 @@ impl TorrentEngine {
         let (snapshot_tx, snapshot_rx) = watch::channel(EngineSnapshot::default());
         let (event_tx, _) = broadcast::channel::<EngineEvent>(256);
 
+        let listener_v6 = if enable_ipv6 {
+            match bind_tcp_v6_only(effective_port).or_else(|_| bind_tcp_v6_only(0)) {
+                Ok(l) => Some(l),
+                Err(err) => {
+                    let _ = event_tx.send(EngineEvent::Log {
+                        info_hash: None,
+                        message: format!(
+                            "[{}] [net] IPv6 TCP listener unavailable (falling back to IPv4-only): {err}",
+                            magnet::timestamp_hms()
+                        ),
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let listen_addr_v6 = listener_v6.as_ref().and_then(|l| l.local_addr().ok());
+        let listen_port_v6 = listen_addr_v6.map(|a| a.port());
+
         let peer_id = generate_peer_id();
         let event_tx_bg = event_tx.clone();
         let registry: SharedRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -1771,24 +1842,49 @@ impl TorrentEngine {
             .map(|p| load_settings(p))
             .unwrap_or_default();
         let traffic = Arc::new(EngineTraffic::new());
-        let (utp_mux, utp_accept_rx, utp_listen_addr) =
+        let (utp_mux, utp_accept_rx, utp_listen_addr, utp_listen_addr_v6) =
             match std::net::UdpSocket::bind(("0.0.0.0", effective_port))
                 .or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", 0)))
                 .and_then(|std_udp| {
                     std_udp.set_nonblocking(true)?;
-                    let udp = tokio::net::UdpSocket::from_std(std_udp)?;
-                    UtpMux::from_socket(Arc::new(udp), Some(traffic.wire()), None)
+                    let udp_v4 = tokio::net::UdpSocket::from_std(std_udp)?;
+                    let v4_port = udp_v4.local_addr().ok().map_or(effective_port, |a| a.port());
+                    let udp_v6 = if enable_ipv6 {
+                        match bind_udp_v6_only(v4_port).or_else(|_| bind_udp_v6_only(0)) {
+                            Ok(s6) => Some(Arc::new(s6)),
+                            Err(err) => {
+                                let _ = event_tx.send(EngineEvent::Log {
+                                    info_hash: None,
+                                    message: format!(
+                                        "[{}] [utp] IPv6 UDP socket unavailable (IPv4-only uTP): {err}",
+                                        magnet::timestamp_hms()
+                                    ),
+                                });
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    UtpMux::from_dual_sockets(Some(Arc::new(udp_v4)), udp_v6, Some(traffic.wire()), None)
                 }) {
                 Ok((mux, accept_rx)) => {
-                    let bound = mux.local_addr();
+                    let bound_v4 = mux.local_addr_v4().or(Some(mux.local_addr()));
+                    let bound_v6 = mux.local_addr_v6();
+                    let label = match (bound_v4, bound_v6) {
+                        (Some(v4), Some(v6)) => format!("{v4} and {v6} (dual-stack BEP 29 uTP)"),
+                        (Some(v4), None) => format!("{v4} (BEP 29 uTP)"),
+                        (None, Some(v6)) => format!("{v6} (BEP 29 uTP)"),
+                        (None, None) => format!("{} (BEP 29 uTP)", mux.local_addr()),
+                    };
                     let _ = event_tx.send(EngineEvent::Log {
                         info_hash: None,
                         message: format!(
-                            "[{}] [utp] listening on {bound} (BEP 29 uTP)",
+                            "[{}] [utp] listening on {label}",
                             magnet::timestamp_hms()
                         ),
                     });
-                    (Some(mux), Some(accept_rx), Some(bound))
+                    (Some(mux), Some(accept_rx), bound_v4, bound_v6)
                 }
                 Err(err) => {
                     let _ = event_tx.send(EngineEvent::Log {
@@ -1798,7 +1894,7 @@ impl TorrentEngine {
                             magnet::timestamp_hms()
                         ),
                     });
-                    (None, None, None)
+                    (None, None, None, None)
                 }
             };
 
@@ -1843,6 +1939,7 @@ impl TorrentEngine {
             utp_mux,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: effective_port,
+            listen_port_v6,
             proxy: Arc::new(Mutex::new(initial_proxy.clone())),
         };
         let shared_settings: SharedSettings = Arc::new(Mutex::new(initial_settings));
@@ -1889,6 +1986,31 @@ impl TorrentEngine {
                     event_tx.clone(),
                 );
             }
+        }
+
+        // Spawn paired IPv6 (`[::]`) incoming TCP listener alongside IPv4
+        if let Some(tcp_listener_v6) = listener_v6 {
+            let reg_in = Arc::clone(&registry);
+            let banned_in = Arc::clone(&banned_ips);
+            let settings_in = Arc::clone(&shared_settings);
+            let global_conns_in = Arc::clone(&engine_res.global_conns);
+            let traffic_in = Arc::clone(&engine_res.traffic);
+            let internal_in = internal_tx.clone();
+            let event_in = event_tx.clone();
+            tokio::spawn(async move {
+                run_inbound_listener(
+                    tcp_listener_v6,
+                    peer_id,
+                    reg_in,
+                    banned_in,
+                    settings_in,
+                    global_conns_in,
+                    traffic_in,
+                    internal_in,
+                    event_in,
+                )
+                .await;
+            });
         }
 
         // Spawn incoming BEP 29 uTP listener alongside TCP
@@ -1952,7 +2074,7 @@ impl TorrentEngine {
                 let mut bad_peers = lock_bad_peer_cooldowns(&res_coord.bad_peer_cooldowns);
                 for (ip, strikes, until) in initial_session.bad_peer_cooldowns {
                     if strikes > 0 && until > now_secs {
-                        bad_peers.insert(ip, (strikes, until));
+                        bad_peers.insert(normalize_ip(ip), (strikes, until));
                     }
                 }
                 if let Some(mode) = initial_session.transport_mode {
@@ -1968,11 +2090,16 @@ impl TorrentEngine {
                 let seed_count = initial_session.dht_nodes.len();
                 match DhtClient::spawn_public_with_seeds(initial_session.dht_nodes).await {
                     Ok(client) => {
+                        let stack = if client.has_ipv6() {
+                            "BEP 5/32 dual-stack DHT (IPv4 + IPv6)"
+                        } else {
+                            "BEP 5 DHT (IPv4-only)"
+                        };
                         *lock_dht(&dht_coord) = Some(client);
                         let _ = event_tx_bg.send(EngineEvent::Log {
                             info_hash: None,
                             message: format!(
-                                "[{}] [dht] started BEP 5 DHT (seeded with {seed_count} persisted node(s))",
+                                "[{}] [dht] started {stack} (seeded with {seed_count} persisted node(s))",
                                 magnet::timestamp_hms()
                             ),
                         });
@@ -3658,6 +3785,7 @@ impl TorrentEngine {
                             }
                             EngineCommand::DisconnectPeer { info_hash, addr } => {
                                 if let Ok(sock) = addr.parse::<SocketAddr>() {
+                                    let sock = normalize_socket_addr(sock);
                                     if let Some(entry) = torrents.get(&info_hash) {
                                         if let Some(ref shared) = entry.shared {
                                             let mut st = lock_state(shared);
@@ -3676,7 +3804,8 @@ impl TorrentEngine {
                                 let parsed_ip = ip
                                     .parse::<IpAddr>()
                                     .ok()
-                                    .or_else(|| ip.parse::<SocketAddr>().ok().map(|s| s.ip()));
+                                    .or_else(|| ip.parse::<SocketAddr>().ok().map(|s| s.ip()))
+                                    .map(normalize_ip);
                                 if let Some(ip_addr) = parsed_ip {
                                     lock_banned(&banned_coord).insert(ip_addr);
                                     for entry in torrents.values() {
@@ -4295,7 +4424,9 @@ impl TorrentEngine {
             snapshot_rx,
             event_tx,
             listen_addr,
+            listen_addr_v6,
             utp_listen_addr,
+            utp_listen_addr_v6,
             peer_id,
             dht: shared_dht,
             registry,
@@ -4663,6 +4794,7 @@ fn build_shared_state(
         holepunch_not_connected_cooldowns: HashMap::new(),
         observed_external_ips: res.observed_external_ips,
         listen_port: res.listen_port,
+        listen_port_v6: res.listen_port_v6,
         proxy: res.proxy,
         have_tx,
         block_event_tx,
@@ -5884,6 +6016,7 @@ async fn run_inbound_listener(
         let Ok((stream, addr)) = listener.accept().await else {
             continue;
         };
+        let addr = normalize_socket_addr(addr);
         if lock_settings(&settings).transport_mode == TransportMode::UtpOnly {
             drop(stream);
             continue;
@@ -5921,7 +6054,7 @@ async fn run_inbound_utp_listener(
             drop(stream);
             continue;
         }
-        let addr = stream.peer_addr();
+        let addr = normalize_socket_addr(stream.peer_addr());
         spawn_inbound_peer_task(
             PeerStream::Utp(stream),
             addr,
@@ -5950,6 +6083,7 @@ fn spawn_inbound_peer_task(
     internal_tx: &mpsc::Sender<InternalUpdate>,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) {
+    let addr = normalize_socket_addr(addr);
     if lock_banned(banned).contains(&addr.ip()) {
         return;
     }
@@ -6151,6 +6285,7 @@ fn should_drop_peer(
     shared: &Arc<Mutex<SharedDownloadState>>,
     banned: &BannedIps,
 ) -> bool {
+    let addr = normalize_socket_addr(addr);
     if lock_banned(banned).contains(&addr.ip()) {
         return true;
     }
@@ -6214,7 +6349,8 @@ fn dispatch_lsd_announcement(
             return 0;
         }
     }
-    if lock_banned(banned).contains(&ann.peer_addr.ip()) {
+    let peer_addr = normalize_socket_addr(ann.peer_addr);
+    if lock_banned(banned).contains(&peer_addr.ip()) {
         return 0;
     }
     let mut dispatched = 0usize;
@@ -6227,28 +6363,25 @@ fn dispatch_lsd_announcement(
         }
         let (skip, tx) = {
             let mut st = lock_state(&shared);
-            st.lsd_local_peers.insert(ann.peer_addr.ip());
+            st.lsd_local_peers.insert(peer_addr.ip());
             (
-                !is_dialable_peer_addr(ann.peer_addr)
-                    || st.is_self_endpoint(ann.peer_addr)
-                    || st.peers.contains_key(&ann.peer_addr)
-                    || st.is_on_bad_peer_cooldown(&ann.peer_addr),
+                !is_dialable_peer_addr(peer_addr)
+                    || st.is_self_endpoint(peer_addr)
+                    || st.peers.contains_key(&peer_addr)
+                    || st.is_on_bad_peer_cooldown(&peer_addr),
                 st.peer_feed_tx.clone(),
             )
         };
         if skip {
             continue;
         }
-        let _ = tx.send(ann.peer_addr);
+        let _ = tx.send(peer_addr);
         let hex = ih.to_hex();
         let short_hash = hex.get(..8).unwrap_or(&hex);
         log_event(
             event_tx,
             ih,
-            format!(
-                "[lsd] discovered local peer {} ({short_hash})",
-                ann.peer_addr
-            ),
+            format!("[lsd] discovered local peer {peer_addr} ({short_hash})"),
         );
         dispatched += 1;
     }
@@ -6278,10 +6411,17 @@ async fn run_lsd_service(
             return;
         }
     };
+    let lsd_listen_label = if socket.has_ipv6() {
+        format!(
+            "239.192.152.143:{LSD_PORT} and [{LSD_MULTICAST_V6}]:{LSD_PORT} (dual-stack BEP 14 Local Peer Discovery)"
+        )
+    } else {
+        format!("239.192.152.143:{LSD_PORT} (BEP 14 Local Peer Discovery)")
+    };
     let _ = event_tx.send(EngineEvent::Log {
         info_hash: None,
         message: format!(
-            "[{}] [lsd] listening on 239.192.152.143:{LSD_PORT} (BEP 14 Local Peer Discovery)",
+            "[{}] [lsd] listening on {lsd_listen_label}",
             magnet::timestamp_hms()
         ),
     });
@@ -6444,6 +6584,8 @@ fn maybe_send_holepunch_rendezvous(
     settings: &SharedSettings,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> bool {
+    let target_addr = normalize_socket_addr(target_addr);
+    let preferred_introducer = preferred_introducer.map(normalize_socket_addr);
     if !is_holepunch_enabled(shared, settings) || !is_dialable_peer_addr(target_addr) {
         return false;
     }
@@ -6517,11 +6659,13 @@ async fn handle_ut_holepunch_message(
     if !is_holepunch_enabled(shared, settings) {
         return Ok(false);
     }
+    let src_addr = normalize_socket_addr(src_addr);
     let Ok(msg) = HolepunchMessage::decode(payload) else {
         return Ok(false);
     };
     match msg {
         HolepunchMessage::Rendezvous(target_addr) => {
+            let target_addr = normalize_socket_addr(target_addr);
             if target_addr == src_addr {
                 let sent = send_holepunch_msg(
                     conn,
@@ -6612,6 +6756,7 @@ async fn handle_ut_holepunch_message(
             }
         }
         HolepunchMessage::Connect(peer_addr) => {
+            let peer_addr = normalize_socket_addr(peer_addr);
             if !is_dialable_peer_addr(peer_addr)
                 || peer_addr == src_addr
                 || (peer_addr.ip().is_loopback() && !src_addr.ip().is_loopback())
@@ -6651,6 +6796,7 @@ async fn handle_ut_holepunch_message(
             Ok(false)
         }
         HolepunchMessage::Error { addr, code } => {
+            let addr = normalize_socket_addr(addr);
             if code == HolepunchErrorCode::NotConnected {
                 lock_state(shared).mark_holepunch_not_connected(src_addr, addr);
             }
@@ -6700,6 +6846,7 @@ fn handle_pex_message(
     if !is_pex_enabled(shared, settings) {
         return;
     }
+    let src_addr = normalize_socket_addr(src_addr);
     let Ok(pex) = PexMessage::decode(payload) else {
         return;
     };
@@ -6742,13 +6889,17 @@ fn handle_pex_message(
             let _ = st.peer_feed_tx.send(sock);
             queued_peers.push(sock);
         }
-        for v6 in &pex.added6 {
+        for (i, v6) in pex.added6.iter().enumerate() {
             if queued_peers.len() >= MAX_PEX_PEERS_PER_MSG {
                 break;
             }
-            let sock = SocketAddr::V6(*v6);
+            let flags = pex.added6_flags.get(i).copied().unwrap_or(0);
+            if we_are_seeding && (flags & PEX_FLAG_SEED) != 0 {
+                continue;
+            }
+            let sock = normalize_socket_addr(SocketAddr::V6(*v6));
             if !is_dialable_peer_addr(sock)
-                || (v6.ip().is_loopback() && !src_addr.ip().is_loopback())
+                || (sock.ip().is_loopback() && !src_addr.ip().is_loopback())
             {
                 continue;
             }
@@ -6798,7 +6949,7 @@ async fn maybe_send_pex_update(
     self_addr: SocketAddr,
     remote_ut_pex_id: Option<u8>,
     last_pex_sent: &mut Instant,
-    known_pex_peers: &mut HashSet<SocketAddrV4>,
+    known_pex_peers: &mut HashSet<SocketAddr>,
     shared: &Arc<Mutex<SharedDownloadState>>,
     settings: &SharedSettings,
 ) -> Result<bool, bt_net::PeerConnError> {
@@ -6809,54 +6960,68 @@ async fn maybe_send_pex_update(
         return Ok(false);
     }
     *last_pex_sent = Instant::now();
+    let self_addr = normalize_socket_addr(self_addr);
 
-    let current_v4: HashMap<SocketAddrV4, bool> = {
+    let current_peers: HashMap<SocketAddr, bool> = {
         let st = lock_state(shared);
         st.peers
             .iter()
             .filter_map(|(&sock, ps)| {
+                let sock = normalize_socket_addr(sock);
                 if sock == self_addr {
                     return None;
                 }
-                match sock {
-                    SocketAddr::V4(v4) => Some((v4, ps.progress >= 0.999)),
-                    SocketAddr::V6(_) => None,
-                }
+                Some((sock, ps.progress >= 0.999))
             })
             .collect()
     };
 
     let mut added = Vec::new();
     let mut added_flags = Vec::new();
-    for (&v4, &is_seed) in &current_v4 {
-        if added.len() >= MAX_PEX_PEERS_PER_MSG {
-            break;
-        }
-        if known_pex_peers.insert(v4) {
-            added.push(v4);
-            added_flags.push(if is_seed { PEX_FLAG_SEED } else { 0 });
+    let mut added6 = Vec::new();
+    let mut added6_flags = Vec::new();
+    for (&sock, &is_seed) in &current_peers {
+        let flag = if is_seed { PEX_FLAG_SEED } else { 0 };
+        match sock {
+            SocketAddr::V4(v4) => {
+                if added.len() < MAX_PEX_PEERS_PER_MSG && known_pex_peers.insert(sock) {
+                    added.push(v4);
+                    added_flags.push(flag);
+                }
+            }
+            SocketAddr::V6(v6) => {
+                if added6.len() < MAX_PEX_PEERS_PER_MSG && known_pex_peers.insert(sock) {
+                    added6.push(v6);
+                    added6_flags.push(flag);
+                }
+            }
         }
     }
     let mut dropped = Vec::new();
-    known_pex_peers.retain(|v4| {
-        if current_v4.contains_key(v4) {
+    let mut dropped6 = Vec::new();
+    known_pex_peers.retain(|sock| {
+        if current_peers.contains_key(sock) {
             true
         } else {
-            if dropped.len() < MAX_PEX_PEERS_PER_MSG {
-                dropped.push(*v4);
+            match *sock {
+                SocketAddr::V4(v4) if dropped.len() < MAX_PEX_PEERS_PER_MSG => dropped.push(v4),
+                SocketAddr::V6(v6) if dropped6.len() < MAX_PEX_PEERS_PER_MSG => dropped6.push(v6),
+                _ => {}
             }
             false
         }
     });
 
-    if added.is_empty() && dropped.is_empty() {
+    if added.is_empty() && added6.is_empty() && dropped.is_empty() && dropped6.is_empty() {
         return Ok(false);
     }
     let msg = PexMessage {
         added,
         added_flags,
-        added6: Vec::new(),
+        added6,
+        added6_flags,
         dropped,
+        dropped6,
     };
     conn.send(&PeerMessage::Extended {
         id: pex_id,
@@ -7005,7 +7170,7 @@ async fn handle_inbound_seeding_peer(
     internal_tx: mpsc::Sender<InternalUpdate>,
     event_tx: broadcast::Sender<EngineEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let addr = conn.remote_addr();
+    let addr = normalize_socket_addr(conn.remote_addr());
     let transport = conn.transport_kind().to_owned();
     let client_name = decode_peer_id(conn.remote_peer_id());
     let country = lookup_country(addr.ip()).to_owned();
@@ -7091,7 +7256,7 @@ async fn handle_inbound_seeding_peer(
     let mut remote_ut_metadata_id: Option<u8> = None;
     let mut remote_ut_holepunch_id: Option<u8> = None;
     let mut last_pex_sent = Instant::now();
-    let mut known_pex_peers: HashSet<SocketAddrV4> = HashSet::new();
+    let mut known_pex_peers: HashSet<SocketAddr> = HashSet::new();
 
     loop {
         if *cancel_rx.borrow() || should_drop_peer(addr, &shared, &banned) {
@@ -7611,6 +7776,7 @@ fn spawn_torrent_worker(
                     {
                         let st = lock_state(&shared_dht);
                         for p in res.peers {
+                            let p = normalize_socket_addr(p);
                             if is_dialable_peer_addr(p)
                                 && !st.is_self_endpoint(p)
                                 && !st.peers.contains_key(&p)
@@ -7792,6 +7958,7 @@ fn spawn_torrent_worker(
                                 {
                                     let st = lock_state(&shared);
                                     for p in resp.peers {
+                                        let p = normalize_socket_addr(p);
                                         if is_dialable_peer_addr(p)
                                             && !st.is_self_endpoint(p)
                                             && !st.is_on_seeder_cooldown(&p)
@@ -7861,6 +8028,7 @@ fn spawn_torrent_worker(
                 }
                 Some(_) = active_set.join_next(), if !active_set.is_empty() => {}
                 Ok(p) = peer_feed_rx.recv() => {
+                    let p = normalize_socket_addr(p);
                     let skip = {
                         let st = lock_state(&shared);
                         !is_dialable_peer_addr(p)
@@ -7873,6 +8041,7 @@ fn spawn_torrent_worker(
                     }
                 }
                 Ok(hp_addr) = holepunch_dial_rx.recv() => {
+                    let hp_addr = normalize_socket_addr(hp_addr);
                     let can_dial = is_holepunch_enabled(&shared, &settings) && {
                         let st = lock_state(&shared);
                         let already_connected = if is_complete {
@@ -7966,6 +8135,7 @@ fn spawn_torrent_worker(
                             let should_announce = {
                                 let mut st = lock_state(&shared_dht);
                                 for p in res.peers {
+                                    let p = normalize_socket_addr(p);
                                     if is_dialable_peer_addr(p)
                                         && !st.is_self_endpoint(p)
                                         && !st.peers.contains_key(&p)
@@ -8071,6 +8241,7 @@ fn spawn_torrent_worker(
                             {
                                 let st = lock_state(&shared_dht);
                                 for p in res.peers {
+                                    let p = normalize_socket_addr(p);
                                     if is_dialable_peer_addr(p)
                                         && !st.is_self_endpoint(p)
                                         && !st.peers.contains_key(&p)
@@ -8153,6 +8324,7 @@ fn spawn_torrent_worker(
                                 {
                                     let st = lock_state(&shared_dht);
                                     for p in res.peers {
+                                        let p = normalize_socket_addr(p);
                                         if is_dialable_peer_addr(p)
                                             && !st.is_self_endpoint(p)
                                             && !st.peers.contains_key(&p)
@@ -8313,13 +8485,14 @@ fn spawn_single_tracker_announce(
                         tr.status = "working".to_owned();
                     }
                     let mut fed = 0usize;
-                    for peer_addr in &resp.peers {
-                        if is_dialable_peer_addr(*peer_addr)
-                            && !st.is_self_endpoint(*peer_addr)
-                            && !st.peers.contains_key(peer_addr)
-                            && !st.is_on_seeder_cooldown(peer_addr)
+                    for &peer_addr in &resp.peers {
+                        let peer_addr = normalize_socket_addr(peer_addr);
+                        if is_dialable_peer_addr(peer_addr)
+                            && !st.is_self_endpoint(peer_addr)
+                            && !st.peers.contains_key(&peer_addr)
+                            && !st.is_on_seeder_cooldown(&peer_addr)
                         {
-                            let _ = st.peer_feed_tx.send(*peer_addr);
+                            let _ = st.peer_feed_tx.send(peer_addr);
                             fed += 1;
                         }
                     }
@@ -8524,6 +8697,7 @@ async fn announce_event_to_trackers(
                     ),
                 );
                 for peer in resp.peers {
+                    let peer = normalize_socket_addr(peer);
                     if is_dialable_peer_addr(peer) && seen.insert(peer) {
                         aggregated.push(peer);
                         if let Some(tx) = peer_feed_tx {
@@ -8786,6 +8960,7 @@ async fn run_peer_session(
     internal_tx: mpsc::Sender<InternalUpdate>,
     event_tx: broadcast::Sender<EngineEvent>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let addr = normalize_socket_addr(addr);
     if *cancel_rx.borrow()
         || !is_dialable_peer_addr(addr)
         || lock_banned(&banned).contains(&addr.ip())
@@ -8971,7 +9146,7 @@ async fn run_peer_session(
     let mut remote_ut_metadata_id: Option<u8> = None;
     let mut remote_ut_holepunch_id: Option<u8> = None;
     let mut last_pex_sent = Instant::now();
-    let mut known_pex_peers: HashSet<SocketAddrV4> = HashSet::new();
+    let mut known_pex_peers: HashSet<SocketAddr> = HashSet::new();
     let mut peer_up_speed = SpeedWindow::new(SPEED_WINDOW_MS);
 
     loop {
@@ -10268,6 +10443,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::net::SocketAddr;
+    use std::net::SocketAddrV4;
 
     use bt_core::{sha1, BencodeValue, Bitfield};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12167,6 +12343,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
@@ -12450,6 +12627,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
         };
         build_shared_state(
@@ -13959,6 +14137,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
         };
 
@@ -14707,6 +14886,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
@@ -14840,6 +15020,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
@@ -15039,6 +15220,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
@@ -15161,6 +15343,7 @@ mod tests {
             utp_mux: Some(utp_mux),
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port,
+            listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
@@ -15243,7 +15426,9 @@ mod tests {
             ],
             added_flags: vec![0, 0],
             added6: vec!["[2001:db8::77]:51413".parse().unwrap()],
+            added6_flags: vec![0],
             dropped: vec![],
+            dropped6: vec![],
         };
         handle_pex_message(
             intro_addr,
@@ -15368,7 +15553,9 @@ mod tests {
             added: vec![non_hp_target_v4],
             added_flags: vec![0],
             added6: vec![],
+            added6_flags: vec![],
             dropped: vec![],
+            dropped6: vec![],
         };
         handle_pex_message(
             non_hp,
@@ -15398,7 +15585,9 @@ mod tests {
             added: vec![pex_target_v4],
             added_flags: vec![0],
             added6: vec![],
+            added6_flags: vec![],
             dropped: vec![],
+            dropped6: vec![],
         };
         handle_pex_message(
             intro_a,
@@ -15501,7 +15690,9 @@ mod tests {
             added: burst_peers.clone(),
             added_flags: vec![0; burst_peers.len()],
             added6: vec![],
+            added6_flags: vec![],
             dropped: vec![],
+            dropped6: vec![],
         };
         handle_pex_message(
             intro_a,
@@ -15672,7 +15863,9 @@ mod tests {
                 "[::]:0".parse().unwrap(),
                 "[ff02::1]:51413".parse().unwrap(),
             ],
+            added6_flags: vec![0, 0],
             dropped: vec![],
+            dropped6: vec![],
         };
         handle_pex_message(
             intro_addr,
@@ -15716,5 +15909,97 @@ mod tests {
             assert!(res.is_ok(), "run_peer_session hung on bogus peer {addr}");
             assert!(res.unwrap().is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn normalizes_ipv4_mapped_ipv6_across_dedup_cooldowns_self_ip_and_pex() {
+        let (shared, settings, banned, event_tx, info_hash, _utp_port) =
+            test_holepunch_state(51413).await;
+
+        // 1. Bogus IPv4-mapped addresses (`::ffff:0.0.0.0:6881`, `::ffff:224.0.0.1:6881`) are rejected.
+        assert!(!is_dialable_peer_addr(
+            "[::ffff:0.0.0.0]:6881".parse().unwrap()
+        ));
+        assert!(!is_dialable_peer_addr(
+            "[::ffff:224.0.0.1]:6881".parse().unwrap()
+        ));
+        assert!(is_dialable_peer_addr(
+            "[::ffff:198.51.100.42]:6881".parse().unwrap()
+        ));
+
+        // 2. `is_local_peer_addr` normalizes IPv4-mapped IPv6 consistently with IPv4.
+        assert!(is_local_peer_addr("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_local_peer_addr("::ffff:192.168.1.10".parse().unwrap()));
+        assert!(!is_local_peer_addr("::ffff:198.51.100.42".parse().unwrap()));
+
+        // 3. Self external IP (`yourip`) recorded as IPv4-mapped IPv6 matches IPv4 self endpoint and vice versa.
+        {
+            let st = lock_state(&shared);
+            st.record_observed_external_ip("::ffff:203.0.113.88".parse().unwrap());
+            assert!(st.is_self_endpoint("203.0.113.88:51413".parse().unwrap()));
+            assert!(st.is_self_endpoint("[::ffff:203.0.113.88]:51413".parse().unwrap()));
+            assert!(!st.is_self_endpoint("203.0.113.88:51414".parse().unwrap()));
+        }
+
+        // 4. Bad-peer cooldown recorded on IPv4-mapped IPv6 applies to canonical IPv4 and vice versa.
+        {
+            let mut st = lock_state(&shared);
+            let mapped: SocketAddr = "[::ffff:198.51.100.55]:6881".parse().unwrap();
+            let canonical: SocketAddr = "198.51.100.55:6882".parse().unwrap();
+            let _ = st.mark_bad_peer_cooldown(mapped, &banned);
+            assert!(st.is_on_bad_peer_cooldown(&canonical));
+            assert!(st.is_on_bad_peer_cooldown(&mapped));
+        }
+
+        // 5. `handle_pex_message` normalizes IPv4-mapped `added6` entries and skips IPv6 seeders when seeding.
+        let intro_addr: SocketAddr = "[2001:db8::10]:51413".parse().unwrap();
+        {
+            let mut st = lock_state(&shared);
+            let _ = st.register_peer_session(intro_addr);
+            st.set_peer_holepunch_id(intro_addr, Some(LOCAL_UT_HOLEPUNCH_ID));
+            // Mark all pieces complete so `we_are_seeding == true` to test `added6_flags`.
+            let n = st.our_bitfield.num_pieces();
+            for idx in 0..n {
+                st.our_bitfield.set_piece(idx);
+            }
+        }
+        let mut feed_rx = lock_state(&shared).peer_feed_tx.subscribe();
+        let pex = PexMessage {
+            added: vec![],
+            added_flags: vec![],
+            added6: vec![
+                "[2001:db8::99]:51413".parse().unwrap(),
+                "[2001:db8::9a]:51413".parse().unwrap(),
+                "[::ffff:198.51.100.77]:51413".parse().unwrap(),
+            ],
+            added6_flags: vec![PEX_FLAG_SEED, 0, 0],
+            dropped: vec![],
+            dropped6: vec![],
+        };
+        handle_pex_message(
+            intro_addr,
+            info_hash,
+            &pex.encode(),
+            &shared,
+            &banned,
+            &settings,
+            &event_tx,
+        );
+        let mut received = Vec::new();
+        while let Ok(addr) = feed_rx.try_recv() {
+            received.push(addr);
+        }
+        // Seed-flagged IPv6 peer `[2001:db8::99]:51413` must be skipped while seeding;
+        // leecher `[2001:db8::9a]:51413` is kept as IPv6;
+        // `[::ffff:198.51.100.77]:51413` is normalized to canonical IPv4 `198.51.100.77:51413`.
+        assert_eq!(
+            received,
+            vec![
+                "[2001:db8::9a]:51413".parse::<SocketAddr>().unwrap(),
+                "198.51.100.77:51413".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(received[0].to_string(), "[2001:db8::9a]:51413");
+        assert_eq!(received[1].to_string(), "198.51.100.77:51413");
     }
 }

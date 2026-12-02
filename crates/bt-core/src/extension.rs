@@ -378,7 +378,9 @@ pub struct PexMessage {
     pub added: Vec<SocketAddrV4>,
     pub added_flags: Vec<u8>,
     pub added6: Vec<SocketAddrV6>,
+    pub added6_flags: Vec<u8>,
     pub dropped: Vec<SocketAddrV4>,
+    pub dropped6: Vec<SocketAddrV6>,
 }
 
 impl PexMessage {
@@ -398,11 +400,20 @@ impl PexMessage {
                 b"added6".to_vec(),
                 BencodeValue::Bytes(encode_compact_v6(&self.added6)),
             );
+            let mut flags6 = self.added6_flags.clone();
+            flags6.resize(self.added6.len(), 0);
+            root.insert(b"added6.f".to_vec(), BencodeValue::Bytes(flags6));
         }
         if !self.dropped.is_empty() {
             root.insert(
                 b"dropped".to_vec(),
                 BencodeValue::Bytes(encode_compact_v4(&self.dropped)),
+            );
+        }
+        if !self.dropped6.is_empty() {
+            root.insert(
+                b"dropped6".to_vec(),
+                BencodeValue::Bytes(encode_compact_v6(&self.dropped6)),
             );
         }
         BencodeValue::Dict(root).encode()
@@ -428,16 +439,28 @@ impl PexMessage {
             .and_then(BencodeValue::as_bytes)
             .map(decode_compact_v6)
             .unwrap_or_default();
+        let added6_flags = dict
+            .get(b"added6.f".as_slice())
+            .and_then(BencodeValue::as_bytes)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
         let dropped = dict
             .get(b"dropped".as_slice())
             .and_then(BencodeValue::as_bytes)
             .map(decode_compact_v4)
             .unwrap_or_default();
+        let dropped6 = dict
+            .get(b"dropped6".as_slice())
+            .and_then(BencodeValue::as_bytes)
+            .map(decode_compact_v6)
+            .unwrap_or_default();
         Ok(Self {
             added,
             added_flags,
             added6,
+            added6_flags,
             dropped,
+            dropped6,
         })
     }
 }
@@ -713,40 +736,67 @@ mod tests {
             ],
             added_flags: vec![0x00, PEX_FLAG_SEED],
             added6: Vec::new(),
+            added6_flags: Vec::new(),
             dropped: vec![SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 6889)],
+            dropped6: Vec::new(),
         };
         let encoded = msg.encode();
         let decoded = PexMessage::decode(&encoded).unwrap();
         assert_eq!(decoded, msg);
 
-        // Unknown keys (added6/dropped6) and truncated trailing bytes are gracefully ignored.
+        // Unspecified IPv6 entries and truncated trailing bytes are gracefully ignored.
         let mut dict = BTreeMap::new();
         dict.insert(
             b"added".to_vec(),
             BencodeValue::Bytes(vec![198, 51, 100, 1, 0x1A, 0xE1, 0xFF, 0xFE]), // 1 valid + 2 truncated
         );
-        dict.insert(b"added6".to_vec(), BencodeValue::Bytes(vec![0u8; 18]));
-        dict.insert(b"dropped6".to_vec(), BencodeValue::Bytes(vec![0u8; 18]));
+        dict.insert(b"added6".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+        dict.insert(b"dropped6".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
         let parsed = PexMessage::decode(&BencodeValue::Dict(dict).encode()).unwrap();
         assert_eq!(
             parsed.added,
             vec![SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 6881)]
         );
+        assert!(parsed.added6.is_empty());
+        assert!(parsed.dropped6.is_empty());
 
         // Non-dict payload returns a clean error.
         assert!(PexMessage::decode(b"i42e").is_err());
 
-        // Round-trip added + added.f + added6 (IPv6 18-byte compact).
-        let v6_peer =
+        // Round-trip added + added.f + dropped + added6 + added6.f + dropped6 (IPv6 18-byte compact).
+        let v6_peer_1 =
             SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 51413, 0, 0);
+        let v6_peer_2 =
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), 6881, 0, 0);
+        let v6_dropped =
+            SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9), 6889, 0, 0);
         let full = PexMessage {
             added: vec![SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 6881)],
             added_flags: vec![PEX_FLAG_SEED],
-            added6: vec![v6_peer],
+            added6: vec![v6_peer_1, v6_peer_2],
+            added6_flags: vec![PEX_FLAG_SEED, 0x00],
             dropped: vec![SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 6882)],
+            dropped6: vec![v6_dropped],
         };
-        let decoded = PexMessage::decode(&full.encode()).unwrap();
+        let encoded_full = full.encode();
+        let decoded = PexMessage::decode(&encoded_full).unwrap();
         assert_eq!(decoded, full);
+        // Verify wire dictionary contains `added6.f` and `dropped6` keys.
+        let wire = bencode::decode(&encoded_full).unwrap();
+        let wire_dict = wire.as_dict().unwrap();
+        assert_eq!(
+            wire_dict
+                .get(b"added6.f".as_slice())
+                .and_then(BencodeValue::as_bytes),
+            Some([PEX_FLAG_SEED, 0x00].as_slice())
+        );
+        assert_eq!(
+            wire_dict
+                .get(b"dropped6".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                .map(<[u8]>::len),
+            Some(18)
+        );
     }
 
     #[test]

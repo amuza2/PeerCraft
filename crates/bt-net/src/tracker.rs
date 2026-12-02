@@ -2,12 +2,12 @@
 
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bt_core::{bencode, BencodeError, BencodeValue, InfoHash, PeerId};
+use bt_core::{bencode, normalize_socket_addr, BencodeError, BencodeValue, InfoHash, PeerId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -26,9 +26,9 @@ const UDP_ACTION_SCRAPE: u32 = 2;
 const UDP_ACTION_ERROR: u32 = 3;
 
 const TRACKER_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_PER_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const UDP_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(1500);
 const UDP_PER_ADDR_TIMEOUT: Duration = Duration::from_millis(3500);
-const MAX_UDP_ADDRS: usize = 3;
 const FALLBACK_LISTEN_PORT: u16 = 6881;
 const MAX_HTTP_REDIRECTS: usize = 3;
 
@@ -120,6 +120,7 @@ pub enum TrackerError {
     FailureReason(String),
     MissingField(&'static str),
     InvalidCompactPeersLength(usize),
+    InvalidCompactPeers6Length(usize),
     InvalidUdpResponse(&'static str),
     Tls(String),
 }
@@ -139,6 +140,9 @@ impl fmt::Display for TrackerError {
             Self::MissingField(name) => write!(f, "tracker response missing '{name}'"),
             Self::InvalidCompactPeersLength(n) => {
                 write!(f, "compact peers length ({n}) is not a multiple of 6")
+            }
+            Self::InvalidCompactPeers6Length(n) => {
+                write!(f, "compact peers6 length ({n}) is not a multiple of 18")
             }
             Self::InvalidUdpResponse(reason) => write!(f, "invalid UDP tracker response: {reason}"),
             Self::Tls(reason) => write!(f, "tracker TLS error: {reason}"),
@@ -193,24 +197,44 @@ impl AnnounceResponse {
             .and_then(BencodeValue::as_int)
             .map(|n| n.max(0) as u64);
 
-        let peers_val = dict
-            .get(b"peers".as_slice())
-            .ok_or(TrackerError::MissingField("peers"))?;
+        let peers_val = dict.get(b"peers".as_slice());
+        let peers6_val = dict.get(b"peers6".as_slice());
+        if peers_val.is_none() && peers6_val.is_none() {
+            return Err(TrackerError::MissingField("peers"));
+        }
 
         let mut peers = Vec::new();
-        if let Some(compact_bytes) = peers_val.as_bytes() {
-            peers = parse_compact_peers(compact_bytes)?;
-        } else if let Some(list) = peers_val.as_list() {
-            for item in list {
-                if let Some(d) = item.as_dict() {
-                    if let (Some(ip_str), Some(port)) = (
-                        d.get(b"ip".as_slice()).and_then(BencodeValue::as_str),
-                        d.get(b"port".as_slice()).and_then(BencodeValue::as_int),
-                    ) {
-                        if let Ok(ip) = ip_str.parse() {
-                            peers.push(SocketAddr::new(ip, port as u16));
+        if let Some(val) = peers_val {
+            if let Some(compact_bytes) = val.as_bytes() {
+                for addr in parse_compact_peers(compact_bytes)? {
+                    if !peers.contains(&addr) {
+                        peers.push(addr);
+                    }
+                }
+            } else if let Some(list) = val.as_list() {
+                for item in list {
+                    if let Some(d) = item.as_dict() {
+                        if let (Some(ip_str), Some(port_i64)) = (
+                            d.get(b"ip".as_slice()).and_then(BencodeValue::as_str),
+                            d.get(b"port".as_slice()).and_then(BencodeValue::as_int),
+                        ) {
+                            if let (Ok(ip), Ok(port)) =
+                                (ip_str.parse::<IpAddr>(), u16::try_from(port_i64))
+                            {
+                                let addr = normalize_socket_addr(SocketAddr::new(ip, port));
+                                if !peers.contains(&addr) {
+                                    peers.push(addr);
+                                }
+                            }
                         }
                     }
+                }
+            }
+        }
+        if let Some(compact6) = peers6_val.and_then(BencodeValue::as_bytes) {
+            for addr in parse_compact_peers_v6(compact6)? {
+                if !peers.contains(&addr) {
+                    peers.push(addr);
                 }
             }
         }
@@ -545,16 +569,21 @@ pub fn decode_udp_scrape_response(
     })
 }
 
-/// DNS lookup timeout for UDP tracker hostnames.
+/// DNS lookup timeout for tracker hostnames.
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 
-async fn resolve_udp_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, TrackerError> {
-    let resolved = timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
+/// Deduplicates, normalizes, and interleaves IPv4/IPv6 resolved addresses while preserving
+/// every resolved `SocketAddr` so unreachable addresses of one family immediately fall back
+/// to the other family without dropping any candidates.
+fn order_resolved_addrs<I: IntoIterator<Item = SocketAddr>>(resolved: I) -> Vec<SocketAddr> {
     let mut v4: Vec<SocketAddr> = Vec::new();
     let mut v6: Vec<SocketAddr> = Vec::new();
-    for addr in resolved {
+    let mut first_is_v6 = None;
+    for raw in resolved {
+        let addr = normalize_socket_addr(raw);
+        if first_is_v6.is_none() {
+            first_is_v6 = Some(addr.is_ipv6());
+        }
         if addr.is_ipv4() {
             if !v4.contains(&addr) {
                 v4.push(addr);
@@ -563,26 +592,76 @@ async fn resolve_udp_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, Tra
             v6.push(addr);
         }
     }
-    v4.extend(v6);
-    if v4.is_empty() {
+    let mut combined = Vec::with_capacity(v4.len() + v6.len());
+    let (mut primary, mut secondary) = if first_is_v6 == Some(true) {
+        (v6.into_iter(), v4.into_iter())
+    } else {
+        (v4.into_iter(), v6.into_iter())
+    };
+    loop {
+        match (primary.next(), secondary.next()) {
+            (None, None) => break,
+            (Some(a), Some(b)) => {
+                combined.push(a);
+                combined.push(b);
+            }
+            (Some(a), None) => combined.push(a),
+            (None, Some(b)) => combined.push(b),
+        }
+    }
+    combined
+}
+
+async fn resolve_tracker_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, TrackerError> {
+    let resolved = timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| TrackerError::Timeout)??;
+    let combined = order_resolved_addrs(resolved);
+    if combined.is_empty() {
         return Err(TrackerError::Io(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             format!("no resolved address for {host}:{port}"),
         )));
     }
-    v4.truncate(MAX_UDP_ADDRS);
-    Ok(v4)
+    Ok(combined)
 }
 
 async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket, TrackerError> {
-    let bind_addr = if target.is_ipv4() {
-        "0.0.0.0:0"
+    let socket = if target.is_ipv4() {
+        UdpSocket::bind("0.0.0.0:0").await?
     } else {
-        "[::]:0"
+        crate::bind_udp_v6_only(0)?
     };
-    let socket = UdpSocket::bind(bind_addr).await?;
     socket.connect(target).await?;
     Ok(socket)
+}
+
+async fn connect_tracker_tcp(host: &str, port: u16) -> Result<TcpStream, TrackerError> {
+    let addrs = resolve_tracker_addrs(host, port).await?;
+    connect_tracker_tcp_addrs(&addrs).await
+}
+
+async fn connect_tracker_tcp_addrs(addrs: &[SocketAddr]) -> Result<TcpStream, TrackerError> {
+    if addrs.is_empty() {
+        return Err(TrackerError::Io(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no resolved tracker address",
+        )));
+    }
+    let per_addr_timeout = if addrs.len() == 1 {
+        TRACKER_TIMEOUT
+    } else {
+        HTTP_PER_ADDR_CONNECT_TIMEOUT
+    };
+    let mut last_err = TrackerError::Timeout;
+    for &target in addrs {
+        match timeout(per_addr_timeout, TcpStream::connect(target)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_err = TrackerError::Io(err),
+            Err(_) => last_err = TrackerError::Timeout,
+        }
+    }
+    Err(last_err)
 }
 
 async fn udp_send_recv_with_retransmit(
@@ -618,7 +697,7 @@ async fn udp_send_recv_with_retransmit(
 }
 
 /// Performs a BEP 15 UDP tracker connect + scrape (action = 2) handshake,
-/// trying up to 3 resolved IPv4-first addresses with 1.5s retransmission.
+/// trying all resolved IPv4/IPv6 addresses with multi-address fallback and 1.5s retransmission.
 pub async fn udp_scrape(
     tracker_url: &str,
     info_hash: InfoHash,
@@ -637,9 +716,23 @@ async fn udp_scrape_inner(
     let authority = rest.split('/').next().unwrap_or(rest);
     let (host, port) = split_host_port(authority, 80)?;
 
-    let addrs = resolve_udp_addrs(host, port).await?;
+    let addrs = resolve_tracker_addrs(host, port).await?;
+    udp_scrape_addrs(&addrs, info_hash, counters).await
+}
+
+async fn udp_scrape_addrs(
+    addrs: &[SocketAddr],
+    info_hash: InfoHash,
+    counters: Option<&WireCounters>,
+) -> Result<ScrapeResponse, TrackerError> {
+    if addrs.is_empty() {
+        return Err(TrackerError::Io(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no resolved tracker address",
+        )));
+    }
     let mut last_err = TrackerError::Timeout;
-    for target in addrs {
+    for &target in addrs {
         let attempt = timeout(UDP_PER_ADDR_TIMEOUT, async {
             let socket = bind_udp_for_target(target).await?;
             let (connection_id, _tx_connect) = udp_connect(&socket, counters).await?;
@@ -756,12 +849,7 @@ async fn fetch_http_body(
                     }
                 })?
         } else {
-            timeout(
-                TRACKER_TIMEOUT,
-                TcpStream::connect((parsed.host, parsed.port)),
-            )
-            .await
-            .map_err(|_| TrackerError::Timeout)??
+            connect_tracker_tcp(parsed.host, parsed.port).await?
         };
 
         let http_req = format!(
@@ -893,6 +981,22 @@ pub fn decode_udp_announce_response(
     buf: &[u8],
     expected_tx_id: u32,
 ) -> Result<AnnounceResponse, TrackerError> {
+    decode_udp_announce_response_for_family(buf, expected_tx_id, false)
+}
+
+/// Decodes a BEP 15 / BEP 7 IPv6 UDP announce response (20-byte header + 18-byte compact IPv6 peers).
+pub fn decode_udp_announce_response_v6(
+    buf: &[u8],
+    expected_tx_id: u32,
+) -> Result<AnnounceResponse, TrackerError> {
+    decode_udp_announce_response_for_family(buf, expected_tx_id, true)
+}
+
+fn decode_udp_announce_response_for_family(
+    buf: &[u8],
+    expected_tx_id: u32,
+    ipv6: bool,
+) -> Result<AnnounceResponse, TrackerError> {
     if buf.len() < 8 {
         return Err(TrackerError::InvalidUdpResponse(
             "announce response too short",
@@ -918,7 +1022,11 @@ pub fn decode_udp_announce_response(
     let interval = u64::from(u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]));
     let leechers = u64::from(u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]));
     let seeders = u64::from(u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]));
-    let peers = parse_compact_peers(&buf[20..])?;
+    let peers = if ipv6 {
+        parse_compact_peers_v6(&buf[20..])?
+    } else {
+        parse_compact_peers(&buf[20..])?
+    };
 
     Ok(AnnounceResponse {
         interval,
@@ -943,7 +1051,7 @@ async fn udp_connect(
 }
 
 /// Performs a BEP 15 UDP tracker connect + announce handshake,
-/// trying up to 3 resolved IPv4-first addresses with 1.5s retransmission.
+/// trying all resolved IPv4/IPv6 addresses with multi-address fallback and 1.5s retransmission.
 pub async fn udp_announce(
     tracker_url: &str,
     req: &AnnounceRequest,
@@ -962,9 +1070,23 @@ async fn udp_announce_inner(
     let authority = rest.split('/').next().unwrap_or(rest);
     let (host, port) = split_host_port(authority, 80)?;
 
-    let addrs = resolve_udp_addrs(host, port).await?;
+    let addrs = resolve_tracker_addrs(host, port).await?;
+    udp_announce_addrs(&addrs, req, counters).await
+}
+
+async fn udp_announce_addrs(
+    addrs: &[SocketAddr],
+    req: &AnnounceRequest,
+    counters: Option<&WireCounters>,
+) -> Result<AnnounceResponse, TrackerError> {
+    if addrs.is_empty() {
+        return Err(TrackerError::Io(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no resolved tracker address",
+        )));
+    }
     let mut last_err = TrackerError::Timeout;
-    for target in addrs {
+    for &target in addrs {
         let attempt = timeout(UDP_PER_ADDR_TIMEOUT, async {
             let socket = bind_udp_for_target(target).await?;
             let (connection_id, _tx_connect) = udp_connect(&socket, counters).await?;
@@ -974,7 +1096,7 @@ async fn udp_announce_inner(
             let mut ann_resp = vec![0u8; 4096];
             let n =
                 udp_send_recv_with_retransmit(&socket, &ann_req, &mut ann_resp, counters).await?;
-            decode_udp_announce_response(&ann_resp[..n], tx_announce)
+            decode_udp_announce_response_for_family(&ann_resp[..n], tx_announce, target.is_ipv6())
         })
         .await;
         match attempt {
@@ -1002,17 +1124,58 @@ fn parse_compact_peers(bytes: &[u8]) -> Result<Vec<SocketAddr>, TrackerError> {
         .collect())
 }
 
+fn parse_compact_peers_v6(bytes: &[u8]) -> Result<Vec<SocketAddr>, TrackerError> {
+    if !bytes.len().is_multiple_of(18) {
+        return Err(TrackerError::InvalidCompactPeers6Length(bytes.len()));
+    }
+    Ok(bytes
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&chunk[..16]);
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+            normalize_socket_addr(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
+        })
+        .collect())
+}
+
 fn split_host_port(authority: &str, default_port: u16) -> Result<(&str, u16), TrackerError> {
-    if let Some((host, port_str)) = authority.rsplit_once(':') {
-        if !host.is_empty() && !port_str.is_empty() {
+    if authority.is_empty() {
+        return Err(TrackerError::InvalidUrl(authority.to_owned()));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = rest.find(']') else {
+            return Err(TrackerError::InvalidUrl(authority.to_owned()));
+        };
+        let host = &rest[..close_idx];
+        if host.is_empty() {
+            return Err(TrackerError::InvalidUrl(authority.to_owned()));
+        }
+        let after = &rest[close_idx + 1..];
+        if after.is_empty() {
+            return Ok((host, default_port));
+        }
+        if let Some(port_str) = after.strip_prefix(':') {
+            if port_str.is_empty() {
+                return Err(TrackerError::InvalidUrl(authority.to_owned()));
+            }
             let port = port_str
                 .parse::<u16>()
                 .map_err(|_| TrackerError::InvalidUrl(authority.to_owned()))?;
             return Ok((host, port));
         }
-    }
-    if authority.is_empty() {
         return Err(TrackerError::InvalidUrl(authority.to_owned()));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if !host.is_empty() && !port_str.is_empty() && !host.contains(':') {
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| TrackerError::InvalidUrl(authority.to_owned()))?;
+            return Ok((host, port));
+        }
     }
     Ok((authority, default_port))
 }
@@ -1575,5 +1738,309 @@ mod tests {
             ))]
         );
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn decodes_bep7_peers6_dictionary_ipv6_and_normalizes_ipv4_mapped() {
+        let v4_peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 6881));
+        let v6_ip = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x42);
+        let v6_peer = SocketAddr::V6(SocketAddrV6::new(v6_ip, 51413, 0, 0));
+        let mapped_v4 = Ipv4Addr::new(203, 0, 113, 7);
+        let mapped_v6 = mapped_v4.to_ipv6_mapped();
+
+        let mut compact6 = Vec::with_capacity(36);
+        compact6.extend_from_slice(&v6_ip.octets());
+        compact6.extend_from_slice(&51413u16.to_be_bytes());
+        compact6.extend_from_slice(&mapped_v6.octets());
+        compact6.extend_from_slice(&6889u16.to_be_bytes());
+
+        // Both `peers` and `peers6` present.
+        let mut dict = BTreeMap::new();
+        dict.insert(b"interval".to_vec(), BencodeValue::Int(1800));
+        dict.insert(
+            b"peers".to_vec(),
+            BencodeValue::Bytes(vec![198, 51, 100, 10, 0x1A, 0xE1]),
+        );
+        dict.insert(b"peers6".to_vec(), BencodeValue::Bytes(compact6.clone()));
+        let resp = AnnounceResponse::from_bencode(&BencodeValue::Dict(dict).encode()).unwrap();
+        assert_eq!(
+            resp.peers,
+            vec![
+                v4_peer,
+                v6_peer,
+                SocketAddr::V4(SocketAddrV4::new(mapped_v4, 6889)),
+            ]
+        );
+
+        // `peers6`-only response (no `peers` key).
+        let mut dict6_only = BTreeMap::new();
+        dict6_only.insert(b"interval".to_vec(), BencodeValue::Int(900));
+        dict6_only.insert(b"peers6".to_vec(), BencodeValue::Bytes(compact6));
+        let resp6 =
+            AnnounceResponse::from_bencode(&BencodeValue::Dict(dict6_only).encode()).unwrap();
+        assert_eq!(
+            resp6.peers,
+            vec![v6_peer, SocketAddr::V4(SocketAddrV4::new(mapped_v4, 6889))]
+        );
+
+        // Dictionary-format IPv6 peers.
+        let mut p_dict = BTreeMap::new();
+        p_dict.insert(
+            b"ip".to_vec(),
+            BencodeValue::Bytes(b"2001:db8::42".to_vec()),
+        );
+        p_dict.insert(b"port".to_vec(), BencodeValue::Int(51413));
+        let mut dict_list = BTreeMap::new();
+        dict_list.insert(b"interval".to_vec(), BencodeValue::Int(600));
+        dict_list.insert(
+            b"peers".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(p_dict)]),
+        );
+        let resp_list =
+            AnnounceResponse::from_bencode(&BencodeValue::Dict(dict_list).encode()).unwrap();
+        assert_eq!(resp_list.peers, vec![v6_peer]);
+
+        // Malformed `peers6` length (not a multiple of 18) returns error.
+        let mut bad = BTreeMap::new();
+        bad.insert(b"interval".to_vec(), BencodeValue::Int(600));
+        bad.insert(b"peers6".to_vec(), BencodeValue::Bytes(vec![0u8; 17]));
+        assert!(matches!(
+            AnnounceResponse::from_bencode(&BencodeValue::Dict(bad).encode()),
+            Err(TrackerError::InvalidCompactPeers6Length(17))
+        ));
+
+        // Verify BEP 7: HTTP announce URL omits discouraged `&ipv4=` / `&ipv6=` query params.
+        let req = AnnounceRequest {
+            info_hash: InfoHash::new([0x44; 20]),
+            peer_id: *b"-PC0001-IPV6URLTEST1",
+            port: 51413,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1024,
+            compact: true,
+            event: Some(AnnounceEvent::Started),
+        };
+        let url = req.build_http_url("http://[::1]:6969/announce");
+        assert!(!url.contains("ipv4="));
+        assert!(!url.contains("ipv6="));
+        let parsed = parse_http_tracker_url(&url).unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 6969);
+        assert_eq!(parsed.authority, "[::1]:6969");
+        let parsed_default = parse_http_tracker_url("https://[2001:db8::1]/announce").unwrap();
+        assert!(parsed_default.use_tls);
+        assert_eq!(parsed_default.host, "2001:db8::1");
+        assert_eq!(parsed_default.port, 443);
+        assert_eq!(parsed_default.authority, "[2001:db8::1]");
+    }
+
+    #[tokio::test]
+    async fn ipv6_http_and_udp_trackers_return_compact_peers6() {
+        let tcp_listener =
+            match crate::bind_tcp_v6_addr(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)) {
+                Ok(l) => l,
+                Err(_) => return, // Skip cleanly on IPv4-only hosts
+            };
+        let http_addr = tcp_listener.local_addr().unwrap();
+        let expected_v6_peer = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 51413, 0, 0));
+
+        let http_server = tokio::spawn(async move {
+            let (mut sock, _) = tcp_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let mut peers6 = Vec::with_capacity(18);
+            peers6.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+            peers6.extend_from_slice(&51413u16.to_be_bytes());
+            let mut dict = BTreeMap::new();
+            dict.insert(b"interval".to_vec(), BencodeValue::Int(900));
+            dict.insert(b"peers6".to_vec(), BencodeValue::Bytes(peers6));
+            let body = BencodeValue::Dict(dict).encode();
+            let hdr = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+        });
+
+        let req = AnnounceRequest {
+            info_hash: InfoHash::new([0x55; 20]),
+            peer_id: *b"-PC0001-IPV6TRACKER1",
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1024,
+            compact: true,
+            event: Some(AnnounceEvent::Started),
+        };
+        let http_resp = announce(&format!("http://{http_addr}/announce"), &req)
+            .await
+            .unwrap();
+        assert_eq!(http_resp.peers, vec![expected_v6_peer]);
+        http_server.await.unwrap();
+
+        // IPv6 BEP 15 UDP tracker returning 18-byte compact IPv6 peer.
+        let udp_sock =
+            crate::bind_udp_v6_addr(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap();
+        let udp_server = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let (n, src) = udp_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 16);
+            let mut c_resp = [0u8; 16];
+            c_resp[0..4].copy_from_slice(&UDP_ACTION_CONNECT.to_be_bytes());
+            c_resp[4..8].copy_from_slice(&buf[12..16]);
+            c_resp[8..16].copy_from_slice(&0xCAFE_BABE_1234_5678u64.to_be_bytes());
+            udp_sock.send_to(&c_resp, src).await.unwrap();
+
+            let (n, src) = udp_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 98);
+            let mut a_resp = Vec::with_capacity(38);
+            a_resp.extend_from_slice(&UDP_ACTION_ANNOUNCE.to_be_bytes());
+            a_resp.extend_from_slice(&buf[12..16]);
+            a_resp.extend_from_slice(&600u32.to_be_bytes());
+            a_resp.extend_from_slice(&1u32.to_be_bytes());
+            a_resp.extend_from_slice(&2u32.to_be_bytes());
+            a_resp.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+            a_resp.extend_from_slice(&51413u16.to_be_bytes());
+            udp_sock.send_to(&a_resp, src).await.unwrap();
+        });
+
+        let udp_resp = announce(&format!("udp://{udp_addr}/announce"), &req)
+            .await
+            .unwrap();
+        assert_eq!(udp_resp.interval, 600);
+        assert_eq!(udp_resp.peers, vec![expected_v6_peer]);
+        udp_server.await.unwrap();
+    }
+
+    #[test]
+    fn order_resolved_addrs_preserves_all_and_interleaves_ipv6_and_ipv4() {
+        let v6_a: SocketAddr = "[2001:db8::1]:6969".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:6969".parse().unwrap();
+        let v6_c: SocketAddr = "[2001:db8::3]:6969".parse().unwrap();
+        let v4_a: SocketAddr = "198.51.100.10:6969".parse().unwrap();
+        let v4_b: SocketAddr = "198.51.100.11:6969".parse().unwrap();
+        let mapped_v4_a: SocketAddr = "[::ffff:198.51.100.10]:6969".parse().unwrap();
+
+        // DNS returns 3 AAAA records before 2 A records (+ a duplicate IPv4-mapped entry):
+        // all 5 unique addresses are preserved and IPv4 appears immediately after the 1st IPv6.
+        let ordered = order_resolved_addrs(vec![v6_a, v6_b, v6_c, v4_a, mapped_v4_a, v4_b]);
+        assert_eq!(ordered, vec![v6_a, v4_a, v6_b, v4_b, v6_c]);
+
+        // DNS returns IPv4 first: IPv6 appears immediately after the 1st IPv4.
+        let ordered_v4_first = order_resolved_addrs(vec![v4_a, v4_b, v6_a]);
+        assert_eq!(ordered_v4_first, vec![v4_a, v6_a, v4_b]);
+    }
+
+    #[tokio::test]
+    async fn udp_announce_and_scrape_fallback_from_unreachable_ipv6_to_working_ipv4() {
+        // Working IPv4 mock UDP tracker handling one announce (connect + announce)
+        // followed by one scrape (connect + scrape).
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = server_sock.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+
+            // --- Announce: Connect ---
+            let (n, src) = server_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 16);
+            let mut c_resp = [0u8; 16];
+            c_resp[0..4].copy_from_slice(&UDP_ACTION_CONNECT.to_be_bytes());
+            c_resp[4..8].copy_from_slice(&buf[12..16]);
+            c_resp[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+            server_sock.send_to(&c_resp, src).await.unwrap();
+
+            // --- Announce: Request ---
+            let (n, src) = server_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 98);
+            let mut a_resp = Vec::with_capacity(26);
+            a_resp.extend_from_slice(&UDP_ACTION_ANNOUNCE.to_be_bytes());
+            a_resp.extend_from_slice(&buf[12..16]);
+            a_resp.extend_from_slice(&900u32.to_be_bytes()); // interval
+            a_resp.extend_from_slice(&3u32.to_be_bytes()); // leechers
+            a_resp.extend_from_slice(&11u32.to_be_bytes()); // seeders
+            a_resp.extend_from_slice(&[198, 51, 100, 77, 0x1A, 0xE1]); // 198.51.100.77:6881
+            server_sock.send_to(&a_resp, src).await.unwrap();
+
+            // --- Scrape: Connect ---
+            let (n, src) = server_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 16);
+            let mut c_resp2 = [0u8; 16];
+            c_resp2[0..4].copy_from_slice(&UDP_ACTION_CONNECT.to_be_bytes());
+            c_resp2[4..8].copy_from_slice(&buf[12..16]);
+            c_resp2[8..16].copy_from_slice(&0x8877_6655_4433_2211u64.to_be_bytes());
+            server_sock.send_to(&c_resp2, src).await.unwrap();
+
+            // --- Scrape: Request ---
+            let (n, src) = server_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 36);
+            let mut s_resp = [0u8; 20];
+            s_resp[0..4].copy_from_slice(&UDP_ACTION_SCRAPE.to_be_bytes());
+            s_resp[4..8].copy_from_slice(&buf[12..16]);
+            s_resp[8..12].copy_from_slice(&21u32.to_be_bytes()); // seeders
+            s_resp[12..16].copy_from_slice(&400u32.to_be_bytes()); // completed
+            s_resp[16..20].copy_from_slice(&6u32.to_be_bytes()); // leechers
+            server_sock.send_to(&s_resp, src).await.unwrap();
+        });
+
+        // Unreachable IPv6 address (RFC 3849 documentation prefix, or closed loopback port) first,
+        // followed by our working localhost IPv4 UDP tracker.
+        let unreachable_v6: SocketAddr = "[2001:db8::1]:6969".parse().unwrap();
+        let targets = [unreachable_v6, v4_addr];
+
+        let ih = InfoHash::new([0x66; 20]);
+        let req = AnnounceRequest {
+            info_hash: ih,
+            peer_id: *b"-PC0001-FALLBACKTEST",
+            port: 51413,
+            uploaded: 0,
+            downloaded: 0,
+            left: 16_384,
+            compact: true,
+            event: Some(AnnounceEvent::Started),
+        };
+
+        let ann = udp_announce_addrs(&targets, &req, None)
+            .await
+            .expect("UDP announce must fall back from unreachable IPv6 to working IPv4");
+        assert_eq!(ann.interval, 900);
+        assert_eq!(ann.complete, Some(11));
+        assert_eq!(ann.incomplete, Some(3));
+        assert_eq!(
+            ann.peers,
+            vec![SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(198, 51, 100, 77),
+                6881
+            ))]
+        );
+
+        let scraped = udp_scrape_addrs(&targets, ih, None)
+            .await
+            .expect("UDP scrape must fall back from unreachable IPv6 to working IPv4");
+        assert_eq!(
+            scraped,
+            ScrapeResponse {
+                complete: 21,
+                downloaded: 400,
+                incomplete: 6,
+            }
+        );
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_tracker_tcp_falls_back_from_unreachable_ipv6_to_working_ipv4() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _peer) = listener.accept().await.unwrap();
+        });
+
+        let unreachable_v6: SocketAddr = "[2001:db8::1]:6969".parse().unwrap();
+        let stream = connect_tracker_tcp_addrs(&[unreachable_v6, v4_addr])
+            .await
+            .expect("TCP tracker dial must fall back from unreachable IPv6 to working IPv4");
+        assert_eq!(stream.peer_addr().unwrap(), v4_addr);
+        accept_task.await.unwrap();
     }
 }

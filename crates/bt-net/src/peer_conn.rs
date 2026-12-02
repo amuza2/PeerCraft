@@ -38,12 +38,13 @@ impl PeerStream {
         }
     }
 
-    /// Returns the remote peer's socket address.
+    /// Returns the remote peer's normalized socket address (`::ffff:a.b.c.d` -> `a.b.c.d`).
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        match self {
-            Self::Tcp(s) => s.peer_addr(),
-            Self::Utp(s) => Ok(s.peer_addr()),
-        }
+        let addr = match self {
+            Self::Tcp(s) => s.peer_addr()?,
+            Self::Utp(s) => s.peer_addr(),
+        };
+        Ok(bt_core::normalize_socket_addr(addr))
     }
 }
 
@@ -309,7 +310,7 @@ impl PeerConnection {
             read_buf: Vec::with_capacity(32 * 1024),
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
-            remote_addr,
+            remote_addr: bt_core::normalize_socket_addr(remote_addr),
             wire_counters: None,
             pending_overhead_rx: HANDSHAKE_LEN as u64,
             pending_overhead_tx: HANDSHAKE_LEN as u64,
@@ -365,7 +366,7 @@ impl PeerConnection {
             read_buf: Vec::with_capacity(32 * 1024),
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
-            remote_addr,
+            remote_addr: bt_core::normalize_socket_addr(remote_addr),
             wire_counters: None,
             pending_overhead_rx: mse_res.wire_rx.saturating_add(HANDSHAKE_LEN as u64),
             pending_overhead_tx: mse_res.wire_tx.saturating_add(HANDSHAKE_LEN as u64),
@@ -449,7 +450,7 @@ impl PeerConnection {
             read_buf: Vec::with_capacity(32 * 1024),
             remote_peer_id: remote_hs.peer_id,
             remote_supports_extensions: remote_hs.supports_extensions(),
-            remote_addr,
+            remote_addr: bt_core::normalize_socket_addr(remote_addr),
             wire_counters: None,
             pending_overhead_rx: HANDSHAKE_LEN as u64,
             pending_overhead_tx: HANDSHAKE_LEN as u64,

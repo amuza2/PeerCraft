@@ -33,7 +33,9 @@ pub use magnet::{MagnetError, MagnetLink};
 pub use metainfo::{
     build_magnet_uri, export_torrent_bytes, FileMode, Info, Metainfo, MetainfoError, TorrentFile,
 };
-pub use peer::{Handshake, PeerId, PeerMessage, PeerState, PeerWireError};
+pub use peer::{
+    normalize_ip, normalize_socket_addr, Handshake, PeerId, PeerMessage, PeerState, PeerWireError,
+};
 pub use peer_client::{decode_peer_id, sanitize_client_version};
 pub use piece::{
     blocks_for_piece, compute_piece_priorities, verify_piece, BlockSpec, PiecePicker,

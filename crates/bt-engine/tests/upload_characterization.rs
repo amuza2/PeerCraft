@@ -332,7 +332,9 @@ async fn characterize_pex_discovers_and_dials_leecher() {
         added: vec![SocketAddrV4::new(*leecher_b_v4.ip(), leecher_b_v4.port())],
         added_flags: vec![0x00], // leecher (not a seeder)
         added6: Vec::new(),
+        added6_flags: Vec::new(),
         dropped: Vec::new(),
+        dropped6: Vec::new(),
     };
     peer_a
         .send(&PeerMessage::Extended {
@@ -470,7 +472,9 @@ async fn characterize_private_torrent_disables_pex() {
         added: vec![SocketAddrV4::new(*decoy_v4.ip(), decoy_v4.port())],
         added_flags: vec![0x00],
         added6: Vec::new(),
+        added6_flags: Vec::new(),
         dropped: Vec::new(),
+        dropped6: Vec::new(),
     };
     peer.send(&PeerMessage::Extended {
         id: LOCAL_UT_PEX_ID,
@@ -1364,7 +1368,9 @@ async fn characterize_download_immediate_dht_and_pex_with_private_suppression() 
         added: vec![SocketAddrV4::new(*pex_target_v4.ip(), pex_target_v4.port())],
         added_flags: vec![0x00],
         added6: Vec::new(),
+        added6_flags: Vec::new(),
         dropped: Vec::new(),
+        dropped6: Vec::new(),
     };
     pub_peer
         .send(&PeerMessage::Extended {
@@ -1418,7 +1424,9 @@ async fn characterize_download_immediate_dht_and_pex_with_private_suppression() 
         added: vec![SocketAddrV4::new(*priv_decoy_v4.ip(), priv_decoy_v4.port())],
         added_flags: vec![0x00],
         added6: Vec::new(),
+        added6_flags: Vec::new(),
         dropped: Vec::new(),
+        dropped6: Vec::new(),
     };
     priv_peer
         .send(&PeerMessage::Extended {

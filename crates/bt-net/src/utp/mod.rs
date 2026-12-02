@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bt_core::normalize_socket_addr;
 use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -47,26 +48,27 @@ fn random_u16() -> u16 {
 }
 
 struct UtpMuxInner {
-    socket: Arc<UdpSocket>,
-    local_addr: SocketAddr,
+    primary_local_addr: SocketAddr,
+    v4: Option<(Arc<UdpSocket>, SocketAddr)>,
+    v6: Option<(Arc<UdpSocket>, SocketAddr)>,
     routes: RouteMap,
     wire: Option<Arc<WireCounters>>,
     epoch: Instant,
-    demux_task: Mutex<Option<JoinHandle<()>>>,
+    demux_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for UtpMuxInner {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.demux_task.lock() {
-            if let Some(handle) = guard.take() {
+        if let Ok(mut guard) = self.demux_tasks.lock() {
+            for handle in guard.drain(..) {
                 handle.abort();
             }
         }
     }
 }
 
-/// Shared BEP 29 UDP multiplexer capable of accepting inbound uTP streams, initiating
-/// outbound uTP connections, and optionally forwarding non-uTP KRPC DHT datagrams.
+/// Shared BEP 29 UDP multiplexer capable of accepting inbound IPv4/IPv6 uTP streams, initiating
+/// outbound uTP connections across dual-stack sockets, and optionally forwarding non-uTP KRPC DHT datagrams.
 #[derive(Clone)]
 pub struct UtpMux {
     inner: Arc<UtpMuxInner>,
@@ -89,51 +91,148 @@ impl UtpMux {
         Self::from_socket(socket, wire, dht_forward_tx)
     }
 
-    /// Wraps an already-bound `Arc<UdpSocket>` in a BEP 29 demultiplexer.
+    /// Wraps an already-bound `Arc<UdpSocket>` (IPv4 or IPv6) in a BEP 29 demultiplexer.
     pub fn from_socket(
         socket: Arc<UdpSocket>,
         wire: Option<Arc<WireCounters>>,
         dht_forward_tx: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
     ) -> io::Result<(Self, mpsc::Receiver<UtpStream>)> {
         let local_addr = socket.local_addr()?;
+        if local_addr.is_ipv4() {
+            Self::from_dual_sockets(Some(socket), None, wire, dht_forward_tx)
+        } else {
+            Self::from_dual_sockets(None, Some(socket), wire, dht_forward_tx)
+        }
+    }
+
+    /// Wraps an optional IPv4 UDP socket and/or an optional IPv6 (`IPV6_V6ONLY`) UDP socket
+    /// in a unified dual-stack BEP 29 demultiplexer feeding one shared accept queue.
+    pub fn from_dual_sockets(
+        socket_v4: Option<Arc<UdpSocket>>,
+        socket_v6: Option<Arc<UdpSocket>>,
+        wire: Option<Arc<WireCounters>>,
+        dht_forward_tx: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
+    ) -> io::Result<(Self, mpsc::Receiver<UtpStream>)> {
+        let v4 = match socket_v4 {
+            Some(s) => {
+                let addr = s.local_addr()?;
+                Some((s, addr))
+            }
+            None => None,
+        };
+        let v6 = match socket_v6 {
+            Some(s) => {
+                let addr = s.local_addr()?;
+                Some((s, addr))
+            }
+            None => None,
+        };
+        let primary_local_addr = v4
+            .as_ref()
+            .map(|(_, a)| *a)
+            .or_else(|| v6.as_ref().map(|(_, a)| *a))
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "UtpMux requires at least one IPv4 or IPv6 UDP socket",
+                )
+            })?;
+
         let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
         let epoch = Instant::now();
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
 
-        let task = tokio::spawn(run_demux_loop(
-            Arc::clone(&socket),
-            Arc::clone(&routes),
-            wire.clone(),
-            dht_forward_tx,
-            accept_tx,
-            epoch,
-        ));
+        let mut tasks = Vec::with_capacity(2);
+        if let Some((ref sock, _)) = v4 {
+            tasks.push(tokio::spawn(run_demux_loop(
+                Arc::clone(sock),
+                Arc::clone(&routes),
+                wire.clone(),
+                dht_forward_tx.clone(),
+                accept_tx.clone(),
+                epoch,
+            )));
+        }
+        if let Some((ref sock, _)) = v6 {
+            tasks.push(tokio::spawn(run_demux_loop(
+                Arc::clone(sock),
+                Arc::clone(&routes),
+                wire.clone(),
+                dht_forward_tx,
+                accept_tx,
+                epoch,
+            )));
+        }
 
         let inner = Arc::new(UtpMuxInner {
-            socket,
-            local_addr,
+            primary_local_addr,
+            v4,
+            v6,
             routes,
             wire,
             epoch,
-            demux_task: Mutex::new(Some(task)),
+            demux_tasks: Mutex::new(tasks),
         });
         Ok((Self { inner }, accept_rx))
     }
 
-    /// Returns the local UDP socket address bound by this multiplexer.
+    /// Returns the primary local UDP socket address bound by this multiplexer (IPv4 if bound, else IPv6).
     pub fn local_addr(&self) -> SocketAddr {
-        self.inner.local_addr
+        self.inner.primary_local_addr
     }
 
-    /// Returns a handle to the underlying shared UDP socket (e.g. for sending KRPC DHT replies).
+    /// Returns the bound IPv4 UDP socket address, if active.
+    pub fn local_addr_v4(&self) -> Option<SocketAddr> {
+        self.inner.v4.as_ref().map(|(_, a)| *a)
+    }
+
+    /// Returns the bound IPv6 UDP socket address, if active.
+    pub fn local_addr_v6(&self) -> Option<SocketAddr> {
+        self.inner.v6.as_ref().map(|(_, a)| *a)
+    }
+
+    /// Returns a handle to the primary underlying UDP socket (IPv4 if bound, else IPv6).
     pub fn socket(&self) -> Arc<UdpSocket> {
-        Arc::clone(&self.inner.socket)
+        if let Some((ref s, _)) = self.inner.v4 {
+            return Arc::clone(s);
+        }
+        if let Some((ref s, _)) = self.inner.v6 {
+            return Arc::clone(s);
+        }
+        unreachable!("UtpMux always holds at least one socket")
     }
 
-    /// Aborts the background demultiplexer task and clears active routes.
+    /// Selects the IPv4 or IPv6 UDP socket matching `remote_addr` (after IPv4-mapped normalization).
+    fn socket_for(&self, remote_addr: SocketAddr) -> io::Result<Arc<UdpSocket>> {
+        if remote_addr.is_ipv4() {
+            self.inner
+                .v4
+                .as_ref()
+                .map(|(s, _)| Arc::clone(s))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::AddrNotAvailable,
+                        "no IPv4 uTP socket bound for IPv4 peer",
+                    )
+                })
+        } else {
+            self.inner
+                .v6
+                .as_ref()
+                .map(|(s, _)| Arc::clone(s))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::AddrNotAvailable,
+                        "no IPv6 uTP socket bound for IPv6 peer",
+                    )
+                })
+        }
+    }
+
+    /// Aborts all background demultiplexer tasks and clears active routes.
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.inner.demux_task.lock() {
-            if let Some(handle) = guard.take() {
+        if let Ok(mut guard) = self.inner.demux_tasks.lock() {
+            for handle in guard.drain(..) {
                 handle.abort();
             }
         }
@@ -148,6 +247,8 @@ impl UtpMux {
         remote_addr: SocketAddr,
         connect_timeout: Duration,
     ) -> io::Result<UtpStream> {
+        let remote_addr = normalize_socket_addr(remote_addr);
+        let socket = self.socket_for(remote_addr)?;
         let (tx, rx) = mpsc::channel(CONN_RX_CAPACITY);
         let recv_id = {
             let mut routes = self
@@ -177,7 +278,7 @@ impl UtpMux {
             remote_addr,
             recv_id,
             send_id,
-            socket: Arc::clone(&self.inner.socket),
+            socket,
             routes: Arc::clone(&self.inner.routes),
             rx,
             wire: self.inner.wire.clone(),
@@ -228,9 +329,10 @@ async fn run_demux_loop(
 ) {
     let mut buf = [0u8; 4096];
     loop {
-        let Ok((len, src)) = socket.recv_from(&mut buf).await else {
+        let Ok((len, raw_src)) = socket.recv_from(&mut buf).await else {
             continue;
         };
+        let src = normalize_socket_addr(raw_src);
         let datagram = &buf[..len];
 
         // Fast-path demultiplexing: non-uTP datagrams (e.g. bencoded KRPC DHT) never touch uTP.
@@ -550,5 +652,74 @@ mod tests {
         assert_eq!(src, sender.local_addr().expect("sender addr"));
 
         mux.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_utp_mux_handles_ipv4_and_ipv6_concurrently() {
+        let udp_v4 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind v4"));
+        let udp_v6 = match crate::bind_udp_v6_addr(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::LOCALHOST,
+            0,
+            0,
+            0,
+        )) {
+            Ok(sock) => Arc::new(sock),
+            Err(_) => return, // Skip cleanly on IPv4-only environments
+        };
+        let (server_mux, mut accept_rx) =
+            UtpMux::from_dual_sockets(Some(udp_v4), Some(udp_v6), None, None)
+                .expect("dual-stack server mux");
+        let v4_addr = server_mux.local_addr_v4().expect("v4 addr");
+        let v6_addr = server_mux.local_addr_v6().expect("v6 addr");
+
+        let client_v4 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("client v4"));
+        let client_v6 = Arc::new(
+            crate::bind_udp_v6_addr(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::LOCALHOST,
+                0,
+                0,
+                0,
+            ))
+            .expect("client v6"),
+        );
+        let (client_mux, _client_accept) =
+            UtpMux::from_dual_sockets(Some(client_v4), Some(client_v6), None, None)
+                .expect("dual-stack client mux");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut s = timeout(Duration::from_secs(3), accept_rx.recv())
+                    .await
+                    .expect("accept timeout")
+                    .expect("accepted stream");
+                let mut msg = [0u8; 5];
+                timeout(Duration::from_secs(3), s.read_exact(&mut msg))
+                    .await
+                    .expect("read timeout")
+                    .expect("read ok");
+                s.write_all(&msg).await.expect("echo ok");
+                s.shutdown().await.expect("shutdown ok");
+            }
+        });
+
+        for (target, payload) in [(v4_addr, b"IPV4!"), (v6_addr, b"IPV6!")] {
+            let mut stream = client_mux
+                .connect(target, Duration::from_secs(3))
+                .await
+                .expect("connect ok");
+            assert_eq!(stream.peer_addr(), target);
+            stream.write_all(payload).await.expect("write ok");
+            stream.shutdown().await.expect("shutdown ok");
+            let mut echoed = Vec::new();
+            timeout(Duration::from_secs(3), stream.read_to_end(&mut echoed))
+                .await
+                .expect("echo timeout")
+                .expect("echo read ok");
+            assert_eq!(echoed, payload);
+        }
+
+        server_task.await.expect("server task ok");
+        client_mux.shutdown();
+        server_mux.shutdown();
     }
 }

@@ -640,7 +640,9 @@ async fn initiator_and_target_engines_complete_utp_download_via_holepunch() {
                 added: vec![pex_peer_1, pex_peer_2],
                 added_flags: vec![0, 0],
                 added6: Vec::new(),
+                added6_flags: Vec::new(),
                 dropped: Vec::new(),
+                dropped6: Vec::new(),
             }
             .encode(),
         })
