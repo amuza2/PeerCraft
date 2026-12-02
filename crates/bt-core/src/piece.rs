@@ -215,6 +215,45 @@ impl PiecePicker {
         None
     }
 
+    /// Priority-aware block-level endgame selector: skips `Skip` pieces, prefers `High` over
+    /// `Normal`, and balances concurrent endgame peers across the least-active missing pieces
+    /// (fewest `active_workers`) before stacking additional peers onto the same piece.
+    pub fn select_endgame_least_active(
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        piece_priorities: &[FilePriority],
+        active_workers: &[usize],
+    ) -> Option<u32> {
+        let num_pieces = our_bitfield.num_pieces().min(peer_bitfield.num_pieces());
+        for target_prio in [FilePriority::High, FilePriority::Normal] {
+            let mut best: Option<(usize, u32)> = None;
+            for idx in 0..num_pieces {
+                let prio = piece_priorities
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(FilePriority::Normal);
+                if prio != target_prio
+                    || our_bitfield.has_piece(idx)
+                    || !peer_bitfield.has_piece(idx)
+                {
+                    continue;
+                }
+                let workers = active_workers.get(idx).copied().unwrap_or(0);
+                match best {
+                    None => best = Some((workers, idx as u32)),
+                    Some((best_workers, _)) if workers < best_workers => {
+                        best = Some((workers, idx as u32));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, idx)) = best {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     /// Priority-aware endgame fallback: skips `Skip` pieces, prefers `High` over `Normal`.
     pub fn select_endgame_prioritized(
         our_bitfield: &Bitfield,
@@ -514,6 +553,44 @@ mod tests {
         );
         assert_eq!(
             PiecePicker::select_endgame_prioritized(&ours, &peer_skip_only, &prios),
+            None
+        );
+    }
+
+    #[test]
+    fn endgame_least_active_balances_peers_and_respects_priorities() {
+        let ours = Bitfield::new(4);
+        let mut peer = Bitfield::new(4);
+        for i in 0..4 {
+            peer.set_piece(i);
+        }
+        let prios = vec![
+            FilePriority::Normal,
+            FilePriority::Normal,
+            FilePriority::High,
+            FilePriority::Skip,
+        ];
+
+        // High-priority piece 2 wins even if Normal pieces have fewer workers.
+        assert_eq!(
+            PiecePicker::select_endgame_least_active(&ours, &peer, &prios, &[0, 0, 2, 0]),
+            Some(2)
+        );
+
+        // Once High piece 2 is verified, picks least-active Normal piece (piece 1 has 1 worker vs piece 0's 2).
+        let mut ours_done_high = Bitfield::new(4);
+        ours_done_high.set_piece(2);
+        assert_eq!(
+            PiecePicker::select_endgame_least_active(&ours_done_high, &peer, &prios, &[2, 1, 0, 0]),
+            Some(1)
+        );
+        // Never picks Skip piece 3 even when it has 0 workers.
+        let mut ours_only_skip = Bitfield::new(4);
+        ours_only_skip.set_piece(0);
+        ours_only_skip.set_piece(1);
+        ours_only_skip.set_piece(2);
+        assert_eq!(
+            PiecePicker::select_endgame_least_active(&ours_only_skip, &peer, &prios, &[1, 1, 1, 0]),
             None
         );
     }

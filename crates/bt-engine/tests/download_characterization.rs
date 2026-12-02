@@ -4,20 +4,21 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bt_core::extension::{
     ExtendedHandshake, MetadataMessage, EXTENDED_HANDSHAKE_ID, LOCAL_UT_METADATA_ID,
     METADATA_PIECE_SIZE,
 };
 use bt_core::{
-    sha1, AddTorrentOptions, BencodeValue, Bitfield, EngineCommand, EngineEvent, FileMode,
-    InfoHash, Metainfo, PeerMessage, TorrentStatus,
+    sha1, AddTorrentOptions, BencodeValue, Bitfield, EngineCommand, EngineEvent, EngineSettings,
+    FileMode, InfoHash, Metainfo, PeerMessage, TorrentStatus, TransportMode,
 };
 use bt_engine::TorrentEngine;
 use bt_net::PeerConnection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -805,5 +806,284 @@ async fn characterize_start_paused_torrent_after_checking_without_pause_cycle() 
         .expect("resumed torrent file should exist on disk");
     assert_eq!(downloaded, fixture_paused.files[0].1);
 
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+}
+
+/// 6. True block-level endgame race: a slow peer serves block 0 of a 4-block (64 KiB) final
+///    piece and stalls on blocks 1..3; a fast peer connects mid-piece, completes the remaining
+///    blocks in endgame mode well below `PIECE_BLOCK_TIMEOUT` (12s), the slow peer receives
+///    `PeerMessage::Cancel` for all stalled blocks, and a late duplicate block sent by the slow
+///    peer is routed to overhead without inflating verified payload bytes.
+#[tokio::test]
+async fn characterize_block_level_endgame_mid_piece_cancel_and_duplicate_discard() {
+    let piece_len = 65_536usize; // 4 x 16 KiB blocks
+    let fixture = MultiFileFixture::new(
+        "endgame_block_race",
+        piece_len,
+        vec![(vec!["final_piece.bin"], deterministic_bytes(piece_len, 99))],
+    );
+    assert_eq!(fixture.num_pieces(), 1);
+    let info_hash = fixture.info_hash;
+    let payload = fixture.payload.clone();
+
+    let slow_stalled_notify = Arc::new(Notify::new());
+    let slow_cancels: Arc<Mutex<Vec<(u32, u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    let fast_requests: Arc<Mutex<Vec<(u32, u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Slow peer: answers block 0 (begin == 0), stalls on blocks 1..3, records all Cancel
+    // messages, and injects a late duplicate Piece for the first cancelled block.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_payload = payload.clone();
+    let slow_notify_bg = Arc::clone(&slow_stalled_notify);
+    let slow_cancels_bg = Arc::clone(&slow_cancels);
+    let slow_task = tokio::spawn(async move {
+        let Ok((stream, _)) = slow_listener.accept().await else {
+            return;
+        };
+        let Ok(mut conn) =
+            PeerConnection::accept(stream, info_hash, *b"-qB4650-SLOWEND00001").await
+        else {
+            return;
+        };
+        let mut bf = Bitfield::new(1);
+        bf.set_piece(0);
+        let _ = conn
+            .send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+            .await;
+        let _ = conn.send(&PeerMessage::Unchoke).await;
+
+        let mut seen_requests = 0usize;
+        let mut sent_duplicate = false;
+        while let Ok(msg) = conn.recv().await {
+            match msg {
+                PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } => {
+                    seen_requests += 1;
+                    if index == 0 && begin == 0 {
+                        let end = (begin as usize + length as usize).min(slow_payload.len());
+                        let _ = conn
+                            .send(&PeerMessage::Piece {
+                                index,
+                                begin,
+                                block: slow_payload[begin as usize..end].to_vec(),
+                            })
+                            .await;
+                    }
+                    // Once all 4 blocks of piece 0 have been requested and block 0 sent,
+                    // wake up the fast peer so it enters mid-piece endgame.
+                    if seen_requests == 4 {
+                        slow_notify_bg.notify_one();
+                    }
+                }
+                PeerMessage::Cancel {
+                    index,
+                    begin,
+                    length,
+                } => {
+                    slow_cancels_bg.lock().unwrap().push((index, begin, length));
+                    // Simulate a late duplicate block that crossed the Cancel on the wire.
+                    if !sent_duplicate {
+                        sent_duplicate = true;
+                        let end = (begin as usize + length as usize).min(slow_payload.len());
+                        let _ = conn
+                            .send(&PeerMessage::Piece {
+                                index,
+                                begin,
+                                block: slow_payload[begin as usize..end].to_vec(),
+                            })
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Fast peer: connects alongside slow peer, holds Unchoke until slow peer is stalled
+    // mid-piece, then unchokes and serves every requested block immediately.
+    let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_addr = fast_listener.local_addr().unwrap();
+    let fast_payload = payload.clone();
+    let fast_notify_bg = Arc::clone(&slow_stalled_notify);
+    let fast_requests_bg = Arc::clone(&fast_requests);
+    let fast_task = tokio::spawn(async move {
+        let Ok((stream, _)) = fast_listener.accept().await else {
+            return;
+        };
+        let Ok(mut conn) =
+            PeerConnection::accept(stream, info_hash, *b"-qB4650-FASTEND00002").await
+        else {
+            return;
+        };
+        let mut bf = Bitfield::new(1);
+        bf.set_piece(0);
+        let _ = conn
+            .send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+            .await;
+
+        // Wait until slow peer is holding piece 0 mid-piece (with block 0 sent & blocks 1..3 stalled).
+        fast_notify_bg.notified().await;
+        // Brief yield so engine processes slow peer's block 0 before fast peer unchokes.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = conn.send(&PeerMessage::Unchoke).await;
+
+        while let Ok(msg) = conn.recv().await {
+            if let PeerMessage::Request {
+                index,
+                begin,
+                length,
+            } = msg
+            {
+                fast_requests_bg
+                    .lock()
+                    .unwrap()
+                    .push((index, begin, length));
+                let start = (index as usize) * piece_len + (begin as usize);
+                let end = (start + length as usize).min(fast_payload.len());
+                if start < end
+                    && conn
+                        .send(&PeerMessage::Piece {
+                            index,
+                            begin,
+                            block: fast_payload[start..end].to_vec(),
+                        })
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    let tracker = MockTracker::spawn(vec![slow_addr, fast_addr]).await;
+    let tmp = TempDirGuard::new("endgame-block-race");
+    let engine = TorrentEngine::spawn(0);
+    let mut events = engine.subscribe_events();
+    let mut snap_rx = engine.snapshots();
+
+    engine
+        .send(EngineCommand::UpdateSettings(Box::new(EngineSettings {
+            enable_upnp: false,
+            enable_nat_pmp: false,
+            enable_dht: false,
+            enable_lpd: false,
+            enable_utp: false,
+            transport_mode: TransportMode::TcpOnly,
+            ..EngineSettings::default()
+        })))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Ok(ev) = events.recv().await {
+            if let EngineEvent::Log { message, .. } = ev {
+                if message.contains("[settings] updated") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("settings update should be logged");
+
+    let started = Instant::now();
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: fixture.torrent_bytes_with_tracker(&tracker.url()),
+            download_dir: tmp.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Must complete well below `PIECE_BLOCK_TIMEOUT` (12s), proving endgame completed
+    // without waiting for the stalled peer to time out.
+    timeout(Duration::from_secs(4), async {
+        loop {
+            match events.recv().await.unwrap() {
+                EngineEvent::StatusChanged {
+                    info_hash: ih,
+                    status: TorrentStatus::Seeding,
+                } if ih == info_hash => break,
+                EngineEvent::Error { message, .. } => panic!("unexpected engine error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("endgame race must finish well before the 12s PIECE_BLOCK_TIMEOUT");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "expected rapid endgame completion, took {:?}",
+        started.elapsed()
+    );
+
+    // Poll until slow peer has received Cancel for all 3 stalled blocks (16 KiB, 32 KiB, 48 KiB).
+    let expected_stalled_begins = [16_384u32, 32_768u32, 49_152u32];
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let got: HashSet<u32> = slow_cancels
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(idx, _, len)| idx == 0 && len == 16_384)
+                .map(|&(_, begin, _)| begin)
+                .collect();
+            if expected_stalled_begins.iter().all(|b| got.contains(b)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("slow peer must receive PeerMessage::Cancel for every stalled block");
+
+    // Fast peer must have requested all 3 remaining stalled blocks (and skipped block 0).
+    let fast_begins: HashSet<u32> = fast_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&(idx, _, len)| idx == 0 && len == 16_384)
+        .map(|&(_, begin, _)| begin)
+        .collect();
+    for b in expected_stalled_begins {
+        assert!(
+            fast_begins.contains(&b),
+            "fast peer should have requested stalled block at begin={b}, got {fast_begins:?}"
+        );
+    }
+
+    // Verify 100% file integrity on disk.
+    let actual = fs::read(tmp.0.join(&fixture.root_name).join("final_piece.bin"))
+        .expect("downloaded file should exist");
+    assert_eq!(actual, payload);
+
+    // Wait for the metrics snapshot tick to account for the discarded late duplicate block
+    // and verify it was routed to overhead without inflating verified payload bytes.
+    let final_snap = timeout(Duration::from_secs(3), async {
+        loop {
+            let s = snap_rx.borrow().clone();
+            if s.overhead_down_bytes >= 16_384 && s.payload_down_bytes == piece_len as u64 {
+                return s;
+            }
+            snap_rx.changed().await.expect("snapshot channel open");
+        }
+    })
+    .await
+    .expect(
+        "discarded late duplicate block should be credited to overhead while payload stays exact",
+    );
+
+    assert_eq!(final_snap.torrents[0].status, TorrentStatus::Seeding);
+    assert_eq!(final_snap.torrents[0].downloaded_bytes, piece_len as u64);
+    assert_eq!(final_snap.payload_down_bytes, piece_len as u64);
+    assert!(final_snap.overhead_down_bytes >= 16_384);
+
+    slow_task.abort();
+    fast_task.abort();
     engine.send(EngineCommand::Shutdown).await.unwrap();
 }

@@ -125,8 +125,74 @@ const MAX_CONCURRENT_DIALS_PER_TORRENT: usize = 16;
 const SESSION_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 const SPEED_WINDOW_MS: u64 = 3_000;
 const PIPELINE_DEPTH: usize = 24;
+/// Remaining unverified wanted blocks at or below which block-level endgame activates even
+/// if some missing pieces are not yet in flight.
+const ENDGAME_BLOCK_THRESHOLD: usize = 32;
 const MAX_UPLOAD_BLOCK_LEN: usize = 128 * 1024;
 const UTP_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Broadcast notifications for shared in-flight block assembly and block-level endgame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockEvent {
+    /// A block was accepted into the shared `ActivePiece` for `(piece_index, attempt_id)`.
+    /// Peer sessions holding an in-flight request for this block immediately send `Cancel`.
+    Received {
+        piece_index: u32,
+        attempt_id: u64,
+        begin: u32,
+        length: u32,
+    },
+    /// The shared `ActivePiece` attempt was purged (e.g. SHA-1 mismatch or piece skipped),
+    /// so any peer still working on `(piece_index, attempt_id)` aborts and cancels remaining
+    /// requests immediately.
+    Aborted { piece_index: u32, attempt_id: u64 },
+}
+
+/// Shared in-flight piece buffer & per-block progress enabling true block-level endgame.
+struct ActivePiece {
+    attempt_id: u64,
+    blocks: Vec<BlockSpec>,
+    buf: Vec<u8>,
+    received: Vec<bool>,
+    contributors: Vec<Option<SocketAddr>>,
+    received_count: usize,
+    active_workers: usize,
+    /// Accepted (unverified) bytes contributed by each peer to this piece attempt so a
+    /// SHA-1 mismatch or full abort rolls back every contributor cleanly.
+    unverified_bytes_by_peer: HashMap<SocketAddr, u64>,
+}
+
+/// Handle returned when a peer task joins a shared `ActivePiece`.
+struct JoinedPiece {
+    piece_idx: u32,
+    attempt_id: u64,
+    blocks: Vec<BlockSpec>,
+    initial_done: Vec<bool>,
+    block_event_rx: broadcast::Receiver<BlockEvent>,
+}
+
+/// Result of feeding a received `PeerMessage::Piece` block into `SharedDownloadState`.
+enum BlockAcceptOutcome {
+    /// Block was newly accepted; piece still needs more blocks.
+    Accepted { block_index: usize },
+    /// Block was a late duplicate or belonged to an already-verified/aborted attempt.
+    /// Bytes were already credited to download overhead (never verified payload).
+    DuplicateOrStale {
+        block_index: Option<usize>,
+        attempt_still_active: bool,
+    },
+    /// Final block completed the piece and SHA-1 verification + disk write succeeded.
+    PieceVerified {
+        new_status: TorrentStatus,
+        completed_info: Option<(String, PathBuf)>,
+    },
+    /// Final block completed the piece, but SHA-1 verification or disk write failed.
+    /// All contributing peers have already been rolled back to overhead.
+    PieceFailed {
+        err: bt_storage::StorageError,
+        contributors: Vec<Option<SocketAddr>>,
+    },
+}
 
 type SharedRegistry = Arc<Mutex<HashMap<InfoHash, Arc<Mutex<SharedDownloadState>>>>>;
 type BannedIps = Arc<Mutex<HashSet<IpAddr>>>;
@@ -651,6 +717,9 @@ struct SharedDownloadState {
     wanted_pieces: Bitfield,
     piece_priorities: Vec<FilePriority>,
     in_flight: Bitfield,
+    /// Shared per-piece block buffers for concurrent block-level endgame assembly.
+    active_pieces: HashMap<u32, ActivePiece>,
+    next_piece_attempt_id: u64,
     availability: Vec<u32>,
     downloaded_bytes: u64,
     /// In-flight accepted `PeerMessage::Piece` block payload bytes awaiting piece SHA-1 commit
@@ -674,6 +743,7 @@ struct SharedDownloadState {
     choker: Choker,
     disconnected_peers: HashSet<SocketAddr>,
     have_tx: broadcast::Sender<u32>,
+    block_event_tx: broadcast::Sender<BlockEvent>,
     peer_feed_tx: broadcast::Sender<SocketAddr>,
     priority_tx: watch::Sender<u64>,
     last_dht_query: Option<Instant>,
@@ -810,6 +880,65 @@ impl SharedDownloadState {
         outcomes
     }
 
+    /// Counts remaining unreceived blocks across all wanted, unverified pieces.
+    fn remaining_unverified_blocks(&self) -> usize {
+        let mut total = 0usize;
+        for idx in 0..self.our_bitfield.num_pieces() {
+            if !self.wanted_pieces.has_piece(idx) || self.our_bitfield.has_piece(idx) {
+                continue;
+            }
+            if let Some(ap) = self.active_pieces.get(&(idx as u32)) {
+                total = total.saturating_add(ap.blocks.len().saturating_sub(ap.received_count));
+            } else {
+                let piece_size = self.meta.piece_size(idx).unwrap_or(0);
+                let blocks = piece_size.div_ceil(u64::from(DEFAULT_BLOCK_SIZE)) as usize;
+                total = total.saturating_add(blocks);
+            }
+        }
+        total
+    }
+
+    /// Returns `true` when block-level endgame is active: either every remaining missing
+    /// wanted piece is already in flight, or total remaining unverified wanted blocks have
+    /// dropped to or below [`ENDGAME_BLOCK_THRESHOLD`].
+    fn is_in_endgame(&self) -> bool {
+        let mut any_missing = false;
+        let mut any_unclaimed = false;
+        for idx in 0..self.our_bitfield.num_pieces() {
+            if !self.wanted_pieces.has_piece(idx) || self.our_bitfield.has_piece(idx) {
+                continue;
+            }
+            any_missing = true;
+            if !self.in_flight.has_piece(idx) {
+                any_unclaimed = true;
+                break;
+            }
+        }
+        if !any_missing {
+            return false;
+        }
+        if !any_unclaimed {
+            return true;
+        }
+        self.remaining_unverified_blocks() <= ENDGAME_BLOCK_THRESHOLD
+    }
+
+    fn active_workers_by_piece(&self) -> Vec<usize> {
+        let num_pieces = self.our_bitfield.num_pieces();
+        let mut active_workers = vec![0usize; num_pieces];
+        for (idx, slot) in active_workers.iter_mut().enumerate() {
+            if self.in_flight.has_piece(idx) {
+                *slot = 1;
+            }
+        }
+        for (&p_idx, ap) in &self.active_pieces {
+            if let Some(slot) = active_workers.get_mut(p_idx as usize) {
+                *slot = ap.active_workers.max(1);
+            }
+        }
+        active_workers
+    }
+
     /// Picks the next wanted piece for `addr`, avoiding pieces where `addr` previously
     /// contributed blocks to a failed SHA-1 verification.
     fn pick_piece_for_peer(
@@ -827,33 +956,272 @@ impl SharedDownloadState {
                 candidate_bf.clear_piece(tainted_idx);
             }
         }
-        let picked = if self.sequential_download {
-            PiecePicker::select_sequential_prioritized(
+        for (&p_idx, ap) in &self.active_pieces {
+            if ap.received_count >= ap.blocks.len() {
+                candidate_bf.clear_piece(p_idx as usize);
+            }
+        }
+        let picked = if self.is_in_endgame() {
+            let active_workers = self.active_workers_by_piece();
+            PiecePicker::select_endgame_least_active(
                 &self.our_bitfield,
                 &candidate_bf,
-                &self.in_flight,
                 &self.piece_priorities,
+                &active_workers,
             )
         } else {
-            PiecePicker::select_rarest_first_prioritized(
-                &self.our_bitfield,
-                &candidate_bf,
-                &self.in_flight,
-                &self.availability,
-                &self.piece_priorities,
-            )
-        }
-        .or_else(|| {
-            PiecePicker::select_endgame_prioritized(
-                &self.our_bitfield,
-                &candidate_bf,
-                &self.piece_priorities,
-            )
-        });
+            let normal = if self.sequential_download {
+                PiecePicker::select_sequential_prioritized(
+                    &self.our_bitfield,
+                    &candidate_bf,
+                    &self.in_flight,
+                    &self.piece_priorities,
+                )
+            } else {
+                PiecePicker::select_rarest_first_prioritized(
+                    &self.our_bitfield,
+                    &candidate_bf,
+                    &self.in_flight,
+                    &self.availability,
+                    &self.piece_priorities,
+                )
+            };
+            normal.or_else(|| {
+                let active_workers = self.active_workers_by_piece();
+                PiecePicker::select_endgame_least_active(
+                    &self.our_bitfield,
+                    &candidate_bf,
+                    &self.piece_priorities,
+                    &active_workers,
+                )
+            })
+        };
         if let Some(idx) = picked {
             self.in_flight.set_piece(idx as usize);
         }
         picked
+    }
+
+    /// Joins (or creates) the shared `ActivePiece` for `piece_idx`, subscribing to
+    /// `block_event_tx` atomically with the initial `received` bitmask snapshot.
+    fn join_active_piece(&mut self, piece_idx: u32) -> Option<JoinedPiece> {
+        let piece_size = self.meta.piece_size(piece_idx as usize).unwrap_or(0);
+        if piece_size == 0 || self.our_bitfield.has_piece(piece_idx as usize) {
+            self.in_flight.clear_piece(piece_idx as usize);
+            return None;
+        }
+        let block_event_rx = self.block_event_tx.subscribe();
+        let entry = self.active_pieces.entry(piece_idx).or_insert_with(|| {
+            let attempt_id = self.next_piece_attempt_id;
+            self.next_piece_attempt_id = self.next_piece_attempt_id.wrapping_add(1).max(1);
+            let blocks = blocks_for_piece(piece_idx, piece_size, DEFAULT_BLOCK_SIZE);
+            let num_blocks = blocks.len();
+            ActivePiece {
+                attempt_id,
+                blocks,
+                buf: vec![0u8; piece_size as usize],
+                received: vec![false; num_blocks],
+                contributors: vec![None; num_blocks],
+                received_count: 0,
+                active_workers: 0,
+                unverified_bytes_by_peer: HashMap::new(),
+            }
+        });
+        entry.active_workers = entry.active_workers.saturating_add(1);
+        self.in_flight.set_piece(piece_idx as usize);
+        Some(JoinedPiece {
+            piece_idx,
+            attempt_id: entry.attempt_id,
+            blocks: entry.blocks.clone(),
+            initial_done: entry.received.clone(),
+            block_event_rx,
+        })
+    }
+
+    /// Atomically picks the next wanted piece for `addr` and joins its shared `ActivePiece`.
+    fn pick_and_join_piece_for_peer(
+        &mut self,
+        addr: SocketAddr,
+        peer_bf: &Bitfield,
+        failed_pieces_on_peer: &HashSet<usize>,
+    ) -> Option<JoinedPiece> {
+        let piece_idx = self.pick_piece_for_peer(addr, peer_bf, failed_pieces_on_peer)?;
+        self.join_active_piece(piece_idx)
+    }
+
+    /// Accepts a `PeerMessage::Piece` block into the shared `ActivePiece` (atomically
+    /// verifying & committing when the final block completes the piece). Any late or
+    /// duplicate block is safely discarded and routed to wire overhead without inflating
+    /// `RollbackSpeedWindow` or verified payload totals.
+    fn accept_active_block_and_maybe_verify(
+        &mut self,
+        info_hash: InfoHash,
+        piece_idx: u32,
+        attempt_id: u64,
+        begin: u32,
+        block: &[u8],
+        addr: SocketAddr,
+    ) -> BlockAcceptOutcome {
+        let blen = block.len() as u64;
+        if self.our_bitfield.has_piece(piece_idx as usize) {
+            self.traffic.record_overhead_rx(blen);
+            return BlockAcceptOutcome::DuplicateOrStale {
+                block_index: None,
+                attempt_still_active: false,
+            };
+        }
+        let Some(ap) = self.active_pieces.get_mut(&piece_idx) else {
+            self.traffic.record_overhead_rx(blen);
+            return BlockAcceptOutcome::DuplicateOrStale {
+                block_index: None,
+                attempt_still_active: false,
+            };
+        };
+        if ap.attempt_id != attempt_id {
+            self.traffic.record_overhead_rx(blen);
+            return BlockAcceptOutcome::DuplicateOrStale {
+                block_index: None,
+                attempt_still_active: false,
+            };
+        }
+        let Some((b_idx, spec)) = ap
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.begin == begin && b.length as usize == block.len())
+            .map(|(i, b)| (i, *b))
+        else {
+            self.traffic.record_overhead_rx(blen);
+            return BlockAcceptOutcome::DuplicateOrStale {
+                block_index: None,
+                attempt_still_active: true,
+            };
+        };
+        if ap.received[b_idx] {
+            self.traffic.record_overhead_rx(blen);
+            return BlockAcceptOutcome::DuplicateOrStale {
+                block_index: Some(b_idx),
+                attempt_still_active: true,
+            };
+        }
+        let start = spec.begin as usize;
+        let end = start.saturating_add(block.len());
+        if end > ap.buf.len() {
+            self.traffic.record_overhead_rx(blen);
+            return BlockAcceptOutcome::DuplicateOrStale {
+                block_index: Some(b_idx),
+                attempt_still_active: true,
+            };
+        }
+
+        ap.buf[start..end].copy_from_slice(block);
+        ap.received[b_idx] = true;
+        ap.contributors[b_idx] = Some(addr);
+        ap.received_count += 1;
+        *ap.unverified_bytes_by_peer.entry(addr).or_insert(0) += blen;
+        let completed_now = ap.received_count == ap.blocks.len();
+
+        let _ = self.block_event_tx.send(BlockEvent::Received {
+            piece_index: piece_idx,
+            attempt_id,
+            begin: spec.begin,
+            length: spec.length,
+        });
+        self.record_accepted_block_down(info_hash, piece_idx, addr, blen);
+
+        if !completed_now {
+            return BlockAcceptOutcome::Accepted { block_index: b_idx };
+        }
+
+        let Some(piece) = self.active_pieces.remove(&piece_idx) else {
+            return BlockAcceptOutcome::DuplicateOrStale {
+                block_index: Some(b_idx),
+                attempt_still_active: false,
+            };
+        };
+        self.in_flight.clear_piece(piece_idx as usize);
+
+        let was_complete = self.is_wanted_complete();
+        match self
+            .store
+            .write_verified_piece(piece_idx as usize, &piece.buf)
+        {
+            Ok(()) => {
+                let verified_len = piece.buf.len() as u64;
+                let total_unverified: u64 = piece.unverified_bytes_by_peer.values().copied().sum();
+                self.unverified_down_bytes =
+                    self.unverified_down_bytes.saturating_sub(total_unverified);
+                self.traffic.commit_verified_piece_down(verified_len);
+                for (&contrib_addr, &contrib_bytes) in &piece.unverified_bytes_by_peer {
+                    self.choker.record_downloaded(contrib_addr, contrib_bytes);
+                }
+                self.our_bitfield.set_piece(piece_idx as usize);
+                self.piece_tainted_peers.remove(&(piece_idx as usize));
+                self.downloaded_bytes += verified_len;
+                let _ = self.have_tx.send(piece_idx);
+                let now_complete = self.is_wanted_complete() && self.wanted_pieces.count_ones() > 0;
+                let new_status = if now_complete {
+                    self.down_speed.reset();
+                    TorrentStatus::Seeding
+                } else {
+                    TorrentStatus::Downloading
+                };
+                let completed_info = if !was_complete && now_complete {
+                    Some((self.meta.info.name.clone(), self.download_dir.clone()))
+                } else {
+                    None
+                };
+                BlockAcceptOutcome::PieceVerified {
+                    new_status,
+                    completed_info,
+                }
+            }
+            Err(err) => {
+                for (&contrib_addr, &contrib_bytes) in &piece.unverified_bytes_by_peer {
+                    self.rollback_unverified_piece_down(
+                        info_hash,
+                        piece_idx,
+                        contrib_addr,
+                        contrib_bytes,
+                    );
+                }
+                let _ = self.block_event_tx.send(BlockEvent::Aborted {
+                    piece_index: piece_idx,
+                    attempt_id,
+                });
+                BlockAcceptOutcome::PieceFailed {
+                    err,
+                    contributors: piece.contributors,
+                }
+            }
+        }
+    }
+
+    /// Detaches a peer worker from `ActivePiece` when exiting the piece loop without
+    /// completing it. If other endgame workers are still active on the same attempt, the
+    /// shared buffer is preserved; if this was the last worker, the piece is released and
+    /// any unverified bytes are rolled back cleanly.
+    fn leave_active_piece(&mut self, info_hash: InfoHash, piece_idx: u32, attempt_id: u64) {
+        let should_remove = match self.active_pieces.get_mut(&piece_idx) {
+            Some(ap) if ap.attempt_id == attempt_id => {
+                ap.active_workers = ap.active_workers.saturating_sub(1);
+                ap.active_workers == 0
+            }
+            _ => false,
+        };
+        if should_remove {
+            if let Some(piece) = self.active_pieces.remove(&piece_idx) {
+                self.in_flight.clear_piece(piece_idx as usize);
+                for (contrib_addr, contrib_bytes) in piece.unverified_bytes_by_peer {
+                    self.rollback_unverified_piece_down(
+                        info_hash,
+                        piece_idx,
+                        contrib_addr,
+                        contrib_bytes,
+                    );
+                }
+            }
+        }
     }
 
     /// Records an accepted `PeerMessage::Piece` block immediately for smooth sub-piece
@@ -2484,6 +2852,8 @@ impl TorrentEngine {
                                         let n = st.meta.num_pieces();
                                         st.our_bitfield = Bitfield::new(n);
                                         st.in_flight = Bitfield::new(n);
+                                        st.active_pieces.clear();
+                                        st.unverified_down_bytes = 0;
                                         st.downloaded_bytes = 0;
                                         st.down_speed.reset();
                                         st.up_speed.reset();
@@ -2628,6 +2998,8 @@ impl TorrentEngine {
                                             let n = st.meta.num_pieces();
                                             st.our_bitfield = Bitfield::new(n);
                                             st.in_flight = Bitfield::new(n);
+                                            st.active_pieces.clear();
+                                            st.unverified_down_bytes = 0;
                                             st.downloaded_bytes = 0;
                                             st.down_speed.reset();
                                             st.up_speed.reset();
@@ -3715,6 +4087,7 @@ fn build_shared_state(
         ..TorrentProperties::default()
     };
     let (have_tx, _) = broadcast::channel(256);
+    let (block_event_tx, _) = broadcast::channel(512);
     let (peer_feed_tx, _) = broadcast::channel(256);
     let (priority_tx, _) = watch::channel(0u64);
     let (cancel_tx, _) = watch::channel(false);
@@ -3728,6 +4101,8 @@ fn build_shared_state(
         wanted_pieces,
         piece_priorities,
         in_flight: Bitfield::new(num_pieces),
+        active_pieces: HashMap::new(),
+        next_piece_attempt_id: 1,
         availability: vec![0u32; num_pieces],
         downloaded_bytes: 0,
         unverified_down_bytes: 0,
@@ -3749,6 +4124,7 @@ fn build_shared_state(
         choker: Choker::new(),
         disconnected_peers: HashSet::new(),
         have_tx,
+        block_event_tx,
         peer_feed_tx,
         priority_tx,
         last_dht_query: None,
@@ -7173,11 +7549,17 @@ async fn run_peer_session(
         }
 
         // Broadcast newly completed pieces to this peer
-        while let Ok(done_piece) = have_rx.try_recv() {
-            if conn.send(&PeerMessage::Have(done_piece)).await.is_err() {
-                break;
+        loop {
+            match have_rx.try_recv() {
+                Ok(done_piece) => {
+                    if conn.send(&PeerMessage::Have(done_piece)).await.is_err() {
+                        break;
+                    }
+                    last_sent = Instant::now();
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
-            last_sent = Instant::now();
         }
 
         // Periodically send BEP 11 ut_pex updates (at most once every 60s) during both Downloading and Seeding.
@@ -7346,6 +7728,11 @@ async fn run_peer_session(
                     );
                 }
                 other => {
+                    if let PeerMessage::Piece { ref block, .. } = other {
+                        lock_state(&shared)
+                            .traffic
+                            .record_overhead_rx(block.len() as u64);
+                    }
                     update_peer_and_availability(addr, &mut peer_state, &other, &shared);
                     // Drop other 100%-complete seeders while we are seeding so slots stay open for leechers.
                     if peer_state.bitfield.is_complete() {
@@ -7421,50 +7808,171 @@ async fn run_peer_session(
         }
 
         if peer_state.can_request() {
-            let next_piece = lock_state(&shared).pick_piece_for_peer(
+            let joined_piece = lock_state(&shared).pick_and_join_piece_for_peer(
                 addr,
                 &peer_state.bitfield,
                 &failed_pieces_on_peer,
             );
 
-            if let Some(piece_idx) = next_piece {
-                let piece_size = lock_state(&shared)
-                    .meta
-                    .piece_size(piece_idx as usize)
-                    .unwrap_or(0);
-                if piece_size == 0 {
-                    lock_state(&shared)
-                        .in_flight
-                        .clear_piece(piece_idx as usize);
-                    continue;
-                }
-                let blocks = blocks_for_piece(piece_idx, piece_size, DEFAULT_BLOCK_SIZE);
-                let mut piece_buf = vec![0u8; piece_size as usize];
-                let mut block_received = vec![false; blocks.len()];
-                let mut block_contributors: Vec<Option<SocketAddr>> = vec![None; blocks.len()];
-                let mut received_count = 0usize;
+            if let Some(JoinedPiece {
+                piece_idx,
+                attempt_id,
+                blocks,
+                initial_done,
+                mut block_event_rx,
+            }) = joined_piece
+            {
+                let mut local_done = initial_done;
+                let mut local_requested = vec![false; blocks.len()];
                 let mut next_to_send = 0usize;
                 let mut in_flight_blocks = 0usize;
-                let mut unverified_piece_bytes = 0u64;
+                let mut last_block_progress = Instant::now();
                 let mut conn_broken = false;
+                let mut completed_by_us = false;
+                let mut should_disconnect = false;
 
-                while received_count < blocks.len() {
+                while local_done.iter().any(|&d| !d) {
                     if *cancel_rx.borrow() || should_drop_peer(addr, &shared, &banned) {
                         conn_broken = true;
                         break;
                     }
-                    while let Ok(done_piece) = have_rx.try_recv() {
-                        if conn.send(&PeerMessage::Have(done_piece)).await.is_err() {
-                            conn_broken = true;
-                            break;
+                    // Immediately abort & cancel if another peer already verified `piece_idx`.
+                    let mut aborted_mid_piece = false;
+                    loop {
+                        match have_rx.try_recv() {
+                            Ok(done_piece) => {
+                                if conn.send(&PeerMessage::Have(done_piece)).await.is_err() {
+                                    conn_broken = true;
+                                    break;
+                                }
+                                last_sent = Instant::now();
+                                if done_piece == piece_idx {
+                                    aborted_mid_piece = true;
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                if lock_state(&shared)
+                                    .our_bitfield
+                                    .has_piece(piece_idx as usize)
+                                {
+                                    aborted_mid_piece = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
                         }
                     }
-                    if conn_broken {
+                    if conn_broken || aborted_mid_piece {
                         break;
                     }
-                    // Dynamically clamp in-flight block requests to the active download cap
+
+                    // Drain any block-level endgame events before issuing new requests.
+                    let mut block_lagged = false;
+                    loop {
+                        match block_event_rx.try_recv() {
+                            Ok(BlockEvent::Received {
+                                piece_index,
+                                attempt_id: ev_attempt,
+                                begin,
+                                length,
+                            }) => {
+                                if piece_index == piece_idx && ev_attempt == attempt_id {
+                                    if let Some(b_idx) = blocks
+                                        .iter()
+                                        .position(|b| b.begin == begin && b.length == length)
+                                    {
+                                        if !local_done[b_idx] {
+                                            if local_requested[b_idx] {
+                                                if conn
+                                                    .send(&PeerMessage::Cancel {
+                                                        index: piece_idx,
+                                                        begin,
+                                                        length,
+                                                    })
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    conn_broken = true;
+                                                    break;
+                                                }
+                                                last_sent = Instant::now();
+                                                in_flight_blocks =
+                                                    in_flight_blocks.saturating_sub(1);
+                                            }
+                                            local_done[b_idx] = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(BlockEvent::Aborted {
+                                piece_index,
+                                attempt_id: ev_attempt,
+                            }) => {
+                                if piece_index == piece_idx && ev_attempt == attempt_id {
+                                    aborted_mid_piece = true;
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                block_lagged = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if block_lagged && !conn_broken && !aborted_mid_piece {
+                        let sync_snapshot = {
+                            let st = lock_state(&shared);
+                            if st.our_bitfield.has_piece(piece_idx as usize) {
+                                None
+                            } else {
+                                st.active_pieces
+                                    .get(&piece_idx)
+                                    .filter(|ap| ap.attempt_id == attempt_id)
+                                    .map(|ap| ap.received.clone())
+                            }
+                        };
+                        match sync_snapshot {
+                            None => aborted_mid_piece = true,
+                            Some(shared_done) => {
+                                for (b_idx, &is_done) in shared_done.iter().enumerate() {
+                                    if is_done && !local_done[b_idx] {
+                                        if local_requested[b_idx] {
+                                            let blk = &blocks[b_idx];
+                                            if conn
+                                                .send(&PeerMessage::Cancel {
+                                                    index: blk.piece_index,
+                                                    begin: blk.begin,
+                                                    length: blk.length,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                conn_broken = true;
+                                                break;
+                                            }
+                                            last_sent = Instant::now();
+                                            in_flight_blocks = in_flight_blocks.saturating_sub(1);
+                                        }
+                                        local_done[b_idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if conn_broken || aborted_mid_piece || local_done.iter().all(|&d| d) {
+                        break;
+                    }
+
+                    // Dynamically clamp in-flight block requests to the active download cap,
+                    // skipping any blocks already received by another endgame peer.
                     let pipeline_depth = effective_pipeline_depth(&shared);
                     while in_flight_blocks < pipeline_depth && next_to_send < blocks.len() {
+                        if local_done[next_to_send] {
+                            next_to_send += 1;
+                            continue;
+                        }
                         let block = &blocks[next_to_send];
                         if conn
                             .send(&PeerMessage::Request {
@@ -7478,17 +7986,28 @@ async fn run_peer_session(
                             conn_broken = true;
                             break;
                         }
+                        last_sent = Instant::now();
+                        last_block_progress = Instant::now();
+                        local_requested[next_to_send] = true;
                         next_to_send += 1;
                         in_flight_blocks += 1;
                     }
-                    if conn_broken {
+                    if conn_broken || local_done.iter().all(|&d| d) {
                         break;
                     }
 
+                    let remaining_wait =
+                        PIECE_BLOCK_TIMEOUT.saturating_sub(last_block_progress.elapsed());
                     let recv_res = tokio::select! {
                         _ = cancel_rx.changed() => {
                             conn_broken = true;
                             break;
+                        }
+                        Ok(()) = priority_rx.changed() => {
+                            if !lock_state(&shared).wanted_pieces.has_piece(piece_idx as usize) {
+                                break;
+                            }
+                            continue;
                         }
                         Ok(()) = choke_rx.changed() => {
                             if sync_choke_state(&mut conn, &mut peer_state, &mut choke_rx).await.is_err() {
@@ -7497,7 +8016,126 @@ async fn run_peer_session(
                             }
                             continue;
                         }
-                        res = timeout(PIECE_BLOCK_TIMEOUT, conn.recv()) => res,
+                        have_res = have_rx.recv() => {
+                            match have_res {
+                                Ok(done_piece) => {
+                                    if conn.send(&PeerMessage::Have(done_piece)).await.is_err() {
+                                        conn_broken = true;
+                                        break;
+                                    }
+                                    last_sent = Instant::now();
+                                    if done_piece == piece_idx {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if lock_state(&shared).our_bitfield.has_piece(piece_idx as usize) {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    conn_broken = true;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        blk_res = block_event_rx.recv() => {
+                            match blk_res {
+                                Ok(BlockEvent::Received {
+                                    piece_index,
+                                    attempt_id: ev_attempt,
+                                    begin,
+                                    length,
+                                }) => {
+                                    if piece_index == piece_idx && ev_attempt == attempt_id {
+                                        if let Some(b_idx) = blocks
+                                            .iter()
+                                            .position(|b| b.begin == begin && b.length == length)
+                                        {
+                                            if !local_done[b_idx] {
+                                                if local_requested[b_idx] {
+                                                    if conn
+                                                        .send(&PeerMessage::Cancel {
+                                                            index: piece_idx,
+                                                            begin,
+                                                            length,
+                                                        })
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        conn_broken = true;
+                                                        break;
+                                                    }
+                                                    last_sent = Instant::now();
+                                                    in_flight_blocks =
+                                                        in_flight_blocks.saturating_sub(1);
+                                                }
+                                                local_done[b_idx] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(BlockEvent::Aborted {
+                                    piece_index,
+                                    attempt_id: ev_attempt,
+                                }) => {
+                                    if piece_index == piece_idx && ev_attempt == attempt_id {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    let sync_snapshot = {
+                                        let st = lock_state(&shared);
+                                        if st.our_bitfield.has_piece(piece_idx as usize) {
+                                            None
+                                        } else {
+                                            st.active_pieces
+                                                .get(&piece_idx)
+                                                .filter(|ap| ap.attempt_id == attempt_id)
+                                                .map(|ap| ap.received.clone())
+                                        }
+                                    };
+                                    match sync_snapshot {
+                                        None => break,
+                                        Some(shared_done) => {
+                                            for (b_idx, &is_done) in shared_done.iter().enumerate() {
+                                                if is_done && !local_done[b_idx] {
+                                                    if local_requested[b_idx] {
+                                                        let blk = &blocks[b_idx];
+                                                        if conn
+                                                            .send(&PeerMessage::Cancel {
+                                                                index: blk.piece_index,
+                                                                begin: blk.begin,
+                                                                length: blk.length,
+                                                            })
+                                                            .await
+                                                            .is_err()
+                                                        {
+                                                            conn_broken = true;
+                                                            break;
+                                                        }
+                                                        last_sent = Instant::now();
+                                                        in_flight_blocks =
+                                                            in_flight_blocks.saturating_sub(1);
+                                                    }
+                                                    local_done[b_idx] = true;
+                                                }
+                                            }
+                                            if conn_broken {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    conn_broken = true;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        res = timeout(remaining_wait, conn.recv()) => res,
                     };
                     match recv_res {
                         Ok(Ok(PeerMessage::Piece {
@@ -7510,35 +8148,116 @@ async fn run_peer_session(
                                 conn_broken = true;
                                 break;
                             }
-                            let mut accepted_payload = false;
-                            if let Some((b_idx, spec)) = blocks
-                                .iter()
-                                .enumerate()
-                                .find(|(_, b)| b.begin == begin && b.length as usize == block.len())
-                            {
-                                if !block_received[b_idx] {
-                                    let start = spec.begin as usize;
-                                    let end = start + block.len();
-                                    if end <= piece_buf.len() {
-                                        let blen = block.len() as u64;
-                                        piece_buf[start..end].copy_from_slice(&block);
-                                        block_received[b_idx] = true;
-                                        block_contributors[b_idx] = Some(addr);
-                                        received_count += 1;
-                                        in_flight_blocks = in_flight_blocks.saturating_sub(1);
-                                        unverified_piece_bytes =
-                                            unverified_piece_bytes.saturating_add(blen);
-                                        lock_state(&shared).record_accepted_block_down(
-                                            info_hash, piece_idx, addr, blen,
-                                        );
-                                        accepted_payload = true;
+                            let outcome = lock_state(&shared).accept_active_block_and_maybe_verify(
+                                info_hash, piece_idx, attempt_id, begin, &block, addr,
+                            );
+                            match outcome {
+                                BlockAcceptOutcome::Accepted { block_index } => {
+                                    last_block_progress = Instant::now();
+                                    if !local_done[block_index] {
+                                        if local_requested[block_index] {
+                                            in_flight_blocks = in_flight_blocks.saturating_sub(1);
+                                        }
+                                        local_done[block_index] = true;
                                     }
                                 }
-                            }
-                            if !accepted_payload {
-                                lock_state(&shared)
-                                    .traffic
-                                    .record_overhead_rx(block.len() as u64);
+                                BlockAcceptOutcome::DuplicateOrStale {
+                                    block_index,
+                                    attempt_still_active,
+                                } => {
+                                    if let Some(b_idx) = block_index {
+                                        if !local_done[b_idx] {
+                                            if local_requested[b_idx] {
+                                                in_flight_blocks =
+                                                    in_flight_blocks.saturating_sub(1);
+                                            }
+                                            local_done[b_idx] = true;
+                                        }
+                                    }
+                                    if !attempt_still_active {
+                                        break;
+                                    }
+                                }
+                                BlockAcceptOutcome::PieceVerified {
+                                    new_status,
+                                    completed_info,
+                                } => {
+                                    completed_by_us = true;
+                                    if let Some(b_idx) = blocks.iter().position(|b| {
+                                        b.begin == begin && b.length as usize == block.len()
+                                    }) {
+                                        local_done[b_idx] = true;
+                                    }
+                                    emit_state_update_for_gen(
+                                        &shared,
+                                        info_hash,
+                                        new_status,
+                                        run_gen,
+                                        &internal_tx,
+                                    );
+                                    let _ = event_tx.send(EngineEvent::PieceVerified {
+                                        info_hash,
+                                        piece_index: piece_idx,
+                                    });
+                                    if let Some((name, save_dir)) = completed_info {
+                                        let _ = event_tx.send(EngineEvent::TorrentCompleted {
+                                            info_hash,
+                                            name,
+                                            save_dir,
+                                        });
+                                    }
+                                    break;
+                                }
+                                BlockAcceptOutcome::PieceFailed { err, contributors } => {
+                                    completed_by_us = true;
+                                    let is_hash_mismatch = matches!(
+                                        err,
+                                        bt_storage::StorageError::HashMismatch { .. }
+                                    );
+                                    let _ = event_tx.send(EngineEvent::Error {
+                                        info_hash: Some(info_hash),
+                                        message: format!("{err} (from {addr})"),
+                                    });
+                                    if is_hash_mismatch {
+                                        failed_pieces_on_peer.insert(piece_idx as usize);
+                                        let outcomes = lock_state(&shared)
+                                            .record_failed_piece_contributors(
+                                                piece_idx as usize,
+                                                &contributors,
+                                                &banned,
+                                            );
+                                        for (peer_addr, strikes, penalty) in outcomes {
+                                            if let Some(pen) = penalty {
+                                                match pen {
+                                                    BadPeerPenalty::Cooldown(cooldown) => {
+                                                        log_event(
+                                                            &event_tx,
+                                                            info_hash,
+                                                            format!(
+                                                                "[peer] disconnecting {peer_addr} after {strikes} corrupt pieces ({}s cooldown)",
+                                                                cooldown.as_secs()
+                                                            ),
+                                                        );
+                                                    }
+                                                    BadPeerPenalty::SessionBan => {
+                                                        log_event(
+                                                            &event_tx,
+                                                            info_hash,
+                                                            format!(
+                                                                "[peer] banning {} after repeated corrupt pieces",
+                                                                peer_addr.ip()
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                                if peer_addr.ip() == addr.ip() {
+                                                    should_disconnect = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
                             }
                         }
                         Ok(Ok(PeerMessage::Interested)) => {
@@ -7657,6 +8376,9 @@ async fn run_peer_session(
                                     conn_broken = true;
                                     break;
                                 }
+                                lock_state(&shared)
+                                    .traffic
+                                    .record_overhead_rx(block.len() as u64);
                             }
                             update_peer_and_availability(addr, &mut peer_state, &other, &shared);
                             if peer_state.peer_choking {
@@ -7671,182 +8393,30 @@ async fn run_peer_session(
                     }
                 }
 
-                if received_count == blocks.len() {
-                    let (write_res, new_status, completed_info) = {
-                        let mut st = lock_state(&shared);
-                        st.in_flight.clear_piece(piece_idx as usize);
-                        if st.our_bitfield.has_piece(piece_idx as usize) {
-                            st.rollback_unverified_piece_down(
-                                info_hash,
-                                piece_idx,
-                                addr,
-                                unverified_piece_bytes,
-                            );
-                            (None, None, None)
-                        } else {
-                            let was_complete = st.is_wanted_complete();
-                            let res = st
-                                .store
-                                .write_verified_piece(piece_idx as usize, &piece_buf);
-                            if res.is_ok() {
-                                let verified_len = piece_buf.len() as u64;
-                                st.unverified_down_bytes = st
-                                    .unverified_down_bytes
-                                    .saturating_sub(unverified_piece_bytes);
-                                st.traffic.commit_verified_piece_down(verified_len);
-                                st.choker.record_downloaded(addr, verified_len);
-                                st.our_bitfield.set_piece(piece_idx as usize);
-                                st.piece_tainted_peers.remove(&(piece_idx as usize));
-                                st.downloaded_bytes += verified_len;
-                                let _ = st.have_tx.send(piece_idx);
-                                let now_complete =
-                                    st.is_wanted_complete() && st.wanted_pieces.count_ones() > 0;
-                                let status = if now_complete {
-                                    st.down_speed.reset();
-                                    TorrentStatus::Seeding
-                                } else {
-                                    TorrentStatus::Downloading
-                                };
-                                let completed = if !was_complete && now_complete {
-                                    Some((st.meta.info.name.clone(), st.download_dir.clone()))
-                                } else {
-                                    None
-                                };
-                                (Some(res), Some(status), completed)
-                            } else {
-                                st.rollback_unverified_piece_down(
-                                    info_hash,
-                                    piece_idx,
-                                    addr,
-                                    unverified_piece_bytes,
-                                );
-                                (Some(res), None, None)
-                            }
-                        }
-                    };
-
-                    if let Some(status) = new_status {
-                        emit_state_update_for_gen(
-                            &shared,
-                            info_hash,
-                            status,
-                            run_gen,
-                            &internal_tx,
-                        );
-                    }
-                    if let Some(res) = write_res {
-                        if res.is_ok() {
-                            let _ = event_tx.send(EngineEvent::PieceVerified {
-                                info_hash,
-                                piece_index: piece_idx,
-                            });
-                            if let Some((name, save_dir)) = completed_info {
-                                let _ = event_tx.send(EngineEvent::TorrentCompleted {
-                                    info_hash,
-                                    name,
-                                    save_dir,
-                                });
-                            }
-                        } else if let Err(err) = res {
-                            let is_hash_mismatch =
-                                matches!(err, bt_storage::StorageError::HashMismatch { .. });
-                            let _ = event_tx.send(EngineEvent::Error {
-                                info_hash: Some(info_hash),
-                                message: format!("{err} (from {addr})"),
-                            });
-                            let mut should_disconnect = false;
-                            if is_hash_mismatch {
-                                failed_pieces_on_peer.insert(piece_idx as usize);
-                                let outcomes = lock_state(&shared)
-                                    .record_failed_piece_contributors(
-                                        piece_idx as usize,
-                                        &block_contributors,
-                                        &banned,
-                                    );
-                                for (peer_addr, strikes, penalty) in outcomes {
-                                    if let Some(pen) = penalty {
-                                        match pen {
-                                            BadPeerPenalty::Cooldown(cooldown) => {
-                                                log_event(
-                                                    &event_tx,
-                                                    info_hash,
-                                                    format!(
-                                                        "[peer] disconnecting {peer_addr} after {strikes} corrupt pieces ({}s cooldown)",
-                                                        cooldown.as_secs()
-                                                    ),
-                                                );
-                                            }
-                                            BadPeerPenalty::SessionBan => {
-                                                log_event(
-                                                    &event_tx,
-                                                    info_hash,
-                                                    format!(
-                                                        "[peer] banning {} after repeated corrupt pieces",
-                                                        peer_addr.ip()
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                        if peer_addr.ip() == addr.ip() {
-                                            should_disconnect = true;
-                                        }
-                                    }
-                                }
-                            }
-                            // Purge corrupt piece buffer, block bitmask, and contributor map so stale blocks cannot contaminate retries.
-                            piece_buf.clear();
-                            block_received.clear();
-                            block_contributors.clear();
-                            received_count = 0;
-                            next_to_send = 0;
-                            in_flight_blocks = 0;
-                            let _ = (received_count, next_to_send, in_flight_blocks);
-                            if should_disconnect {
-                                break;
-                            }
-                        }
-                    } else {
-                        piece_buf.clear();
-                        block_received.clear();
-                        block_contributors.clear();
-                    }
-                } else {
-                    {
-                        let mut st = lock_state(&shared);
-                        st.in_flight.clear_piece(piece_idx as usize);
-                        st.rollback_unverified_piece_down(
-                            info_hash,
-                            piece_idx,
-                            addr,
-                            unverified_piece_bytes,
-                        );
-                    }
-                    if !conn_broken {
-                        for (idx, block) in blocks.iter().enumerate().take(next_to_send) {
-                            if !block_received[idx]
-                                && conn
-                                    .send(&PeerMessage::Cancel {
-                                        index: block.piece_index,
-                                        begin: block.begin,
-                                        length: block.length,
-                                    })
-                                    .await
-                                    .is_err()
+                if !completed_by_us {
+                    lock_state(&shared).leave_active_piece(info_hash, piece_idx, attempt_id);
+                }
+                if !conn_broken {
+                    for (idx, block) in blocks.iter().enumerate() {
+                        if local_requested[idx] && !local_done[idx] {
+                            if conn
+                                .send(&PeerMessage::Cancel {
+                                    index: block.piece_index,
+                                    begin: block.begin,
+                                    length: block.length,
+                                })
+                                .await
+                                .is_err()
                             {
                                 conn_broken = true;
                                 break;
                             }
+                            last_sent = Instant::now();
                         }
                     }
-                    piece_buf.clear();
-                    block_received.clear();
-                    received_count = 0;
-                    next_to_send = 0;
-                    in_flight_blocks = 0;
-                    let _ = (received_count, next_to_send, in_flight_blocks);
-                    if conn_broken {
-                        break;
-                    }
+                }
+                if should_disconnect || conn_broken {
+                    break;
                 }
                 continue;
             }
@@ -7953,6 +8523,11 @@ async fn run_peer_session(
                 );
             }
             other => {
+                if let PeerMessage::Piece { ref block, .. } = other {
+                    lock_state(&shared)
+                        .traffic
+                        .record_overhead_rx(block.len() as u64);
+                }
                 update_peer_and_availability(addr, &mut peer_state, &other, &shared);
                 if matches!(other, PeerMessage::Bitfield(_)) {
                     let drop_no_wanted = {
@@ -12615,5 +13190,218 @@ mod tests {
             assert_eq!(after_commit.payload_down_bytes, expected_unverified);
             assert_eq!(after_commit.payload_down_rate_bps, expected_rate);
         }
+    }
+
+    #[test]
+    fn block_level_endgame_shared_assembly_cancels_and_discards_duplicates_to_overhead() {
+        let piece_len = 65_536usize; // 4 x 16 KiB blocks
+        let payload: Vec<u8> = (0..piece_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"endgame_unit.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = Metainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let info_hash = meta.info_hash;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft_endgame_unit_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let (lsd_tx, _lsd_rx) = mpsc::channel(8);
+        let traffic = Arc::new(EngineTraffic::new());
+        let dht: SharedDht = Arc::new(Mutex::new(None));
+        let res = EngineResources {
+            global_conns: Arc::new(AtomicUsize::new(0)),
+            tracker_sem: Arc::new(Semaphore::new(4)),
+            dead_trackers: Arc::new(Mutex::new(HashMap::new())),
+            bad_peer_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            down_limiter: TokenBucketLimiter::new(0),
+            up_limiter: TokenBucketLimiter::new(0),
+            traffic: Arc::clone(&traffic),
+            lsd_announce_tx: lsd_tx,
+            utp_mux: None,
+        };
+        let shared = build_shared_state(
+            meta,
+            &tmp_dir,
+            TorrentPriority::Normal,
+            false,
+            TorrentStatus::Downloading,
+            TorrentStatus::Downloading,
+            &[FilePriority::Normal],
+            res,
+        );
+
+        let peer_slow: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let peer_fast: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let mut peer_bf = Bitfield::new(1);
+        peer_bf.set_piece(0);
+        let empty_failed = HashSet::new();
+
+        let mut st = lock_state(&shared);
+        // 4 remaining blocks <= ENDGAME_BLOCK_THRESHOLD -> already eligible for endgame.
+        assert_eq!(st.remaining_unverified_blocks(), 4);
+        assert!(st.is_in_endgame());
+
+        // Slow peer joins piece 0 and delivers block 0.
+        let mut slow_joined = st
+            .pick_and_join_piece_for_peer(peer_slow, &peer_bf, &empty_failed)
+            .expect("slow peer joins piece 0");
+        assert_eq!(slow_joined.piece_idx, 0);
+        assert_eq!(slow_joined.initial_done, vec![false, false, false, false]);
+
+        let out0 = st.accept_active_block_and_maybe_verify(
+            info_hash,
+            0,
+            slow_joined.attempt_id,
+            0,
+            &payload[0..16_384],
+            peer_slow,
+        );
+        assert!(matches!(
+            out0,
+            BlockAcceptOutcome::Accepted { block_index: 0 }
+        ));
+        assert_eq!(st.remaining_unverified_blocks(), 3);
+        assert_eq!(st.unverified_down_bytes, 16_384);
+
+        // Drain slow peer's own block-0 event.
+        assert_eq!(
+            slow_joined.block_event_rx.try_recv().unwrap(),
+            BlockEvent::Received {
+                piece_index: 0,
+                attempt_id: slow_joined.attempt_id,
+                begin: 0,
+                length: 16_384,
+            }
+        );
+
+        // Fast peer joins piece 0 in endgame -> sees block 0 already received!
+        let fast_joined = st
+            .pick_and_join_piece_for_peer(peer_fast, &peer_bf, &empty_failed)
+            .expect("fast peer joins piece 0 in endgame");
+        assert_eq!(fast_joined.attempt_id, slow_joined.attempt_id);
+        assert_eq!(fast_joined.initial_done, vec![true, false, false, false]);
+
+        // Fast peer delivers block 1 -> slow peer immediately receives BlockEvent::Received to Cancel it.
+        let out1 = st.accept_active_block_and_maybe_verify(
+            info_hash,
+            0,
+            fast_joined.attempt_id,
+            16_384,
+            &payload[16_384..32_768],
+            peer_fast,
+        );
+        assert!(matches!(
+            out1,
+            BlockAcceptOutcome::Accepted { block_index: 1 }
+        ));
+        assert_eq!(
+            slow_joined.block_event_rx.try_recv().unwrap(),
+            BlockEvent::Received {
+                piece_index: 0,
+                attempt_id: slow_joined.attempt_id,
+                begin: 16_384,
+                length: 16_384,
+            }
+        );
+        assert_eq!(st.unverified_down_bytes, 32_768);
+
+        // Late duplicate block 1 from slow peer -> discarded to wire overhead, NOT double-counted!
+        let dup1 = st.accept_active_block_and_maybe_verify(
+            info_hash,
+            0,
+            slow_joined.attempt_id,
+            16_384,
+            &payload[16_384..32_768],
+            peer_slow,
+        );
+        assert!(matches!(
+            dup1,
+            BlockAcceptOutcome::DuplicateOrStale {
+                block_index: Some(1),
+                attempt_still_active: true,
+            }
+        ));
+        assert_eq!(st.unverified_down_bytes, 32_768);
+        let snap_mid = traffic.sample(&dht);
+        assert_eq!(snap_mid.overhead_down_bytes, 16_384);
+        assert_eq!(snap_mid.payload_down_bytes, 0);
+
+        // Fast peer delivers blocks 2 and 3 -> verifies SHA-1 and commits exact 64 KiB payload!
+        let out2 = st.accept_active_block_and_maybe_verify(
+            info_hash,
+            0,
+            fast_joined.attempt_id,
+            32_768,
+            &payload[32_768..49_152],
+            peer_fast,
+        );
+        assert!(matches!(
+            out2,
+            BlockAcceptOutcome::Accepted { block_index: 2 }
+        ));
+
+        let out3 = st.accept_active_block_and_maybe_verify(
+            info_hash,
+            0,
+            fast_joined.attempt_id,
+            49_152,
+            &payload[49_152..65_536],
+            peer_fast,
+        );
+        assert!(matches!(
+            out3,
+            BlockAcceptOutcome::PieceVerified {
+                new_status: TorrentStatus::Seeding,
+                completed_info: Some(_),
+            }
+        ));
+        assert!(st.our_bitfield.has_piece(0));
+        assert!(!st.is_in_endgame());
+        assert_eq!(st.remaining_unverified_blocks(), 0);
+        assert_eq!(st.unverified_down_bytes, 0);
+        assert_eq!(st.downloaded_bytes, piece_len as u64);
+
+        // Late duplicate block 3 arriving after verification -> discarded to overhead; verified payload stays exact.
+        let dup3 = st.accept_active_block_and_maybe_verify(
+            info_hash,
+            0,
+            slow_joined.attempt_id,
+            49_152,
+            &payload[49_152..65_536],
+            peer_slow,
+        );
+        assert!(matches!(
+            dup3,
+            BlockAcceptOutcome::DuplicateOrStale {
+                block_index: None,
+                attempt_still_active: false,
+            }
+        ));
+        let snap_final = traffic.sample(&dht);
+        assert_eq!(snap_final.payload_down_bytes, piece_len as u64);
+        assert_eq!(snap_final.overhead_down_bytes, 32_768);
+        assert_eq!(fs::read(tmp_dir.join("endgame_unit.bin")).unwrap(), payload);
+
+        drop(st);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
