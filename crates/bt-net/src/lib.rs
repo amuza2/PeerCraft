@@ -1,4 +1,4 @@
-//! `bt-net`: Async HTTP/UDP tracker clients, TCP/uTP peer wire connections, MSE/PE encryption, BEP 14 LSD, BEP 55 hole-punching, and BEP 9 metadata fetch.
+//! `bt-net`: Async HTTP/UDP tracker clients, TCP/uTP peer wire connections, MSE/PE encryption, SOCKS5/HTTP proxies, BEP 14 LSD, BEP 55 hole-punching, and BEP 9 metadata fetch.
 //!
 //! Depends only on `bt-core` and `tokio`; never imports `bt-ui` or `bt-storage`.
 
@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod mse;
 pub mod peer_conn;
 pub mod port_map;
+pub mod proxy;
 pub mod tracker;
 pub mod utp;
 
@@ -27,7 +28,7 @@ pub use lsd::{
 };
 pub use metadata::{
     fetch_metadata, fetch_metadata_counted, fetch_metadata_counted_with_encryption,
-    MetadataFetchError,
+    fetch_metadata_counted_with_proxy, MetadataFetchError,
 };
 pub use mse::{
     accept_mse, initiate_mse, MseCrypto, MseError, MseHandshakeResult, MseStream,
@@ -35,10 +36,12 @@ pub use mse::{
 };
 pub use peer_conn::{PeerConnError, PeerConnection, PeerStream};
 pub use port_map::{map_inbound_port, unmap_inbound_port, MappedPort};
+pub use proxy::{connect_via_proxy, ProxyAuth, ProxyConfig, ProxyTarget};
 pub use tracker::{
-    announce, announce_counted, derive_http_scrape_url, http_announce, http_scrape, scrape,
-    scrape_counted, udp_announce, udp_scrape, AnnounceEvent, AnnounceRequest, AnnounceResponse,
-    ScrapeResponse, TrackerError,
+    announce, announce_counted, announce_counted_with_proxy, announce_with_proxy,
+    derive_http_scrape_url, http_announce, http_scrape, scrape, scrape_counted,
+    scrape_counted_with_proxy, scrape_with_proxy, udp_announce, udp_scrape, AnnounceEvent,
+    AnnounceRequest, AnnounceResponse, ScrapeResponse, TrackerError,
 };
 pub use utp::{is_utp_packet, UtpMux, UtpStream};
 

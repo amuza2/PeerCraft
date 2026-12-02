@@ -15,6 +15,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
+use crate::proxy::{connect_via_proxy, ProxyConfig, ProxyTarget};
 use crate::WireCounters;
 
 /// BEP 15 UDP tracker protocol magic constant.
@@ -424,7 +425,16 @@ pub async fn scrape(
     tracker_url: &str,
     info_hash: InfoHash,
 ) -> Result<ScrapeResponse, TrackerError> {
-    scrape_inner(tracker_url, info_hash, None).await
+    scrape_inner(tracker_url, info_hash, None, None).await
+}
+
+/// Same as [`scrape`], routing HTTP/HTTPS requests through `proxy` and blocking UDP when active.
+pub async fn scrape_with_proxy(
+    tracker_url: &str,
+    info_hash: InfoHash,
+    proxy: Option<&ProxyConfig>,
+) -> Result<ScrapeResponse, TrackerError> {
+    scrape_inner(tracker_url, info_hash, None, proxy).await
 }
 
 /// Same as [`scrape`], additionally recording raw HTTP/UDP wire bytes into `counters`.
@@ -433,17 +443,33 @@ pub async fn scrape_counted(
     info_hash: InfoHash,
     counters: &WireCounters,
 ) -> Result<ScrapeResponse, TrackerError> {
-    scrape_inner(tracker_url, info_hash, Some(counters)).await
+    scrape_inner(tracker_url, info_hash, Some(counters), None).await
+}
+
+/// Same as [`scrape_counted`], routing HTTP/HTTPS requests through `proxy` and blocking UDP when active.
+pub async fn scrape_counted_with_proxy(
+    tracker_url: &str,
+    info_hash: InfoHash,
+    counters: &WireCounters,
+    proxy: Option<&ProxyConfig>,
+) -> Result<ScrapeResponse, TrackerError> {
+    scrape_inner(tracker_url, info_hash, Some(counters), proxy).await
 }
 
 async fn scrape_inner(
     tracker_url: &str,
     info_hash: InfoHash,
     counters: Option<&WireCounters>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<ScrapeResponse, TrackerError> {
     if tracker_url.starts_with("http://") || tracker_url.starts_with("https://") {
-        http_scrape_inner(tracker_url, info_hash, counters).await
+        http_scrape_inner(tracker_url, info_hash, counters, proxy).await
     } else if tracker_url.starts_with("udp://") {
+        if proxy.is_some() {
+            return Err(TrackerError::FailureReason(
+                "UDP trackers are disabled while a proxy is active".to_owned(),
+            ));
+        }
         udp_scrape_inner(tracker_url, info_hash, counters).await
     } else {
         Err(TrackerError::UnsupportedScheme(tracker_url.to_owned()))
@@ -455,17 +481,18 @@ pub async fn http_scrape(
     tracker_url: &str,
     info_hash: InfoHash,
 ) -> Result<ScrapeResponse, TrackerError> {
-    http_scrape_inner(tracker_url, info_hash, None).await
+    http_scrape_inner(tracker_url, info_hash, None, None).await
 }
 
 async fn http_scrape_inner(
     tracker_url: &str,
     info_hash: InfoHash,
     counters: Option<&WireCounters>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<ScrapeResponse, TrackerError> {
     let scrape_url = derive_http_scrape_url(tracker_url, info_hash)
         .ok_or_else(|| TrackerError::FailureReason("tracker does not support scrape".to_owned()))?;
-    let body = fetch_http_body(&scrape_url, counters).await?;
+    let body = fetch_http_body(&scrape_url, counters, proxy).await?;
     ScrapeResponse::from_bencode(&body, info_hash)
 }
 
@@ -637,7 +664,16 @@ pub async fn announce(
     tracker_url: &str,
     req: &AnnounceRequest,
 ) -> Result<AnnounceResponse, TrackerError> {
-    announce_inner(tracker_url, req, None).await
+    announce_inner(tracker_url, req, None, None).await
+}
+
+/// Same as [`announce`], routing HTTP/HTTPS requests through `proxy` and blocking UDP when active.
+pub async fn announce_with_proxy(
+    tracker_url: &str,
+    req: &AnnounceRequest,
+    proxy: Option<&ProxyConfig>,
+) -> Result<AnnounceResponse, TrackerError> {
+    announce_inner(tracker_url, req, None, proxy).await
 }
 
 /// Same as [`announce`], additionally recording raw HTTP/UDP wire bytes into `counters`.
@@ -646,17 +682,33 @@ pub async fn announce_counted(
     req: &AnnounceRequest,
     counters: &WireCounters,
 ) -> Result<AnnounceResponse, TrackerError> {
-    announce_inner(tracker_url, req, Some(counters)).await
+    announce_inner(tracker_url, req, Some(counters), None).await
+}
+
+/// Same as [`announce_counted`], routing HTTP/HTTPS requests through `proxy` and blocking UDP when active.
+pub async fn announce_counted_with_proxy(
+    tracker_url: &str,
+    req: &AnnounceRequest,
+    counters: &WireCounters,
+    proxy: Option<&ProxyConfig>,
+) -> Result<AnnounceResponse, TrackerError> {
+    announce_inner(tracker_url, req, Some(counters), proxy).await
 }
 
 async fn announce_inner(
     tracker_url: &str,
     req: &AnnounceRequest,
     counters: Option<&WireCounters>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<AnnounceResponse, TrackerError> {
     if tracker_url.starts_with("http://") || tracker_url.starts_with("https://") {
-        http_announce_inner(tracker_url, req, counters).await
+        http_announce_inner(tracker_url, req, counters, proxy).await
     } else if tracker_url.starts_with("udp://") {
+        if proxy.is_some() {
+            return Err(TrackerError::FailureReason(
+                "UDP trackers are disabled while a proxy is active".to_owned(),
+            ));
+        }
         udp_announce_inner(tracker_url, req, counters).await
     } else {
         Err(TrackerError::UnsupportedScheme(tracker_url.to_owned()))
@@ -669,33 +721,48 @@ pub async fn http_announce(
     tracker_url: &str,
     req: &AnnounceRequest,
 ) -> Result<AnnounceResponse, TrackerError> {
-    http_announce_inner(tracker_url, req, None).await
+    http_announce_inner(tracker_url, req, None, None).await
 }
 
 async fn http_announce_inner(
     tracker_url: &str,
     req: &AnnounceRequest,
     counters: Option<&WireCounters>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<AnnounceResponse, TrackerError> {
     let url = req.build_http_url(tracker_url);
-    let body = fetch_http_body(&url, counters).await?;
+    let body = fetch_http_body(&url, counters, proxy).await?;
     AnnounceResponse::from_bencode(&body)
 }
 
 async fn fetch_http_body(
     initial_url: &str,
     counters: Option<&WireCounters>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<Vec<u8>, TrackerError> {
     let mut current_url = initial_url.to_owned();
 
     for hop in 0..=MAX_HTTP_REDIRECTS {
         let parsed = parse_http_tracker_url(&current_url)?;
-        let tcp = timeout(
-            TRACKER_TIMEOUT,
-            TcpStream::connect((parsed.host, parsed.port)),
-        )
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
+        let tcp = if let Some(proxy_cfg) = proxy {
+            let target = ProxyTarget::from_host_port(parsed.host, parsed.port);
+            connect_via_proxy(target, proxy_cfg, TRACKER_TIMEOUT)
+                .await
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        TrackerError::Timeout
+                    } else {
+                        TrackerError::Io(e)
+                    }
+                })?
+        } else {
+            timeout(
+                TRACKER_TIMEOUT,
+                TcpStream::connect((parsed.host, parsed.port)),
+            )
+            .await
+            .map_err(|_| TrackerError::Timeout)??
+        };
 
         let http_req = format!(
             "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: PeerCraft/{}\r\nConnection: close\r\n\r\n",

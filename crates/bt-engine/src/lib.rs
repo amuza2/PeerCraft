@@ -28,14 +28,14 @@ use bt_core::{
     sanitize_client_version, AddTorrentOptions, BencodeValue, Bitfield, BlockSpec, EncryptionMode,
     EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority,
     FileSnapshot, InfoHash, MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState,
-    PiecePicker, SpeedWindow, TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus,
-    TrackerSnapshot, TransportMode, DEFAULT_BLOCK_SIZE,
+    PiecePicker, ProxyType, SpeedWindow, TorrentPriority, TorrentProperties, TorrentSnapshot,
+    TorrentStatus, TrackerSnapshot, TransportMode, DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
-    announce, announce_counted, map_inbound_port, scrape_counted, unmap_inbound_port,
-    AnnounceEvent, AnnounceRequest, DhtClient, LsdAnnouncement, LsdSocket, MappedPort,
-    PeerConnError, PeerConnection, PeerStream, UtpMux, UtpStream, WireCounters,
-    LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_PORT,
+    announce_counted_with_proxy, announce_with_proxy, map_inbound_port, scrape_counted_with_proxy,
+    unmap_inbound_port, AnnounceEvent, AnnounceRequest, DhtClient, LsdAnnouncement, LsdSocket,
+    MappedPort, PeerConnError, PeerConnection, PeerStream, ProxyConfig, UtpMux, UtpStream,
+    WireCounters, LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_PORT,
 };
 use bt_storage::{FilePieceStore, PieceStore};
 use tokio::net::TcpListener;
@@ -226,6 +226,7 @@ type SharedGlobalConns = Arc<AtomicUsize>;
 type SharedDeadTrackers = Arc<Mutex<HashMap<String, u64>>>;
 type SharedBadPeerCooldowns = Arc<Mutex<HashMap<IpAddr, (u32, u64)>>>;
 type SharedExternalIps = Arc<Mutex<HashSet<IpAddr>>>;
+type SharedProxy = Arc<Mutex<Option<ProxyConfig>>>;
 type SharedTraffic = Arc<EngineTraffic>;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -540,6 +541,7 @@ struct EngineResources {
     utp_mux: Option<UtpMux>,
     observed_external_ips: SharedExternalIps,
     listen_port: u16,
+    proxy: SharedProxy,
 }
 
 /// RAII guard for engine-wide active peer connections (`max_global_connections`).
@@ -583,8 +585,13 @@ fn is_udp_tracker_url(url: &str) -> bool {
     url.len() >= 6 && url[..6].eq_ignore_ascii_case("udp://")
 }
 
+fn active_proxy_config(settings: &SharedSettings) -> Option<ProxyConfig> {
+    ProxyConfig::from_settings(&lock_settings(settings))
+}
+
 fn udp_trackers_enabled(settings: &SharedSettings) -> bool {
-    lock_settings(settings).enable_udp_trackers
+    let s = lock_settings(settings);
+    s.enable_udp_trackers && ProxyConfig::from_settings(&s).is_none()
 }
 
 /// Cloneable handle used by `bt-ui`, CLIs, or tests to drive [`TorrentEngine`].
@@ -709,11 +716,15 @@ impl EngineHandle {
         let (tx, rx) = oneshot::channel();
         let peer_id = self.peer_id;
         let port = self.listen_addr.map_or(6881, |a| a.port());
-        let (enable_dht_new, encryption_mode) = {
+        let (enable_dht_new, encryption_mode, proxy) = {
             let s = lock_settings(&self.settings);
-            (s.enable_dht_new_torrents, s.encryption_mode)
+            (
+                s.enable_dht_new_torrents,
+                s.encryption_mode,
+                ProxyConfig::from_settings(&s),
+            )
         };
-        let dht = if enable_dht_new {
+        let dht = if enable_dht_new && proxy.is_none() {
             lock_dht(&self.dht).clone()
         } else {
             None
@@ -730,6 +741,7 @@ impl EngineHandle {
                         port,
                         dht,
                         encryption_mode,
+                        proxy,
                         wire_counters,
                         &event_tx,
                     )
@@ -827,6 +839,8 @@ struct SharedDownloadState {
     observed_external_ips: SharedExternalIps,
     /// Local listening port used alongside `observed_external_ips` to filter self endpoints.
     listen_port: u16,
+    /// Engine-wide active proxy configuration (kept in sync with `EngineSettings`).
+    proxy: SharedProxy,
     have_tx: broadcast::Sender<u32>,
     block_event_tx: broadcast::Sender<BlockEvent>,
     peer_feed_tx: broadcast::Sender<SocketAddr>,
@@ -1788,6 +1802,26 @@ impl TorrentEngine {
                 }
             };
 
+        let initial_proxy = ProxyConfig::from_settings(&initial_settings);
+        if let Some(ref p) = initial_proxy {
+            let _ = event_tx.send(EngineEvent::Log {
+                info_hash: None,
+                message: format!(
+                    "[{}] [proxy] active: {} (UDP/DHT/LSD/uTP/holepunch/portmap suppressed)",
+                    magnet::timestamp_hms(),
+                    p.summary()
+                ),
+            });
+        } else if initial_settings.proxy_type != ProxyType::None {
+            let _ = event_tx.send(EngineEvent::Log {
+                info_hash: None,
+                message: format!(
+                    "[{}] [proxy] ignored invalid proxy settings (empty host or port 0)",
+                    magnet::timestamp_hms()
+                ),
+            });
+        }
+
         let (lsd_announce_tx, lsd_announce_rx) = mpsc::channel::<InfoHash>(128);
         let (local_limit_tx, _) = watch::channel(initial_settings.limit_local_peer_bandwidth);
         let engine_res = EngineResources {
@@ -1809,6 +1843,7 @@ impl TorrentEngine {
             utp_mux,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: effective_port,
+            proxy: Arc::new(Mutex::new(initial_proxy.clone())),
         };
         let shared_settings: SharedSettings = Arc::new(Mutex::new(initial_settings));
 
@@ -1840,8 +1875,8 @@ impl TorrentEngine {
                 .await;
             });
 
-            // Trigger UPnP / NAT-PMP TCP + UDP port mapping on real app startup
-            if session_path.is_some() {
+            // Trigger UPnP / NAT-PMP TCP + UDP port mapping on real app startup (suppressed under proxy)
+            if session_path.is_some() && initial_proxy.is_none() {
                 let (upnp, nat_pmp) = {
                     let s = lock_settings(&shared_settings);
                     (s.enable_upnp, s.enable_nat_pmp)
@@ -1898,8 +1933,9 @@ impl TorrentEngine {
         let shared_dht: SharedDht = Arc::new(Mutex::new(None));
         let dht_coord = Arc::clone(&shared_dht);
         let port_map_coord = Arc::clone(&active_port_map);
-        let enable_dht_on_start =
-            session_path.is_some() && lock_settings(&shared_settings).enable_dht;
+        let enable_dht_on_start = session_path.is_some()
+            && initial_proxy.is_none()
+            && lock_settings(&shared_settings).enable_dht;
         tokio::spawn(async move {
             let initial_session = session_path
                 .as_ref()
@@ -2021,12 +2057,16 @@ impl TorrentEngine {
                             &snapshot_tx,
                         )
                     } else if let Some(uri) = saved.magnet_uri {
-                        let enc_mode = lock_settings(&settings_coord).encryption_mode;
+                        let (enc_mode, proxy) = {
+                            let s = lock_settings(&settings_coord);
+                            (s.encryption_mode, ProxyConfig::from_settings(&s))
+                        };
                         handle_add_magnet(
                             &uri,
                             opts,
                             saved.enable_dht,
                             enc_mode,
+                            proxy,
                             peer_id,
                             effective_port,
                             &dht_coord,
@@ -2309,15 +2349,20 @@ impl TorrentEngine {
                                     download_dir,
                                     ..AddTorrentOptions::default()
                                 };
-                                let (initial_enable_dht, enc_mode) = {
+                                let (initial_enable_dht, enc_mode, proxy) = {
                                     let s = lock_settings(&settings_coord);
-                                    (s.enable_dht_new_torrents, s.encryption_mode)
+                                    (
+                                        s.enable_dht_new_torrents,
+                                        s.encryption_mode,
+                                        ProxyConfig::from_settings(&s),
+                                    )
                                 };
                                 handle_add_magnet(
                                     &uri,
                                     opts,
                                     initial_enable_dht,
                                     enc_mode,
+                                    proxy,
                                     peer_id,
                                     effective_port,
                                     &dht_coord,
@@ -2331,15 +2376,20 @@ impl TorrentEngine {
                                 should_eval_queue = true;
                             }
                             EngineCommand::AddMagnetConfigured { uri, options } => {
-                                let (initial_enable_dht, enc_mode) = {
+                                let (initial_enable_dht, enc_mode, proxy) = {
                                     let s = lock_settings(&settings_coord);
-                                    (s.enable_dht_new_torrents, s.encryption_mode)
+                                    (
+                                        s.enable_dht_new_torrents,
+                                        s.encryption_mode,
+                                        ProxyConfig::from_settings(&s),
+                                    )
                                 };
                                 handle_add_magnet(
                                     &uri,
                                     options,
                                     initial_enable_dht,
                                     enc_mode,
+                                    proxy,
                                     peer_id,
                                     effective_port,
                                     &dht_coord,
@@ -2724,7 +2774,10 @@ impl TorrentEngine {
                                         let internal_tr = internal_tx.clone();
                                         let event_tr = event_tx_bg.clone();
                                         let url_task = url.clone();
-                                        let do_scrape = lock_settings(&settings_coord).enable_scrape;
+                                        let (do_scrape, proxy_tr) = {
+                                            let s = lock_settings(&settings_coord);
+                                            (s.enable_scrape, ProxyConfig::from_settings(&s))
+                                        };
                                         let handle = tokio::spawn(async move {
                                             log_event(
                                                 &event_tr,
@@ -2734,7 +2787,12 @@ impl TorrentEngine {
                                             let _permit = tracker_sem.acquire_owned().await;
                                             let ann_res = timeout(
                                                 TRACKER_ANNOUNCE_HARD_TIMEOUT,
-                                                announce_counted(&url_task, &req, &wire_tr),
+                                                announce_counted_with_proxy(
+                                                    &url_task,
+                                                    &req,
+                                                    &wire_tr,
+                                                    proxy_tr.as_ref(),
+                                                ),
                                             )
                                                 .await
                                                 .unwrap_or(Err(bt_net::TrackerError::Timeout));
@@ -2963,6 +3021,7 @@ impl TorrentEngine {
                                             let event_tr = event_tx_bg.clone();
                                             let url_task = url.clone();
                                             let sem_tr = Arc::clone(&tracker_sem);
+                                            let proxy_tr = active_proxy_config(&settings_coord);
                                             let handle = tokio::spawn(async move {
                                                 log_event(
                                                     &event_tr,
@@ -2974,7 +3033,12 @@ impl TorrentEngine {
                                                 let _permit = sem_tr.acquire_owned().await;
                                                 let ann_res = timeout(
                                                     TRACKER_ANNOUNCE_HARD_TIMEOUT,
-                                                    announce_counted(&url_task, &req, &wire_tr),
+                                                    announce_counted_with_proxy(
+                                                        &url_task,
+                                                        &req,
+                                                        &wire_tr,
+                                                        proxy_tr.as_ref(),
+                                                    ),
                                                 )
                                                 .await
                                                 .unwrap_or(Err(bt_net::TrackerError::Timeout));
@@ -3434,6 +3498,7 @@ impl TorrentEngine {
                                     prev_upnp,
                                     prev_nat_pmp,
                                     prev_listen_port,
+                                    prev_proxy,
                                 ) = {
                                     let cur = lock_settings(&settings_coord);
                                     (
@@ -3442,6 +3507,7 @@ impl TorrentEngine {
                                         cur.enable_upnp,
                                         cur.enable_nat_pmp,
                                         cur.listen_port,
+                                        ProxyConfig::from_settings(&cur),
                                     )
                                 };
                                 if settings.transport_mode == TransportMode::TcpOnly {
@@ -3473,13 +3539,43 @@ impl TorrentEngine {
                                 }
                                 let next_lpd = settings.enable_lpd;
                                 let new_listen_port = settings.listen_port;
+                                let new_proxy = ProxyConfig::from_settings(&settings);
+                                let invalid_proxy_configured =
+                                    settings.proxy_type != ProxyType::None && new_proxy.is_none();
                                 let transport_changed =
                                     settings.transport_mode != prev_transport_mode;
+                                let proxy_changed = new_proxy != prev_proxy;
                                 *lock_settings(&settings_coord) = settings;
+                                *lock_proxy(&res_coord.proxy) = new_proxy.clone();
                                 if transport_changed {
                                     should_persist = true;
                                 }
-                                if !prev_lpd && next_lpd {
+                                if proxy_changed {
+                                    let proxy_msg = match &new_proxy {
+                                        Some(p) => format!(
+                                            "[{}] [proxy] enabled: {} (UDP/DHT/LSD/uTP/holepunch/portmap suppressed)",
+                                            magnet::timestamp_hms(),
+                                            p.summary()
+                                        ),
+                                        None => format!(
+                                            "[{}] [proxy] disabled (direct connections restored)",
+                                            magnet::timestamp_hms()
+                                        ),
+                                    };
+                                    let _ = event_tx_bg.send(EngineEvent::Log {
+                                        info_hash: None,
+                                        message: proxy_msg,
+                                    });
+                                } else if invalid_proxy_configured {
+                                    let _ = event_tx_bg.send(EngineEvent::Log {
+                                        info_hash: None,
+                                        message: format!(
+                                            "[{}] [proxy] ignored invalid proxy settings (empty host or port 0)",
+                                            magnet::timestamp_hms()
+                                        ),
+                                    });
+                                }
+                                if !prev_lpd && next_lpd && new_proxy.is_none() {
                                     for (&ih, entry) in &torrents {
                                         if let Some(ref shared) = entry.shared {
                                             if is_lpd_enabled_for_torrent(shared, &settings_coord) {
@@ -3520,7 +3616,7 @@ impl TorrentEngine {
                                         magnet::timestamp_hms()
                                     ),
                                 });
-                                if enable_dht {
+                                if enable_dht && new_proxy.is_none() {
                                     let needs_start = lock_dht(&dht_coord).is_none();
                                     if needs_start {
                                         if let Ok(client) = DhtClient::spawn_public().await {
@@ -3539,10 +3635,11 @@ impl TorrentEngine {
                                 };
                                 let port_map_changed = upnp != prev_upnp
                                     || nat_pmp != prev_nat_pmp
-                                    || new_listen_port != prev_listen_port;
+                                    || new_listen_port != prev_listen_port
+                                    || new_proxy.is_some() != prev_proxy.is_some();
                                 if port_map_changed {
                                     let prev_mapped = lock_mapped_port(&port_map_coord).take();
-                                    if !upnp && !nat_pmp {
+                                    if new_proxy.is_some() || (!upnp && !nat_pmp) {
                                         if let Some(prev) = prev_mapped {
                                             spawn_port_unmapping(prev, event_tx_bg.clone());
                                         }
@@ -3823,14 +3920,17 @@ impl TorrentEngine {
                                                 info_hash,
                                                 "[magnet] retrying metadata fetch".to_owned(),
                                             );
+                                            let (enc_mode, proxy) = {
+                                                let s = lock_settings(&settings_coord);
+                                                (s.encryption_mode, ProxyConfig::from_settings(&s))
+                                            };
                                             let magnet_dht = if entry.snapshot.properties.enable_dht
+                                                && proxy.is_none()
                                             {
                                                 lock_dht(&dht_coord).clone()
                                             } else {
                                                 None
                                             };
-                                            let enc_mode =
-                                                lock_settings(&settings_coord).encryption_mode;
                                             entry.task = Some(spawn_metadata_fetcher(
                                                 info_hash,
                                                 entry.magnet_trackers.clone(),
@@ -3838,6 +3938,7 @@ impl TorrentEngine {
                                                 effective_port,
                                                 magnet_dht,
                                                 enc_mode,
+                                                proxy,
                                                 res_coord.traffic.wire(),
                                                 meta_tx.clone(),
                                                 event_tx_bg.clone(),
@@ -4562,6 +4663,7 @@ fn build_shared_state(
         holepunch_not_connected_cooldowns: HashMap::new(),
         observed_external_ips: res.observed_external_ips,
         listen_port: res.listen_port,
+        proxy: res.proxy,
         have_tx,
         block_event_tx,
         peer_feed_tx,
@@ -4793,6 +4895,7 @@ fn handle_add_magnet(
     options: AddTorrentOptions,
     initial_enable_dht: bool,
     encryption_mode: EncryptionMode,
+    proxy: Option<ProxyConfig>,
     peer_id: PeerId,
     listen_port: u16,
     dht: &SharedDht,
@@ -4873,7 +4976,7 @@ fn handle_add_magnet(
                         magnet_trackers.len()
                     ),
                 );
-                let magnet_dht = if initial_enable_dht {
+                let magnet_dht = if initial_enable_dht && proxy.is_none() {
                     lock_dht(dht).clone()
                 } else {
                     None
@@ -4885,6 +4988,7 @@ fn handle_add_magnet(
                     listen_port,
                     magnet_dht,
                     encryption_mode,
+                    proxy,
                     traffic.wire(),
                     meta_tx.clone(),
                     event_tx.clone(),
@@ -5669,12 +5773,15 @@ fn evaluate_queue(
             } else {
                 entry.desired_status = TorrentStatus::Downloading;
                 entry.snapshot.status = TorrentStatus::FetchingMetadata;
-                let magnet_dht = if entry.snapshot.properties.enable_dht {
+                let (enc_mode, proxy) = {
+                    let s = lock_settings(settings_coord);
+                    (s.encryption_mode, ProxyConfig::from_settings(&s))
+                };
+                let magnet_dht = if entry.snapshot.properties.enable_dht && proxy.is_none() {
                     lock_dht(dht_coord).clone()
                 } else {
                     None
                 };
-                let enc_mode = lock_settings(settings_coord).encryption_mode;
                 entry.task = Some(spawn_metadata_fetcher(
                     ih,
                     entry.magnet_trackers.clone(),
@@ -5682,6 +5789,7 @@ fn evaluate_queue(
                     effective_port,
                     magnet_dht,
                     enc_mode,
+                    proxy,
                     traffic.wire(),
                     meta_tx.clone(),
                     event_tx.clone(),
@@ -6064,7 +6172,13 @@ fn is_pex_enabled(shared: &Arc<Mutex<SharedDownloadState>>, settings: &SharedSet
     st.properties.enable_pex && !st.meta.info.private
 }
 
-fn is_dht_enabled_for_torrent(shared: &Arc<Mutex<SharedDownloadState>>) -> bool {
+fn is_dht_enabled_for_torrent(
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    settings: &SharedSettings,
+) -> bool {
+    if active_proxy_config(settings).is_some() {
+        return false;
+    }
     let st = lock_state(shared);
     st.properties.enable_dht && !st.meta.info.private
 }
@@ -6073,7 +6187,8 @@ fn is_lpd_enabled_for_torrent(
     shared: &Arc<Mutex<SharedDownloadState>>,
     settings: &SharedSettings,
 ) -> bool {
-    if !lock_settings(settings).enable_lpd {
+    let s = lock_settings(settings);
+    if !s.enable_lpd || ProxyConfig::from_settings(&s).is_some() {
         return false;
     }
     let st = lock_state(shared);
@@ -6093,8 +6208,11 @@ fn dispatch_lsd_announcement(
     settings: &SharedSettings,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> usize {
-    if !lock_settings(settings).enable_lpd {
-        return 0;
+    {
+        let s = lock_settings(settings);
+        if !s.enable_lpd || ProxyConfig::from_settings(&s).is_some() {
+            return 0;
+        }
     }
     if lock_banned(banned).contains(&ann.peer_addr.ip()) {
         return 0;
@@ -6199,7 +6317,11 @@ async fn run_lsd_service(
                 }
             }
             _ = periodic_tick.tick() => {
-                if lock_settings(&settings).enable_lpd {
+                let lpd_ok = {
+                    let s = lock_settings(&settings);
+                    s.enable_lpd && ProxyConfig::from_settings(&s).is_none()
+                };
+                if lpd_ok {
                     let active: Vec<InfoHash> = {
                         let reg = lock_registry(&registry);
                         reg.iter()
@@ -6257,7 +6379,10 @@ fn is_holepunch_enabled(
     settings: &SharedSettings,
 ) -> bool {
     let s = lock_settings(settings);
-    if !s.enable_utp || s.transport_mode == TransportMode::TcpOnly {
+    if !s.enable_utp
+        || s.transport_mode == TransportMode::TcpOnly
+        || ProxyConfig::from_settings(&s).is_some()
+    {
         return false;
     }
     let st = lock_state(shared);
@@ -7394,6 +7519,7 @@ fn spawn_torrent_worker(
                 let req_clone = req.clone();
                 let sem_clone = Arc::clone(&tracker_sem);
                 let wire_clone = traffic_worker.wire();
+                let proxy_clone = active_proxy_config(&settings);
                 let yield_for_downloads = started_as_seeder;
                 log_event(
                     &event_tx,
@@ -7407,7 +7533,12 @@ fn spawn_torrent_worker(
                     let _permit = sem_clone.acquire_owned().await;
                     let res = timeout(
                         TRACKER_ANNOUNCE_HARD_TIMEOUT,
-                        announce_counted(&url_owned, &req_clone, &wire_clone),
+                        announce_counted_with_proxy(
+                            &url_owned,
+                            &req_clone,
+                            &wire_clone,
+                            proxy_clone.as_ref(),
+                        ),
                     )
                     .await
                     .unwrap_or(Err(bt_net::TrackerError::Timeout));
@@ -7443,7 +7574,8 @@ fn spawn_torrent_worker(
         let mut rechoke_tick = interval(RECHOKE_INTERVAL);
         rechoke_tick.tick().await; // consume immediate first tick
         let mut dht_tick = interval(DHT_FAST_QUERY_INTERVAL);
-        let dht_enabled_initially = lock_dht(&dht).is_some() && is_dht_enabled_for_torrent(&shared);
+        let dht_enabled_initially =
+            lock_dht(&dht).is_some() && is_dht_enabled_for_torrent(&shared, &settings);
         let has_initial_dht_nodes = dht_enabled_initially
             && lock_dht(&dht)
                 .as_ref()
@@ -7603,7 +7735,8 @@ fn spawn_torrent_worker(
                     Some(tokio::time::Instant::now() + Duration::from_secs(zero_peer_backoff_secs));
             }
 
-            let dht_active = lock_dht(&dht).is_some() && is_dht_enabled_for_torrent(&shared);
+            let dht_active =
+                lock_dht(&dht).is_some() && is_dht_enabled_for_torrent(&shared, &settings);
             let has_inbound_peers = !lock_state(&shared).peers.is_empty();
             if !is_complete
                 && !dht_active
@@ -7789,7 +7922,7 @@ fn spawn_torrent_worker(
                 }
                 Ok(_) = have_rx.recv(), if !completed_announced => {}
                 _ = dht_tick.tick() => {
-                    let torrent_dht_ok = is_dht_enabled_for_torrent(&shared);
+                    let torrent_dht_ok = is_dht_enabled_for_torrent(&shared, &settings);
                     let dht_client = if torrent_dht_ok {
                         lock_dht(&dht).clone()
                     } else {
@@ -7880,7 +8013,10 @@ fn spawn_torrent_worker(
                 _ = scrape_tick.tick() => {
                     let (scrape_on, udp_on) = {
                         let s = lock_settings(&settings);
-                        (s.enable_scrape, s.enable_udp_trackers)
+                        (
+                            s.enable_scrape,
+                            s.enable_udp_trackers && ProxyConfig::from_settings(&s).is_none(),
+                        )
                     };
                     if scrape_on {
                         let live_tiers = lock_state(&shared).meta.tracker_tiers();
@@ -7907,7 +8043,7 @@ fn spawn_torrent_worker(
                 }
                 _ = tokio::time::sleep(Duration::from_millis(200)), if global_cap_hit => {}
                 _ = dht_warm_tick.tick(), if !is_complete && !dht_warmed_queried => {
-                    let torrent_dht_ok = is_dht_enabled_for_torrent(&shared);
+                    let torrent_dht_ok = is_dht_enabled_for_torrent(&shared, &settings);
                     let ready_client = if torrent_dht_ok {
                         lock_dht(&dht)
                             .clone()
@@ -7995,7 +8131,7 @@ fn spawn_torrent_worker(
                             .await;
                         });
                     }
-                    if is_dht_enabled_for_torrent(&shared) {
+                    if is_dht_enabled_for_torrent(&shared, &settings) {
                         let dht_client = if lock_dht(&dht).is_some()
                             && lock_state(&shared).try_start_dht_lookup()
                         {
@@ -8087,9 +8223,10 @@ fn spawn_single_tracker_announce(
     internal_tx: &mpsc::Sender<InternalUpdate>,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Option<JoinHandle<()>> {
-    let (udp_ok, do_scrape) = {
+    let (udp_ok, do_scrape, proxy_cfg) = {
         let s = lock_settings(settings);
-        (s.enable_udp_trackers, s.enable_scrape)
+        let p = ProxyConfig::from_settings(&s);
+        (s.enable_udp_trackers && p.is_none(), s.enable_scrape, p)
     };
     if is_udp_tracker_url(url) && !udp_ok {
         if let Some(tr) = entry.snapshot.trackers.iter_mut().find(|t| t.url == url) {
@@ -8154,7 +8291,7 @@ fn spawn_single_tracker_announce(
         let _permit = tracker_sem.acquire_owned().await;
         let ann_res = timeout(
             TRACKER_ANNOUNCE_HARD_TIMEOUT,
-            announce_counted(&url_task, &req, &wire_tr),
+            announce_counted_with_proxy(&url_task, &req, &wire_tr, proxy_cfg.as_ref()),
         )
         .await
         .unwrap_or(Err(bt_net::TrackerError::Timeout));
@@ -8234,8 +8371,18 @@ async fn scrape_and_update_tracker(
     shared: &Arc<Mutex<SharedDownloadState>>,
     internal_tx: &mpsc::Sender<InternalUpdate>,
 ) {
-    let traffic = Arc::clone(&lock_state(shared).traffic);
-    let Ok(resp) = scrape_counted(url, info_hash, traffic.wire_ref()).await else {
+    let (traffic, proxy) = {
+        let st = lock_state(shared);
+        let traffic = Arc::clone(&st.traffic);
+        let proxy = lock_proxy(&st.proxy).clone();
+        (traffic, proxy)
+    };
+    if proxy.is_some() && is_udp_tracker_url(url) {
+        return;
+    }
+    let Ok(resp) =
+        scrape_counted_with_proxy(url, info_hash, traffic.wire_ref(), proxy.as_ref()).await
+    else {
         // Never fail a torrent or mark a tracker errored if scrape is unsupported.
         return;
     };
@@ -8268,6 +8415,7 @@ async fn announce_event_to_trackers(
     wire_counters: Option<Arc<WireCounters>>,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Vec<SocketAddr> {
+    let proxy_cfg = active_proxy_config(settings);
     let udp_ok = udp_trackers_enabled(settings);
     let req = AnnounceRequest {
         info_hash,
@@ -8319,6 +8467,7 @@ async fn announce_event_to_trackers(
             let req_clone = req.clone();
             let sem_clone = tracker_sem.clone();
             let wire_clone = wire_counters.clone();
+            let proxy_clone = proxy_cfg.clone();
             join_set.spawn(async move {
                 let _permit = match sem_clone {
                     Some(sem) => sem.acquire_owned().await.ok(),
@@ -8327,13 +8476,18 @@ async fn announce_event_to_trackers(
                 let res = match wire_clone {
                     Some(wire) => timeout(
                         TRACKER_ANNOUNCE_HARD_TIMEOUT,
-                        announce_counted(&url_owned, &req_clone, &wire),
+                        announce_counted_with_proxy(
+                            &url_owned,
+                            &req_clone,
+                            &wire,
+                            proxy_clone.as_ref(),
+                        ),
                     )
                     .await
                     .unwrap_or(Err(bt_net::TrackerError::Timeout)),
                     None => timeout(
                         TRACKER_ANNOUNCE_HARD_TIMEOUT,
-                        announce(&url_owned, &req_clone),
+                        announce_with_proxy(&url_owned, &req_clone, proxy_clone.as_ref()),
                     )
                     .await
                     .unwrap_or(Err(bt_net::TrackerError::Timeout)),
@@ -8418,29 +8572,37 @@ async fn dial_tcp_with_encryption(
     info_hash: InfoHash,
     peer_id: PeerId,
     encryption_mode: EncryptionMode,
+    proxy: Option<&ProxyConfig>,
 ) -> (Result<PeerConnection, PeerConnError>, bool) {
     match encryption_mode {
         EncryptionMode::Disabled => (
-            PeerConnection::connect(addr, info_hash, peer_id).await,
+            PeerConnection::connect_with_proxy(addr, info_hash, peer_id, proxy).await,
             false,
         ),
         EncryptionMode::Forced => (
-            PeerConnection::connect_encrypted(addr, info_hash, peer_id, EncryptionMode::Forced)
-                .await,
+            PeerConnection::connect_encrypted_with_proxy(
+                addr,
+                info_hash,
+                peer_id,
+                EncryptionMode::Forced,
+                proxy,
+            )
+            .await,
             false,
         ),
         EncryptionMode::Enabled => {
-            match PeerConnection::connect_encrypted(
+            match PeerConnection::connect_encrypted_with_proxy(
                 addr,
                 info_hash,
                 peer_id,
                 EncryptionMode::Enabled,
+                proxy,
             )
             .await
             {
                 Ok(conn) => (Ok(conn), false),
                 Err(PeerConnError::Mse(_)) => (
-                    PeerConnection::connect(addr, info_hash, peer_id).await,
+                    PeerConnection::connect_with_proxy(addr, info_hash, peer_id, proxy).await,
                     true,
                 ),
                 Err(err) => (Err(err), false),
@@ -8503,7 +8665,18 @@ async fn dial_peer_with_mode(
     transport_mode: TransportMode,
     encryption_mode: EncryptionMode,
     utp_mux: Option<&UtpMux>,
+    proxy: Option<&ProxyConfig>,
 ) -> DialOutcome {
+    // Strictly force TCP through the proxy whenever a proxy is active (never leak direct UDP/uTP).
+    if proxy.is_some() {
+        let (result, fell_back_plaintext) =
+            dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode, proxy).await;
+        return DialOutcome {
+            result,
+            utp_timed_out: false,
+            fell_back_plaintext,
+        };
+    }
     match transport_mode {
         TransportMode::PreferUtp => {
             let mut utp_timed_out = false;
@@ -8524,7 +8697,7 @@ async fn dial_peer_with_mode(
                 }
             }
             let (result, fell_back_plaintext) =
-                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode).await;
+                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode, None).await;
             DialOutcome {
                 result,
                 utp_timed_out,
@@ -8533,7 +8706,7 @@ async fn dial_peer_with_mode(
         }
         TransportMode::PreferTcp => {
             let (tcp_res, tcp_fell_back) =
-                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode).await;
+                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode, None).await;
             match tcp_res {
                 Ok(conn) => DialOutcome {
                     result: Ok(conn),
@@ -8568,7 +8741,7 @@ async fn dial_peer_with_mode(
         }
         TransportMode::TcpOnly => {
             let (result, fell_back_plaintext) =
-                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode).await;
+                dial_tcp_with_encryption(addr, info_hash, peer_id, encryption_mode, None).await;
             DialOutcome {
                 result,
                 utp_timed_out: false,
@@ -8620,11 +8793,21 @@ async fn run_peer_session(
     {
         return Ok(());
     }
-    let (configured_mode, enable_utp, encryption_mode) = {
+    let (configured_mode, enable_utp, encryption_mode, proxy) = {
         let s = lock_settings(&settings);
-        (s.transport_mode, s.enable_utp, s.encryption_mode)
+        (
+            s.transport_mode,
+            s.enable_utp,
+            s.encryption_mode,
+            ProxyConfig::from_settings(&s),
+        )
     };
-    let transport_mode = if force_utp {
+    let transport_mode = if proxy.is_some() {
+        if force_utp {
+            return Ok(());
+        }
+        TransportMode::TcpOnly
+    } else if force_utp {
         if configured_mode == TransportMode::TcpOnly || !enable_utp {
             return Ok(());
         }
@@ -8632,7 +8815,11 @@ async fn run_peer_session(
     } else {
         configured_mode
     };
-    let utp_mux = lock_state(&shared).utp_mux.clone();
+    let utp_mux = if proxy.is_some() {
+        None
+    } else {
+        lock_state(&shared).utp_mux.clone()
+    };
     let (mut conn, fell_back_plaintext) = {
         let _dial_permit = tokio::select! {
             _ = cancel_rx.changed() => return Ok(()),
@@ -8650,6 +8837,7 @@ async fn run_peer_session(
                 transport_mode,
                 encryption_mode,
                 utp_mux.as_ref(),
+                proxy.as_ref(),
             ) => res,
         };
         match outcome.result {
@@ -8703,10 +8891,11 @@ async fn run_peer_session(
     } else {
         ""
     };
+    let proxy_suffix = if proxy.is_some() { " [proxy]" } else { "" };
     let connect_log = if transport == "uTP" {
         format!("[utp] connected to {addr} ({country} / {client_name}){mse_suffix}")
     } else {
-        format!("[peer] connected to {addr} ({country} / {client_name}){mse_suffix}")
+        format!("[peer] connected to {addr} ({country} / {client_name}){mse_suffix}{proxy_suffix}")
     };
     log_event(&event_tx, info_hash, connect_log);
     let (
@@ -9992,6 +10181,12 @@ fn lock_bad_peer_cooldowns(
 
 fn lock_external_ips(ips: &SharedExternalIps) -> std::sync::MutexGuard<'_, HashSet<IpAddr>> {
     ips.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_proxy(proxy: &SharedProxy) -> std::sync::MutexGuard<'_, Option<ProxyConfig>> {
+    proxy
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn now_unix_secs() -> u64 {
@@ -11972,6 +12167,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
             meta,
@@ -12254,6 +12450,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            proxy: Arc::new(Mutex::new(None)),
         };
         build_shared_state(
             meta,
@@ -13762,6 +13959,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            proxy: Arc::new(Mutex::new(None)),
         };
 
         let public_shared = build_shared_state(
@@ -14509,6 +14707,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
             meta,
@@ -14641,6 +14840,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
             meta,
@@ -14839,6 +15039,7 @@ mod tests {
             utp_mux: None,
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port: 0,
+            proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
             meta.clone(),
@@ -14960,6 +15161,7 @@ mod tests {
             utp_mux: Some(utp_mux),
             observed_external_ips: Arc::new(Mutex::new(HashSet::new())),
             listen_port,
+            proxy: Arc::new(Mutex::new(None)),
         };
         let shared = build_shared_state(
             meta,
@@ -15410,6 +15612,7 @@ mod tests {
             51413,
             None,
             EncryptionMode::Enabled,
+            None,
             wire,
             &event_tx,
         )

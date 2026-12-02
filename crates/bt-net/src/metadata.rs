@@ -13,6 +13,7 @@ use bt_core::{EncryptionMode, InfoHash, PeerId, PeerMessage};
 use tokio::time::timeout;
 
 use crate::peer_conn::{PeerConnError, PeerConnection};
+use crate::proxy::ProxyConfig;
 use crate::WireCounters;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,7 +68,14 @@ pub async fn fetch_metadata(
 ) -> Result<Vec<u8>, MetadataFetchError> {
     timeout(
         TOTAL_TIMEOUT,
-        fetch_inner(addr, info_hash, peer_id, None, EncryptionMode::Disabled),
+        fetch_inner(
+            addr,
+            info_hash,
+            peer_id,
+            None,
+            EncryptionMode::Disabled,
+            None,
+        ),
     )
     .await
     .map_err(|_| MetadataFetchError::Timeout)?
@@ -100,9 +108,29 @@ pub async fn fetch_metadata_counted_with_encryption(
     counters: Arc<WireCounters>,
     encryption_mode: EncryptionMode,
 ) -> Result<Vec<u8>, MetadataFetchError> {
+    fetch_metadata_counted_with_proxy(addr, info_hash, peer_id, counters, encryption_mode, None)
+        .await
+}
+
+/// Same as [`fetch_metadata_counted_with_encryption`], dialing the peer through `proxy` when configured.
+pub async fn fetch_metadata_counted_with_proxy(
+    addr: SocketAddr,
+    info_hash: InfoHash,
+    peer_id: PeerId,
+    counters: Arc<WireCounters>,
+    encryption_mode: EncryptionMode,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<u8>, MetadataFetchError> {
     timeout(
         TOTAL_TIMEOUT,
-        fetch_inner(addr, info_hash, peer_id, Some(counters), encryption_mode),
+        fetch_inner(
+            addr,
+            info_hash,
+            peer_id,
+            Some(counters),
+            encryption_mode,
+            proxy,
+        ),
     )
     .await
     .map_err(|_| MetadataFetchError::Timeout)?
@@ -120,25 +148,35 @@ async fn connect_metadata_peer(
     info_hash: InfoHash,
     peer_id: PeerId,
     encryption_mode: EncryptionMode,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<PeerConnection, PeerConnError> {
     match encryption_mode {
-        EncryptionMode::Disabled => PeerConnection::connect(addr, info_hash, peer_id).await,
+        EncryptionMode::Disabled => {
+            PeerConnection::connect_with_proxy(addr, info_hash, peer_id, proxy).await
+        }
         EncryptionMode::Forced => {
-            PeerConnection::connect_encrypted(addr, info_hash, peer_id, EncryptionMode::Forced)
-                .await
+            PeerConnection::connect_encrypted_with_proxy(
+                addr,
+                info_hash,
+                peer_id,
+                EncryptionMode::Forced,
+                proxy,
+            )
+            .await
         }
         EncryptionMode::Enabled => {
-            match PeerConnection::connect_encrypted(
+            match PeerConnection::connect_encrypted_with_proxy(
                 addr,
                 info_hash,
                 peer_id,
                 EncryptionMode::Enabled,
+                proxy,
             )
             .await
             {
                 Ok(conn) => Ok(conn),
                 Err(PeerConnError::Mse(_)) => {
-                    PeerConnection::connect(addr, info_hash, peer_id).await
+                    PeerConnection::connect_with_proxy(addr, info_hash, peer_id, proxy).await
                 }
                 Err(err) => Err(err),
             }
@@ -152,8 +190,9 @@ async fn fetch_inner(
     peer_id: PeerId,
     counters: Option<Arc<WireCounters>>,
     encryption_mode: EncryptionMode,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<Vec<u8>, MetadataFetchError> {
-    let mut conn = connect_metadata_peer(addr, info_hash, peer_id, encryption_mode).await?;
+    let mut conn = connect_metadata_peer(addr, info_hash, peer_id, encryption_mode, proxy).await?;
     if let Some(wire) = counters {
         conn.attach_wire_counters(wire);
     }

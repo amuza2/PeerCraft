@@ -19,6 +19,7 @@ use crate::mse::{
     accept_mse, initiate_mse, MseCrypto, MseError, MseStream, BT_PROTOCOL_HEADER, CRYPTO_PLAINTEXT,
     CRYPTO_RC4,
 };
+use crate::proxy::{connect_via_proxy, ProxyConfig, ProxyTarget};
 use crate::utp::{UtpMux, UtpStream};
 use crate::WireCounters;
 
@@ -88,6 +89,7 @@ impl AsyncWrite for PeerStream {
 
 const MAX_FRAME_LEN: usize = 2 * 1024 * 1024; // 2 MiB safety cap
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors returned by [`PeerConnection`].
@@ -168,15 +170,44 @@ pub struct PeerConnection {
 }
 
 impl PeerConnection {
+    async fn open_tcp_stream(
+        addr: SocketAddr,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<TcpStream, PeerConnError> {
+        if let Some(proxy_cfg) = proxy {
+            connect_via_proxy(ProxyTarget::Socket(addr), proxy_cfg, PROXY_CONNECT_TIMEOUT)
+                .await
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        PeerConnError::Timeout
+                    } else {
+                        PeerConnError::Io(e)
+                    }
+                })
+        } else {
+            Ok(timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+                .await
+                .map_err(|_| PeerConnError::Timeout)??)
+        }
+    }
+
     /// Connects over TCP to `addr` and performs the plaintext BEP 3 client-side handshake.
     pub async fn connect(
         addr: SocketAddr,
         info_hash: InfoHash,
         our_peer_id: PeerId,
     ) -> Result<Self, PeerConnError> {
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| PeerConnError::Timeout)??;
+        Self::connect_with_proxy(addr, info_hash, our_peer_id, None).await
+    }
+
+    /// Connects over TCP to `addr` (directly or through `proxy`) and performs the plaintext BEP 3 handshake.
+    pub async fn connect_with_proxy(
+        addr: SocketAddr,
+        info_hash: InfoHash,
+        our_peer_id: PeerId,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self, PeerConnError> {
+        let stream = Self::open_tcp_stream(addr, proxy).await?;
         Self::connect_stream(PeerStream::Tcp(stream), addr, info_hash, our_peer_id).await
     }
 
@@ -191,9 +222,18 @@ impl PeerConnection {
         our_peer_id: PeerId,
         mode: EncryptionMode,
     ) -> Result<Self, PeerConnError> {
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| PeerConnError::Timeout)??;
+        Self::connect_encrypted_with_proxy(addr, info_hash, our_peer_id, mode, None).await
+    }
+
+    /// Connects over TCP to `addr` (directly or through `proxy`) using the requested [`EncryptionMode`] policy.
+    pub async fn connect_encrypted_with_proxy(
+        addr: SocketAddr,
+        info_hash: InfoHash,
+        our_peer_id: PeerId,
+        mode: EncryptionMode,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self, PeerConnError> {
+        let stream = Self::open_tcp_stream(addr, proxy).await?;
         Self::connect_stream_encrypted(PeerStream::Tcp(stream), addr, info_hash, our_peer_id, mode)
             .await
     }

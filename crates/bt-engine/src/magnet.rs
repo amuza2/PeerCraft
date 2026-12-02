@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bt_core::{EncryptionMode, EngineEvent, InfoHash, Metainfo, PeerId};
 use bt_net::{
-    announce_counted, fetch_metadata_counted_with_encryption, AnnounceEvent, AnnounceRequest,
-    DhtClient, WireCounters,
+    announce_counted_with_proxy, fetch_metadata_counted_with_proxy, AnnounceEvent, AnnounceRequest,
+    DhtClient, ProxyConfig, WireCounters,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
@@ -66,6 +66,7 @@ pub(crate) fn spawn_metadata_fetcher(
     listen_port: u16,
     dht: Option<DhtClient>,
     encryption_mode: EncryptionMode,
+    proxy: Option<ProxyConfig>,
     wire_counters: Arc<WireCounters>,
     outcome_tx: mpsc::Sender<MetadataOutcome>,
     event_tx: broadcast::Sender<EngineEvent>,
@@ -78,6 +79,7 @@ pub(crate) fn spawn_metadata_fetcher(
             listen_port,
             dht,
             encryption_mode,
+            proxy,
             wire_counters,
             true,
             &event_tx,
@@ -106,6 +108,7 @@ pub(crate) async fn fetch(
     listen_port: u16,
     dht: Option<DhtClient>,
     encryption_mode: EncryptionMode,
+    proxy: Option<ProxyConfig>,
     wire_counters: Arc<WireCounters>,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Result<(Metainfo, Vec<u8>), String> {
@@ -116,6 +119,7 @@ pub(crate) async fn fetch(
         listen_port,
         dht,
         encryption_mode,
+        proxy,
         wire_counters,
         false,
         event_tx,
@@ -131,11 +135,26 @@ async fn fetch_inner(
     listen_port: u16,
     dht: Option<DhtClient>,
     encryption_mode: EncryptionMode,
+    proxy: Option<ProxyConfig>,
     wire_counters: Arc<WireCounters>,
     persistent_dht_retry: bool,
     event_tx: &broadcast::Sender<EngineEvent>,
 ) -> Result<(Metainfo, Vec<u8>), String> {
-    if trackers.is_empty() && dht.is_none() {
+    // Suppress direct UDP DHT and UDP trackers whenever a proxy is active to prevent IP leaks.
+    let effective_dht = if proxy.is_some() { None } else { dht };
+    let usable_trackers: Vec<String> = trackers
+        .iter()
+        .filter(|url| !(proxy.is_some() && url.starts_with("udp://")))
+        .cloned()
+        .collect();
+
+    if usable_trackers.is_empty() && effective_dht.is_none() {
+        if proxy.is_some() {
+            return Err(
+                "no HTTP/HTTPS trackers available while proxy is active (UDP/DHT disabled)"
+                    .to_owned(),
+            );
+        }
         return Err("magnet link has no trackers and DHT is disabled".to_owned());
     }
 
@@ -152,24 +171,26 @@ async fn fetch_inner(
 
     // Announce to all trackers concurrently so one dead tracker never blocks metadata fetch.
     let mut tracker_set = JoinSet::new();
-    for url in trackers {
+    for url in &usable_trackers {
         let url_owned = url.clone();
         let req_clone = req.clone();
         let wire = Arc::clone(&wire_counters);
+        let proxy_tr = proxy.clone();
         log_event(
             event_tx,
             info_hash,
             format!("[tracker] announcing to {url_owned}"),
         );
         tracker_set.spawn(async move {
-            let res = announce_counted(&url_owned, &req_clone, &wire).await;
+            let res =
+                announce_counted_with_proxy(&url_owned, &req_clone, &wire, proxy_tr.as_ref()).await;
             (url_owned, res)
         });
     }
 
     // Query BEP 5 DHT concurrently (essential for trackerless magnets and extra peers).
     let (dht_tx, mut dht_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
-    let dht_task = dht.map(|client| {
+    let dht_task = effective_dht.map(|client| {
         let event_dht = event_tx.clone();
         let tx = dht_tx.clone();
         tokio::spawn(async move {
@@ -226,15 +247,17 @@ async fn fetch_inner(
                 continue;
             }
             let wire = Arc::clone(&wire_counters);
+            let proxy_peer = proxy.clone();
             peer_set.spawn(async move {
                 (
                     addr,
-                    fetch_metadata_counted_with_encryption(
+                    fetch_metadata_counted_with_proxy(
                         addr,
                         info_hash,
                         peer_id,
                         wire,
                         encryption_mode,
+                        proxy_peer.as_ref(),
                     )
                     .await,
                 )
