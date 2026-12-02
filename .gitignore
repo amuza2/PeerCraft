@@ -3,12 +3,22 @@
 **/*.rs.bk
 *.pdb
 
+# Release & packaging artifacts
+*.AppImage
+*.AppImage.sha256
+AppDir/
+peercraft-*-linux-*/
+peercraft-*-linux-*.tar.gz
+SHA256SUMS.txt
+
 # Peercraft local downloads, torrents, and runtime session/config state
 /downloads/
 *.torrent
 *.magnet
 *.bencode
 *.bencode.tmp
+*.parts
+*.sock
 peercraft-session.bencode*
 session.bencode*
 settings.bencode*
@@ -44,3 +54,4 @@ ehthumbs.db
 .claude/
 .cursor/
 .gemini/
+/skills/
