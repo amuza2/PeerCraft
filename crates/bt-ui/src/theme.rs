@@ -1,8 +1,15 @@
-//! Centralized UI palette, table styling, and polished desktop widget helpers for PeerCraft.
+//! Centralized UI palette, font discovery, table styling, and polished desktop widget helpers for PeerCraft.
 
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use bt_core::{clamp_ui_font_size, DEFAULT_UI_FONT_SIZE};
 use egui::{
-    Align, Align2, Color32, CornerRadius, Direction, FontId, Frame, Layout, Margin, Pos2, Rect,
-    Response, RichText, Sense, Stroke, TextWrapMode, Ui, Vec2,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Pos2,
+    Rect, Response, RichText, Sense, Stroke, TextStyle, TextWrapMode, Ui, Vec2,
 };
 
 use crate::icons::{self, Icon};
@@ -57,6 +64,536 @@ pub const SIDEBAR_HOVER_DARK: Color32 = Color32::from_rgb(42, 47, 56);
 /// Consistent horizontal cell padding in tables (`8px`).
 pub const CELL_PAD_X: f32 = 8.0;
 
+/// Display label for the implicit default UI font choice (`ui_font_family == None`).
+pub const SYSTEM_DEFAULT_FONT_LABEL: &str = "System Default";
+
+/// Stepped UI font size choices shown in `Preferences -> General -> Appearance`.
+pub const UI_FONT_SIZE_CHOICES: &[u8] = &[10, 11, 12, 13, 14, 15, 16, 18];
+
+/// Preferred system regular-weight sans-serif TrueType font candidates used for `"System Default"`
+/// (avoiding `egui`'s thin default `Ubuntu-Light` rendering when a crisp system font is available).
+pub const SYSTEM_SANS_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/inter/Inter-Regular.ttf",
+    "/usr/share/fonts/TTF/Inter-Regular.ttf",
+    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/roboto/Roboto-Regular.ttf",
+    "/usr/share/fonts/TTF/Roboto-Regular.ttf",
+    "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Regular.ttf",
+    "/usr/share/fonts/truetype/roboto/Roboto-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+];
+
+/// Preferred system regular-weight monospace TrueType font candidates for crisp tabular metrics.
+pub const SYSTEM_MONO_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/System/Library/Fonts/Supplemental/Courier New.ttf",
+    "C:\\Windows\\Fonts\\consola.ttf",
+];
+
+const CUSTOM_SANS_KEY: &str = "peercraft_sans";
+const CUSTOM_MONO_KEY: &str = "peercraft_mono";
+const MAX_FONT_SCAN_DEPTH: usize = 5;
+const MAX_NAME_TABLE_BYTES: usize = 65_536;
+
+/// Returns `true` if the 4-byte SFNT header begins with a valid single-face TrueType/OpenType tag.
+fn is_valid_sfnt_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && matches!(
+            &bytes[..4],
+            [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"typ1"
+        )
+}
+
+fn read_u16_be(buf: &[u8], offset: usize) -> Option<u16> {
+    let slice = buf.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_be(buf: &[u8], offset: usize) -> Option<u32> {
+    let slice = buf.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Validates that an in-memory SFNT font buffer has a valid header, in-bounds table directory,
+/// and required outline font tables so `epaint` / `ab_glyph` will never panic when loading it.
+fn is_valid_sfnt_font_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || !is_valid_sfnt_magic(bytes) {
+        return false;
+    }
+    let Some(num_tables) = read_u16_be(bytes, 4) else {
+        return false;
+    };
+    if num_tables == 0 || num_tables > 512 {
+        return false;
+    }
+    let dir_end = 12usize.saturating_add(usize::from(num_tables) * 16);
+    if dir_end > bytes.len() {
+        return false;
+    }
+
+    let mut has_head = false;
+    let mut has_hhea = false;
+    let mut has_maxp = false;
+    let mut has_cmap = false;
+    let mut has_hmtx = false;
+    let mut has_outline = false;
+
+    for i in 0..usize::from(num_tables) {
+        let rec = 12 + i * 16;
+        let Some(tag) = bytes.get(rec..rec + 4) else {
+            return false;
+        };
+        let (Some(offset), Some(length)) =
+            (read_u32_be(bytes, rec + 8), read_u32_be(bytes, rec + 12))
+        else {
+            return false;
+        };
+        let end = (offset as u64).saturating_add(length as u64);
+        if end > bytes.len() as u64 {
+            return false;
+        }
+        match tag {
+            b"head" => has_head = true,
+            b"hhea" => has_hhea = true,
+            b"maxp" => has_maxp = true,
+            b"cmap" => has_cmap = true,
+            b"hmtx" => has_hmtx = true,
+            b"glyf" | b"CFF " => has_outline = true,
+            _ => {}
+        }
+    }
+
+    has_head && has_hhea && has_maxp && has_cmap && has_hmtx && has_outline
+}
+
+struct ParsedFontMeta {
+    family: String,
+    subfamily: String,
+}
+
+/// Parses the SFNT `name` table bytes to extract `(family, subfamily)`.
+fn parse_sfnt_name_table(data: &[u8]) -> Option<ParsedFontMeta> {
+    if data.len() < 6 {
+        return None;
+    }
+    let count = usize::from(read_u16_be(data, 2)?);
+    let string_offset = usize::from(read_u16_be(data, 4)?);
+    if string_offset > data.len() {
+        return None;
+    }
+
+    let mut best_family: Option<(u8, String)> = None;
+    let mut best_subfamily: Option<(u8, String)> = None;
+
+    for i in 0..count {
+        let rec = 6 + i * 12;
+        if rec + 12 > data.len() {
+            break;
+        }
+        let platform_id = read_u16_be(data, rec)?;
+        let encoding_id = read_u16_be(data, rec + 2)?;
+        let language_id = read_u16_be(data, rec + 4)?;
+        let name_id = read_u16_be(data, rec + 6)?;
+        let length = usize::from(read_u16_be(data, rec + 8)?);
+        let offset = usize::from(read_u16_be(data, rec + 10)?);
+
+        if !matches!(name_id, 1 | 2 | 16 | 17) || length == 0 {
+            continue;
+        }
+        let start = string_offset.checked_add(offset)?;
+        let end = start.checked_add(length)?;
+        let Some(raw) = data.get(start..end) else {
+            continue;
+        };
+
+        let decoded = match (platform_id, encoding_id) {
+            (3, 1 | 10) | (0, _) => {
+                if !raw.len().is_multiple_of(2) {
+                    continue;
+                }
+                let units: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_be_bytes(c))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+            (1, 0) => {
+                if !raw.is_ascii() {
+                    continue;
+                }
+                String::from_utf8_lossy(raw).into_owned()
+            }
+            _ => continue,
+        };
+        let cleaned = decoded.trim().trim_matches('\0').to_owned();
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        let lang_rank: u8 = match (platform_id, language_id) {
+            (3, 0x0409) => 4,
+            (0, _) => 3,
+            (3, _) => 2,
+            (1, 0) => 1,
+            _ => 0,
+        };
+        let id_bonus: u8 = if matches!(name_id, 16 | 17) { 10 } else { 0 };
+        let rank = id_bonus + lang_rank;
+
+        if matches!(name_id, 1 | 16) {
+            if best_family.as_ref().is_none_or(|(r, _)| rank > *r) {
+                best_family = Some((rank, cleaned));
+            }
+        } else if best_subfamily.as_ref().is_none_or(|(r, _)| rank > *r) {
+            best_subfamily = Some((rank, cleaned));
+        }
+    }
+
+    let (_, family) = best_family?;
+    let subfamily = best_subfamily.map(|(_, s)| s).unwrap_or_default();
+    Some(ParsedFontMeta { family, subfamily })
+}
+
+/// Validates a font file on disk and reads only its SFNT table directory and `name` table.
+fn inspect_sfnt_file(path: &Path) -> Option<ParsedFontMeta> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 12 {
+        return None;
+    }
+
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).ok()?;
+    if !is_valid_sfnt_magic(&hdr) {
+        return None;
+    }
+    let num_tables = read_u16_be(&hdr, 4)?;
+    if num_tables == 0 || num_tables > 512 {
+        return None;
+    }
+    let dir_bytes_len = usize::from(num_tables) * 16;
+    if 12 + dir_bytes_len as u64 > file_len {
+        return None;
+    }
+
+    let mut dir = vec![0u8; dir_bytes_len];
+    file.read_exact(&mut dir).ok()?;
+
+    let mut has_head = false;
+    let mut has_hhea = false;
+    let mut has_maxp = false;
+    let mut has_cmap = false;
+    let mut has_hmtx = false;
+    let mut has_outline = false;
+    let mut name_table: Option<(u64, usize)> = None;
+
+    for i in 0..usize::from(num_tables) {
+        let rec = i * 16;
+        let tag = dir.get(rec..rec + 4)?;
+        let offset = u64::from(read_u32_be(&dir, rec + 8)?);
+        let length = u64::from(read_u32_be(&dir, rec + 12)?);
+        if offset.saturating_add(length) > file_len {
+            return None;
+        }
+        match tag {
+            b"head" => has_head = true,
+            b"hhea" => has_hhea = true,
+            b"maxp" => has_maxp = true,
+            b"cmap" => has_cmap = true,
+            b"hmtx" => has_hmtx = true,
+            b"glyf" | b"CFF " => has_outline = true,
+            b"name" => name_table = Some((offset, (length as usize).min(MAX_NAME_TABLE_BYTES))),
+            _ => {}
+        }
+    }
+
+    if !(has_head && has_hhea && has_maxp && has_cmap && has_hmtx && has_outline) {
+        return None;
+    }
+
+    if let Some((offset, len)) = name_table {
+        if len >= 6 && file.seek(SeekFrom::Start(offset)).is_ok() {
+            let mut buf = vec![0u8; len];
+            if file.read_exact(&mut buf).is_ok() {
+                if let Some(meta) = parse_sfnt_name_table(&buf) {
+                    return Some(meta);
+                }
+            }
+        }
+    }
+
+    let fallback_name = path.file_stem()?.to_string_lossy().trim().to_owned();
+    if fallback_name.is_empty() {
+        return None;
+    }
+    Some(ParsedFontMeta {
+        family: fallback_name,
+        subfamily: String::new(),
+    })
+}
+
+/// Scores a font face's subfamily so deduplication prefers Regular/Normal upright faces over
+/// Bold, Italic, Thin, or Condensed variants within the same family.
+fn subfamily_regular_score(subfamily: &str, path: &Path) -> i32 {
+    let sub = subfamily.to_ascii_lowercase();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut score = 0;
+    if sub == "regular" || sub.is_empty() {
+        score += 100;
+    } else if sub == "normal" || sub == "book" || sub == "roman" {
+        score += 80;
+    } else if sub == "medium" {
+        score += 40;
+    } else if sub.contains("regular") {
+        score += 50;
+    }
+
+    for (needle, penalty) in [
+        ("italic", 60),
+        ("oblique", 60),
+        ("bold", 40),
+        ("black", 45),
+        ("heavy", 45),
+        ("thin", 35),
+        ("hairline", 35),
+        ("light", 25),
+        ("condensed", 25),
+        ("narrow", 25),
+        ("compressed", 25),
+        ("expanded", 20),
+    ] {
+        if sub.contains(needle) || stem.contains(needle) {
+            score -= penalty;
+        }
+    }
+
+    if stem.contains("regular") {
+        score += 10;
+    }
+    score
+}
+
+fn default_system_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dirs.push(PathBuf::from("C:\\Windows\\Fonts"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Microsoft\\Windows\\Fonts"));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".local/share/fonts"));
+            dirs.push(home_path.join(".fonts"));
+        }
+    }
+    dirs
+}
+
+/// Returns `true` if a font family name clearly identifies a monospace/coding typeface that
+/// should be excluded from the proportional UI font selector.
+fn is_monospace_font_name(family: &str) -> bool {
+    let lower = family.to_ascii_lowercase();
+    let without_unicode = lower.replace("unicode", "");
+    [
+        "mono",
+        "code",
+        "console",
+        "consola",
+        "terminal",
+        "fixed",
+        "courier",
+        "typewriter",
+    ]
+    .iter()
+    .any(|needle| without_unicode.contains(needle))
+}
+
+fn scan_font_dir(dir: &Path, depth: usize, found: &mut HashMap<String, (i32, PathBuf)>) {
+    if depth > MAX_FONT_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            scan_font_dir(&path, depth + 1, found);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let is_font_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"));
+        if !is_font_ext {
+            continue;
+        }
+        let Some(parsed) = inspect_sfnt_file(&path) else {
+            continue;
+        };
+        if is_monospace_font_name(&parsed.family) {
+            continue;
+        }
+        let score = subfamily_regular_score(&parsed.subfamily, &path);
+        match found.get_mut(&parsed.family) {
+            Some((best_score, best_path)) => {
+                if score > *best_score || (score == *best_score && path < *best_path) {
+                    *best_score = score;
+                    *best_path = path;
+                }
+            }
+            None => {
+                found.insert(parsed.family, (score, path));
+            }
+        }
+    }
+}
+
+fn discover_fonts_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut found: HashMap<String, (i32, PathBuf)> = HashMap::new();
+    for dir in dirs {
+        if dir.is_dir() {
+            scan_font_dir(dir, 0, &mut found);
+        }
+    }
+    let mut list: Vec<(String, PathBuf)> = found
+        .into_iter()
+        .map(|(family, (_, path))| (family, path))
+        .collect();
+    list.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    list
+}
+
+/// Scans standard OS font directories once (cached for the process lifetime) and returns a
+/// deduplicated, alphabetically sorted list of `(family_name, font_path)` entries for valid
+/// `.ttf`/`.otf` outline fonts.
+pub fn discover_system_fonts() -> &'static [(String, PathBuf)] {
+    static SYSTEM_FONTS: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
+    SYSTEM_FONTS
+        .get_or_init(|| discover_fonts_in_dirs(&default_system_font_dirs()))
+        .as_slice()
+}
+
+/// Resolves a persisted UI font family name to its discovered system font file path.
+pub fn resolve_font_path_by_family(family: &str) -> Option<&'static Path> {
+    discover_system_fonts()
+        .iter()
+        .find(|(name, _)| name == family)
+        .map(|(_, path)| path.as_path())
+}
+
+fn load_valid_font_bytes(path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    if is_valid_sfnt_font_bytes(&bytes) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+fn load_first_valid_candidate(candidates: &[&str]) -> Option<Vec<u8>> {
+    candidates
+        .iter()
+        .find_map(|p| load_valid_font_bytes(Path::new(p)))
+}
+
+/// Builds PeerCraft's [`FontDefinitions`] from optional proportional and monospace font bytes,
+/// installing them ahead of `egui`'s bundled fallback fonts for missing glyphs.
+fn build_font_definitions_from_bytes(
+    proportional_ttf: Option<Vec<u8>>,
+    monospace_ttf: Option<Vec<u8>>,
+) -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+
+    let installed_sans = proportional_ttf.filter(|b| is_valid_sfnt_font_bytes(b));
+    if let Some(bytes) = installed_sans {
+        fonts.font_data.insert(
+            CUSTOM_SANS_KEY.to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, CUSTOM_SANS_KEY.to_owned());
+    }
+
+    let installed_mono = monospace_ttf.filter(|b| is_valid_sfnt_font_bytes(b));
+    if let Some(bytes) = installed_mono {
+        fonts.font_data.insert(
+            CUSTOM_MONO_KEY.to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, CUSTOM_MONO_KEY.to_owned());
+    }
+
+    fonts
+}
+
+/// Builds PeerCraft's [`FontDefinitions`]:
+/// - `None`: `"System Default"` (loads the first valid font from [`SYSTEM_SANS_CANDIDATES`], or
+///   falls back cleanly to `egui`'s bundled fonts at native `1.0` scale).
+/// - `Some(path)`: loads `path` safely as the primary `Proportional` UI font, falling back cleanly
+///   to `"System Default"` if `path` is missing or invalid.
+pub fn build_font_definitions(selected_font_path: Option<&Path>) -> FontDefinitions {
+    let custom_proportional = selected_font_path.and_then(load_valid_font_bytes);
+    let proportional =
+        custom_proportional.or_else(|| load_first_valid_candidate(SYSTEM_SANS_CANDIDATES));
+    let monospace = load_first_valid_candidate(SYSTEM_MONO_CANDIDATES);
+    build_font_definitions_from_bytes(proportional, monospace)
+}
+
+/// Installs PeerCraft's font definitions onto an [`egui::Context`].
+pub fn apply_fonts(ctx: &egui::Context, selected_font_path: Option<&Path>) {
+    ctx.set_fonts(build_font_definitions(selected_font_path));
+}
+
 /// Panel background fill for secondary chrome and dialog canvas.
 pub const fn panel_bg(dark: bool) -> Color32 {
     if dark {
@@ -104,7 +641,7 @@ pub fn hairline_stroke(dark: bool) -> Stroke {
 }
 
 /// Builds PeerCraft's global [`egui::Visuals`] with crisp `1px` hairline borders,
-/// subtle `2-4px` widget rounding, and high-contrast `#0078D7` selection colors.
+/// subtle `2-4px` widget rounding, high-contrast text, and `#0078D7` selection colors.
 pub fn build_visuals(dark: bool) -> egui::Visuals {
     let mut visuals = if dark {
         egui::Visuals::dark()
@@ -117,6 +654,16 @@ pub fn build_visuals(dark: bool) -> egui::Visuals {
         Color32::from_rgb(86, 130, 178)
     } else {
         Color32::from_rgb(148, 178, 210)
+    };
+    let text_fg = if dark {
+        Color32::from_rgb(230, 237, 243) // #E6EDF3
+    } else {
+        Color32::from_rgb(17, 20, 24) // #111418
+    };
+    let strong_fg = if dark {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(15, 20, 25) // #0F1419
     };
     let widget_radius = CornerRadius::same(3);
 
@@ -134,9 +681,11 @@ pub fn build_visuals(dark: bool) -> egui::Visuals {
 
     visuals.widgets.noninteractive.corner_radius = widget_radius;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text_fg);
 
     visuals.widgets.inactive.corner_radius = widget_radius;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text_fg);
     visuals.widgets.inactive.weak_bg_fill = if dark {
         Color32::from_rgb(44, 49, 58)
     } else {
@@ -150,6 +699,7 @@ pub fn build_visuals(dark: bool) -> egui::Visuals {
 
     visuals.widgets.hovered.corner_radius = widget_radius;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hover_border);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, strong_fg);
     visuals.widgets.hovered.weak_bg_fill = if dark {
         Color32::from_rgb(54, 62, 74)
     } else {
@@ -163,22 +713,111 @@ pub fn build_visuals(dark: bool) -> egui::Visuals {
 
     visuals.widgets.active.corner_radius = widget_radius;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, SELECTION_BG);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, strong_fg);
 
     visuals.widgets.open.corner_radius = widget_radius;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, hover_border);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, strong_fg);
 
     visuals
 }
 
-/// Applies PeerCraft's full desktop theme (`Visuals` + compact high-density `Spacing`).
-pub fn apply_style(ctx: &egui::Context, dark: bool) {
+/// Applies PeerCraft's full desktop theme (`Visuals`, crisp integer `text_styles`,
+/// and compact `Spacing`).
+pub fn apply_style(ctx: &egui::Context, dark: bool, ui_font_size: u8) {
+    let size = clamp_ui_font_size(ui_font_size);
+    let body = f32::from(size);
+    let small = f32::from(size.saturating_sub(1).max(9));
+    let heading = f32::from(size.saturating_add(4));
+
     let mut style = (*ctx.style()).clone();
     style.visuals = build_visuals(dark);
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(small));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(body));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(body));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, FontId::monospace(body));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, FontId::proportional(heading));
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
     style.spacing.button_padding = Vec2::new(8.0, 3.0);
-    style.spacing.interact_size.y = 20.0;
+    style.spacing.interact_size.y = ((i32::from(size) + 8) & !1).max(20) as f32;
     style.spacing.window_margin = Margin::same(10);
     ctx.set_style(style);
+}
+
+/// Returns the active `Body` font size configured on `ui` (defaults to `DEFAULT_UI_FONT_SIZE`).
+pub fn body_font_size(ui: &Ui) -> f32 {
+    ui.style()
+        .text_styles
+        .get(&TextStyle::Body)
+        .map_or(f32::from(DEFAULT_UI_FONT_SIZE), |f| f.size)
+}
+
+/// Returns the active `Small` font size configured on `ui`.
+pub fn small_font_size(ui: &Ui) -> f32 {
+    ui.style()
+        .text_styles
+        .get(&TextStyle::Small)
+        .map_or(f32::from(DEFAULT_UI_FONT_SIZE - 1), |f| f.size)
+}
+
+/// Computes an even integer row height (`24.0` at `12px`, stepping by `2px` per font size step)
+/// so vertically centered text always lands on whole-pixel `y` coordinates.
+fn scaled_row_height(body_size: f32) -> f32 {
+    let delta = (body_size.round() as i32) - 12;
+    (24 + delta * 2).max(20) as f32
+}
+
+/// Computes even integer table body row height from `ui_font_size` (`24.0` at `12px`, `26.0` at `13px`).
+pub fn table_row_height(ui_font_size: u8) -> f32 {
+    scaled_row_height(f32::from(clamp_ui_font_size(ui_font_size)))
+}
+
+/// Computes even integer table body row height from the active `Body` font size on `ui`.
+pub fn table_row_height_for_ui(ui: &Ui) -> f32 {
+    scaled_row_height(body_font_size(ui))
+}
+
+/// Computes even integer table header / compact bar height from `ui_font_size` (`24.0` at `12px`).
+pub fn table_header_height(ui_font_size: u8) -> f32 {
+    table_row_height(ui_font_size)
+}
+
+/// Computes even integer table header height from the active `Body` font size on `ui`.
+pub fn table_header_height_for_ui(ui: &Ui) -> f32 {
+    table_row_height_for_ui(ui)
+}
+
+/// Computes even integer sidebar filter row height from `ui_font_size` (`24.0` at `12px`).
+pub fn sidebar_row_height(ui_font_size: u8) -> f32 {
+    table_row_height(ui_font_size)
+}
+
+/// Computes even integer bottom inspector tab height from `ui_font_size` (`26.0` at `12px`).
+pub fn detail_tab_height(ui_font_size: u8) -> f32 {
+    table_row_height(ui_font_size) + 2.0
+}
+
+/// Computes `(initial_width, min_width)` for the torrent table `Status` column, scaled cleanly
+/// with `ui_font_size` so `"Downloading 99.9%"` never clips inside the status pill.
+pub fn status_column_width(ui_font_size: u8) -> (f32, f32) {
+    let extra = f32::from(clamp_ui_font_size(ui_font_size).saturating_sub(12)) * 10.0;
+    (144.0 + extra, 124.0 + extra)
+}
+
+/// Computes toolbar search filter input width scaled with `ui_font_size` so the shortcut hint
+/// (`"Filter... (Ctrl+F)"`) never clips.
+pub fn toolbar_search_width(ui_font_size: u8) -> f32 {
+    200.0 + f32::from(clamp_ui_font_size(ui_font_size).saturating_sub(12)) * 12.0
 }
 
 /// Returns the even-row base surface color for tables.
@@ -208,23 +847,53 @@ pub const fn table_hover_bg(dark: bool) -> Color32 {
     }
 }
 
-/// Returns the subtle column divider color for headers / `#` divider.
+/// Returns the subtle column divider color for table headers.
 pub const fn table_divider_color(dark: bool) -> Color32 {
     hairline_color(dark)
 }
 
 /// Configures scoped `egui::Visuals` for a `TableBuilder` so selected rows render
 /// `#0078D7` background + `#FFFFFF` text, unselected hovered rows get crisp light/dark blue tint,
-/// and alternating rows use `#FFFFFF` / `#F7F9FB` (with dark-mode equivalents).
+/// alternating rows use `#FFFFFF` / `#F7F9FB` (with dark-mode equivalents), and `egui_extras`
+/// does not draw full-height vertical column-resize lines down through body rows.
 pub fn configure_table_visuals(ui: &mut Ui, dark: bool) {
     let visuals = ui.visuals_mut();
     visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
+    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    visuals.widgets.active.bg_stroke = Stroke::NONE;
     visuals.selection.bg_fill = SELECTION_BG;
     visuals.selection.stroke = Stroke::new(1.0_f32, SELECTION_FG);
     visuals.faint_bg_color = table_row_odd(dark);
     visuals.widgets.hovered.bg_fill = table_hover_bg(dark);
     visuals.panel_fill = table_row_even(dark);
     visuals.extreme_bg_color = table_row_even(dark);
+}
+
+/// Paints a crisp `1px` vertical column divider strictly inside a table header cell's right boundary.
+///
+/// When `resizable` is `true` and the pointer hovers near the column boundary inside the header
+/// row, only this header-row divider highlights in accent blue — body rows stay completely free
+/// of vertical resize lines.
+pub fn paint_header_column_divider(ui: &Ui, cell_rect: Rect, resizable: bool, dark: bool) {
+    let divider_x = (cell_rect.right() + 0.5 * ui.spacing().item_spacing.x).round();
+    let grab_radius = ui.style().interaction.resize_grab_radius_side;
+    let hovered_in_header = resizable
+        && ui.ctx().pointer_latest_pos().is_some_and(|p| {
+            (p.x - divider_x).abs() <= grab_radius && cell_rect.y_range().contains(p.y)
+        });
+    let color = if hovered_in_header {
+        SELECTION_BG
+    } else {
+        table_divider_color(dark)
+    };
+    let clip = ui
+        .clip_rect()
+        .with_max_x(ui.clip_rect().right().max(divider_x + 1.0));
+    ui.painter().with_clip_rect(clip).vline(
+        divider_x,
+        (cell_rect.min.y + 3.0)..=(cell_rect.max.y - 3.0),
+        Stroke::new(1.0_f32, color),
+    );
 }
 
 /// Returns a clean surface [`Frame`] backing a table with even-row fill (`#FFFFFF` in light mode).
@@ -290,9 +959,9 @@ pub fn paint_right_hairline(ui: &Ui, dark: bool) {
 
 /// Renders a crisp `1px` vertical group separator inside the flat toolbar.
 pub fn toolbar_divider(ui: &mut Ui, dark: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 18.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
     ui.painter().vline(
-        rect.center().x,
+        rect.center().x.round(),
         rect.min.y + 1.0..=rect.max.y - 1.0,
         hairline_stroke(dark),
     );
@@ -307,63 +976,124 @@ pub fn cell_text_color(ui: &Ui, is_selected: bool) -> Color32 {
     }
 }
 
-/// Renders a left-aligned table cell with `8px` horizontal padding and ellipsis truncation.
+fn layout_single_line_truncated(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(font, color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
+}
+
+/// Renders a left-aligned table cell with `8px` horizontal padding, ellipsis truncation,
+/// and whole-pixel `(x, y)` galley snapping.
 pub fn table_cell_left(ui: &mut Ui, text: &str, is_selected: bool) -> Response {
     let color = cell_text_color(ui, is_selected);
-    let inner_w = (ui.available_width() - 2.0 * CELL_PAD_X).max(0.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(CELL_PAD_X);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, ui.available_height()),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(text).color(color))
-                        .selectable(false)
-                        .wrap_mode(TextWrapMode::Truncate),
-                )
-            },
+    let font = FontId::proportional(body_font_size(ui));
+    let avail = Vec2::new(
+        ui.available_width().max(0.0),
+        ui.available_height().max(0.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(avail, Sense::hover());
+    let inner_w = (rect.width() - 2.0 * CELL_PAD_X).max(0.0);
+    if inner_w > 0.0 && ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let galley = layout_single_line_truncated(painter, text, font, color, inner_w);
+        let pos = Pos2::new(
+            (rect.min.x + CELL_PAD_X).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        );
+        let clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + CELL_PAD_X, rect.min.y),
+            Pos2::new(
+                (rect.max.x - CELL_PAD_X).max(rect.min.x + CELL_PAD_X),
+                rect.max.y,
+            ),
         )
-        .inner
-    })
-    .inner
+        .intersect(painter.clip_rect());
+        painter.with_clip_rect(clip).galley(pos, galley, color);
+    }
+    response
 }
 
-/// Renders a right-aligned tabular/monospaced numeric table cell with `8px` horizontal padding.
+/// Renders a right-aligned tabular/monospaced numeric table cell with `8px` horizontal padding
+/// and whole-pixel `(x, y)` galley snapping.
 pub fn table_cell_right(ui: &mut Ui, text: &str, is_selected: bool) {
     let color = cell_text_color(ui, is_selected);
-    let inner_w = (ui.available_width() - 2.0 * CELL_PAD_X).max(0.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(CELL_PAD_X);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, ui.available_height()),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(text).monospace().size(11.5).color(color))
-                        .selectable(false)
-                        .wrap_mode(TextWrapMode::Truncate),
-                );
-            },
+    let font = FontId::monospace(body_font_size(ui));
+    let avail = Vec2::new(
+        ui.available_width().max(0.0),
+        ui.available_height().max(0.0),
+    );
+    let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+    let inner_w = (rect.width() - 2.0 * CELL_PAD_X).max(0.0);
+    if inner_w > 0.0 && ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let galley = layout_single_line_truncated(painter, text, font, color, inner_w);
+        let pos = Pos2::new(
+            (rect.max.x - CELL_PAD_X - galley.size().x).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
         );
-    });
+        let clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + CELL_PAD_X, rect.min.y),
+            Pos2::new(
+                (rect.max.x - CELL_PAD_X).max(rect.min.x + CELL_PAD_X),
+                rect.max.y,
+            ),
+        )
+        .intersect(painter.clip_rect());
+        painter.with_clip_rect(clip).galley(pos, galley, color);
+    }
 }
 
-/// Renders a horizontally centered tabular/monospaced table cell (e.g. `#` queue index).
+/// Renders a horizontally centered tabular/monospaced table cell (e.g. `#` queue index)
+/// with whole-pixel `(x, y)` galley snapping.
 pub fn table_cell_center(ui: &mut Ui, text: &str, is_selected: bool) {
     let color = cell_text_color(ui, is_selected);
-    ui.with_layout(
-        Layout::centered_and_justified(Direction::LeftToRight),
-        |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(11.5).color(color))
-                    .selectable(false)
-                    .wrap_mode(TextWrapMode::Truncate),
-            );
-        },
+    let font = FontId::monospace(body_font_size(ui));
+    let avail = Vec2::new(
+        ui.available_width().max(0.0),
+        ui.available_height().max(0.0),
     );
+    let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+    let inner_w = (rect.width() - 4.0).max(0.0);
+    if inner_w > 0.0 && ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let galley = layout_single_line_truncated(painter, text, font, color, inner_w);
+        let pos = Pos2::new(
+            (rect.center().x - galley.size().x * 0.5).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        );
+        let clip = rect.intersect(painter.clip_rect());
+        painter.with_clip_rect(clip).galley(pos, galley, color);
+    }
+}
+
+/// Renders a crisp, pixel-snapped monospace status bar label with no half-pixel vertical drift.
+pub fn status_bar_label(ui: &mut Ui, text: &str, font_size: f32) -> Response {
+    let color = ui.visuals().text_color();
+    let font = FontId::monospace(font_size);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let width = galley.size().x.ceil();
+    let height = ui.available_height().max(galley.size().y.ceil());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let pos = Pos2::new(
+        rect.min.x.round(),
+        (rect.center().y - galley.size().y * 0.5).round(),
+    );
+    ui.painter().galley(pos, galley, color);
+    response
 }
 
 /// Renders a compact left-sidebar filter row with count badge and crisp `#0078D7` active highlight.
@@ -375,8 +1105,10 @@ pub fn sidebar_filter_item(
     selected: bool,
     dark: bool,
 ) -> Response {
+    let body_sz = body_font_size(ui);
+    let small_sz = small_font_size(ui);
     let width = ui.available_width().max(80.0);
-    let height = 23.0;
+    let height = scaled_row_height(body_sz);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter();
 
@@ -401,8 +1133,8 @@ pub fn sidebar_filter_item(
     }
 
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.min.x + 13.0, rect.center().y),
-        Vec2::splat(12.5),
+        Pos2::new(rect.min.x + 13.0, rect.center().y).round(),
+        Vec2::splat(12.0),
     );
     let icon_color = if selected {
         active_fg
@@ -413,7 +1145,7 @@ pub fn sidebar_filter_item(
 
     // Compact tabular count badge on the right edge
     let count_text = count.to_string();
-    let count_font = FontId::monospace(10.5);
+    let count_font = FontId::monospace(small_sz);
     let count_color = if selected {
         Color32::WHITE
     } else {
@@ -421,10 +1153,13 @@ pub fn sidebar_filter_item(
     };
     let count_galley = painter.layout_no_wrap(count_text, count_font, count_color);
     let badge_pad_x = 5.0;
-    let badge_w = (count_galley.size().x + badge_pad_x * 2.0).max(18.0);
-    let badge_h = 15.0;
+    let badge_w = (count_galley.size().x + badge_pad_x * 2.0).ceil().max(18.0);
+    let badge_h = ((small_sz.round() as i32 + 5) & !1).max(16) as f32;
     let badge_rect = Rect::from_min_size(
-        Pos2::new(rect.max.x - 5.0 - badge_w, rect.center().y - badge_h * 0.5),
+        Pos2::new(
+            (rect.max.x - 5.0 - badge_w).round(),
+            (rect.center().y - badge_h * 0.5).round(),
+        ),
         Vec2::new(badge_w, badge_h),
     );
     let badge_bg = if selected {
@@ -436,11 +1171,11 @@ pub fn sidebar_filter_item(
     };
     painter.rect_filled(badge_rect, CornerRadius::same(3), badge_bg);
     let count_pos = Pos2::new(
-        badge_rect.center().x - count_galley.size().x * 0.5,
-        badge_rect.center().y - count_galley.size().y * 0.5,
+        (badge_rect.center().x - count_galley.size().x * 0.5).round(),
+        (badge_rect.center().y - count_galley.size().y * 0.5).round(),
     );
 
-    let label_x = rect.min.x + 25.0;
+    let label_x = (rect.min.x + 25.0).round();
     let label_max_x = (badge_rect.min.x - 6.0).max(label_x);
     let label_clip = Rect::from_min_max(
         Pos2::new(label_x, rect.min.y),
@@ -453,19 +1188,14 @@ pub fn sidebar_filter_item(
     } else {
         ui.visuals().text_color()
     };
-    let label_font = FontId::proportional(12.0);
-    let label_galley = painter.layout_no_wrap(label.to_owned(), label_font.clone(), text_color);
-    let label_pos = Pos2::new(label_x, rect.center().y - label_galley.size().y * 0.5);
+    let label_font = FontId::proportional(body_sz);
+    let label_galley = painter.layout_no_wrap(label.to_owned(), label_font, text_color);
+    let label_pos = Pos2::new(
+        label_x,
+        (rect.center().y - label_galley.size().y * 0.5).round(),
+    );
     let clipped_painter = painter.with_clip_rect(label_clip);
     clipped_painter.galley(label_pos, label_galley, text_color);
-    if selected {
-        let bold_galley = painter.layout_no_wrap(label.to_owned(), label_font, text_color);
-        clipped_painter.galley(
-            Pos2::new(label_pos.x + 0.45, label_pos.y),
-            bold_galley,
-            text_color,
-        );
-    }
 
     painter.galley(count_pos, count_galley, count_color);
     response
@@ -489,7 +1219,8 @@ pub fn detail_tab_button(
     active: bool,
     dark: bool,
 ) -> Response {
-    let font = FontId::proportional(12.0);
+    let body_sz = body_font_size(ui);
+    let font = FontId::proportional(body_sz);
     let text_color = if active {
         ui.visuals().strong_text_color()
     } else {
@@ -497,13 +1228,13 @@ pub fn detail_tab_button(
     };
     let text_galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), text_color);
+        .layout_no_wrap(label.to_owned(), font, text_color);
 
     let pad_x = 10.0;
-    let icon_size = 12.5;
+    let icon_size = 12.0;
     let gap = 5.0;
-    let width = pad_x + icon_size + gap + text_galley.size().x + pad_x;
-    let height = 25.0;
+    let width = (pad_x + icon_size + gap + text_galley.size().x + pad_x).ceil();
+    let height = scaled_row_height(body_sz) + 2.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter();
 
@@ -538,7 +1269,7 @@ pub fn detail_tab_button(
     }
 
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.min.x + pad_x + icon_size * 0.5, rect.center().y),
+        Pos2::new(rect.min.x + pad_x + icon_size * 0.5, rect.center().y).round(),
         Vec2::splat(icon_size),
     );
     let icon_color = if active || matches!(icon, Icon::TabInfo) {
@@ -549,18 +1280,10 @@ pub fn detail_tab_button(
     icons::paint_icon(painter, icon_rect, icon, icon_color);
 
     let text_pos = Pos2::new(
-        icon_rect.max.x + gap,
-        rect.center().y - text_galley.size().y * 0.5,
+        (icon_rect.max.x + gap).round(),
+        (rect.center().y - text_galley.size().y * 0.5).round(),
     );
     painter.galley(text_pos, text_galley, text_color);
-    if active {
-        let bold_galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
-        painter.galley(
-            Pos2::new(text_pos.x + 0.4, text_pos.y),
-            bold_galley,
-            text_color,
-        );
-    }
 
     response
 }
@@ -593,11 +1316,12 @@ pub fn paint_tab_strip_baseline(
 
 /// Renders a bold inspector section header (`Transfer`, `Torrent`) with a thin `1px` rule.
 pub fn inspector_section_header(ui: &mut Ui, title: &str, dark: bool) {
+    let body_sz = body_font_size(ui);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title)
                 .strong()
-                .size(12.0)
+                .size(body_sz)
                 .color(ui.visuals().strong_text_color()),
         );
         let avail = ui.available_width().max(8.0);
@@ -612,9 +1336,12 @@ pub fn inspector_section_header(ui: &mut Ui, title: &str, dark: bool) {
 
 /// Renders a subtle `|` vertical divider inside the bottom status bar.
 pub fn status_bar_divider(ui: &mut Ui, dark: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(11.0, 14.0), Sense::hover());
-    ui.painter()
-        .vline(rect.center().x, rect.y_range(), hairline_stroke(dark));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x.round(),
+        rect.y_range(),
+        hairline_stroke(dark),
+    );
 }
 
 /// Paints a subtle horizontal divider stroke below table headers.
@@ -638,6 +1365,8 @@ pub fn modal_header_banner_colored(
     title: &str,
     subtitle: Option<&str>,
 ) {
+    let body_sz = body_font_size(ui);
+    let small_sz = small_font_size(ui);
     Frame::NONE
         .fill(fill)
         .corner_radius(CornerRadius::same(2))
@@ -649,7 +1378,7 @@ pub fn modal_header_banner_colored(
                     RichText::new(title)
                         .color(Color32::WHITE)
                         .strong()
-                        .size(14.0),
+                        .size(body_sz + 2.0),
                 );
                 if let Some(sub) = subtitle {
                     ui.add_space(6.0);
@@ -657,7 +1386,7 @@ pub fn modal_header_banner_colored(
                         egui::Label::new(
                             RichText::new(sub)
                                 .color(Color32::from_rgba_unmultiplied(255, 255, 255, 210))
-                                .size(11.5),
+                                .size(small_sz),
                         )
                         .wrap_mode(TextWrapMode::Truncate),
                     );
@@ -677,10 +1406,11 @@ pub fn modal_group_frame(dark: bool) -> Frame {
 
 /// Bold section title with thin `1px` hairline rule inside a modal group card.
 pub fn modal_section_title(ui: &mut Ui, title: &str, dark: bool) {
+    let body_sz = body_font_size(ui);
     ui.label(
         RichText::new(title)
             .strong()
-            .size(12.5)
+            .size(body_sz + 1.0)
             .color(ui.visuals().strong_text_color()),
     );
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
@@ -725,7 +1455,24 @@ pub fn danger_button(label: &str) -> egui::Button<'_> {
         .min_size(Vec2::new(76.0, 24.0))
 }
 
-/// Helper to align centered dual-color text across a split fill/track rect.
+/// Paints a single-line centered galley snapped to whole integer `(x, y)` pixel coordinates.
+pub fn paint_centered_galley(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
+    let pos = Pos2::new(
+        (rect.center().x - galley.size().x * 0.5).round(),
+        (rect.center().y - galley.size().y * 0.5).round(),
+    );
+    let clip = rect.intersect(painter.clip_rect());
+    painter.with_clip_rect(clip).galley(pos, galley, color);
+}
+
+/// Helper to align centered dual-color text across a split fill/track rect on whole-pixel coordinates.
 pub fn paint_split_centered_text(
     painter: &egui::Painter,
     pill_rect: Rect,
@@ -739,33 +1486,98 @@ pub fn paint_split_centered_text(
     let clamped_x = fill_x.clamp(pill_rect.min.x, pill_rect.max.x);
 
     if clamped_x > pill_rect.min.x {
+        let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), filled_text_color);
+        let pos = Pos2::new(
+            (pill_rect.center().x - galley.size().x * 0.5).round(),
+            (pill_rect.center().y - galley.size().y * 0.5).round(),
+        );
         let left_clip = Rect::from_min_max(pill_rect.min, Pos2::new(clamped_x, pill_rect.max.y))
             .intersect(base_clip);
-        painter.with_clip_rect(left_clip).text(
-            pill_rect.center(),
-            Align2::CENTER_CENTER,
-            text,
-            font.clone(),
-            filled_text_color,
-        );
+        painter
+            .with_clip_rect(left_clip)
+            .galley(pos, galley, filled_text_color);
     }
 
     if clamped_x < pill_rect.max.x {
+        let galley = painter.layout_no_wrap(text.to_owned(), font, unfilled_text_color);
+        let pos = Pos2::new(
+            (pill_rect.center().x - galley.size().x * 0.5).round(),
+            (pill_rect.center().y - galley.size().y * 0.5).round(),
+        );
         let right_clip = Rect::from_min_max(Pos2::new(clamped_x, pill_rect.min.y), pill_rect.max)
             .intersect(base_clip);
-        painter.with_clip_rect(right_clip).text(
-            pill_rect.center(),
-            Align2::CENTER_CENTER,
-            text,
-            font,
-            unfilled_text_color,
-        );
+        painter
+            .with_clip_rect(right_clip)
+            .galley(pos, galley, unfilled_text_color);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bt_core::{EngineSettings, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE};
+
+    /// Builds a minimal valid SFNT container with required table tags and an optional `name` table
+    /// for deterministic unit testing of font validation and discovery.
+    fn synthetic_sfnt_font(family: &str, subfamily: &str) -> Vec<u8> {
+        // Build a minimal UTF-16BE Windows English `name` table (ID 1 = family, ID 2 = subfamily).
+        let fam_utf16: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let sub_utf16: Vec<u8> = subfamily
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+
+        let string_offset = 6u16 + 2 * 12;
+        let mut name_table = Vec::new();
+        name_table.extend_from_slice(&0u16.to_be_bytes()); // format
+        name_table.extend_from_slice(&2u16.to_be_bytes()); // count
+        name_table.extend_from_slice(&string_offset.to_be_bytes());
+        // Record 1: family (platform 3, enc 1, lang 0x0409, nameID 1)
+        name_table.extend_from_slice(&3u16.to_be_bytes());
+        name_table.extend_from_slice(&1u16.to_be_bytes());
+        name_table.extend_from_slice(&0x0409u16.to_be_bytes());
+        name_table.extend_from_slice(&1u16.to_be_bytes());
+        name_table.extend_from_slice(&(fam_utf16.len() as u16).to_be_bytes());
+        name_table.extend_from_slice(&0u16.to_be_bytes());
+        // Record 2: subfamily (platform 3, enc 1, lang 0x0409, nameID 2)
+        name_table.extend_from_slice(&3u16.to_be_bytes());
+        name_table.extend_from_slice(&1u16.to_be_bytes());
+        name_table.extend_from_slice(&0x0409u16.to_be_bytes());
+        name_table.extend_from_slice(&2u16.to_be_bytes());
+        name_table.extend_from_slice(&(sub_utf16.len() as u16).to_be_bytes());
+        name_table.extend_from_slice(&(fam_utf16.len() as u16).to_be_bytes());
+        name_table.extend_from_slice(&fam_utf16);
+        name_table.extend_from_slice(&sub_utf16);
+
+        let dummy = [0u8; 4];
+        let tables: [(&[u8; 4], &[u8]); 7] = [
+            (b"cmap", &dummy),
+            (b"glyf", &dummy),
+            (b"head", &dummy),
+            (b"hhea", &dummy),
+            (b"hmtx", &dummy),
+            (b"maxp", &dummy),
+            (b"name", &name_table),
+        ];
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+
+        let mut next_offset = (12 + tables.len() * 16) as u32;
+        for (tag, body) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&next_offset.to_be_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            next_offset += body.len() as u32;
+        }
+        for (_, body) in &tables {
+            out.extend_from_slice(body);
+        }
+        out
+    }
 
     #[test]
     fn selection_and_table_palette_use_high_contrast_colors() {
@@ -777,6 +1589,8 @@ mod tests {
         assert_eq!(table_hover_bg(false), TABLE_HOVER_LIGHT);
         assert_eq!(light.window_stroke, hairline_stroke(false));
         assert_eq!(light.widgets.inactive.corner_radius, CornerRadius::same(3));
+        assert_eq!(light.text_color(), Color32::from_rgb(17, 20, 24));
+        assert_eq!(light.strong_text_color(), Color32::from_rgb(15, 20, 25));
 
         let dark = build_visuals(true);
         assert_eq!(dark.selection.bg_fill, Color32::from_rgb(0, 120, 215));
@@ -784,5 +1598,211 @@ mod tests {
         assert_eq!(dark.faint_bg_color, TABLE_ROW_ODD_DARK);
         assert_eq!(dark.window_stroke, hairline_stroke(true));
         assert_eq!(dark.widgets.inactive.corner_radius, CornerRadius::same(3));
+        assert_eq!(dark.text_color(), Color32::from_rgb(230, 237, 243));
+        assert_eq!(dark.strong_text_color(), Color32::WHITE);
+    }
+
+    #[test]
+    fn ui_font_size_clamps_and_scales_text_styles_and_row_heights() {
+        assert_eq!(clamp_ui_font_size(6), MIN_UI_FONT_SIZE);
+        assert_eq!(clamp_ui_font_size(10), 10);
+        assert_eq!(clamp_ui_font_size(13), DEFAULT_UI_FONT_SIZE);
+        assert_eq!(clamp_ui_font_size(18), MAX_UI_FONT_SIZE);
+        assert_eq!(clamp_ui_font_size(32), MAX_UI_FONT_SIZE);
+
+        let ctx = egui::Context::default();
+        apply_style(&ctx, false, 15);
+        let style = ctx.style();
+        assert_eq!(
+            style.text_styles.get(&TextStyle::Body),
+            Some(&FontId::proportional(15.0))
+        );
+        assert_eq!(
+            style.text_styles.get(&TextStyle::Button),
+            Some(&FontId::proportional(15.0))
+        );
+        assert_eq!(
+            style.text_styles.get(&TextStyle::Small),
+            Some(&FontId::proportional(14.0))
+        );
+        assert_eq!(
+            style.text_styles.get(&TextStyle::Monospace),
+            Some(&FontId::monospace(15.0))
+        );
+        assert_eq!(
+            style.text_styles.get(&TextStyle::Heading),
+            Some(&FontId::proportional(19.0))
+        );
+
+        // Clamping lower bound (e.g. 4 -> 10) keeps Small at 9px and Body at 10px.
+        apply_style(&ctx, true, 4);
+        let small_style = ctx.style();
+        assert_eq!(
+            small_style.text_styles.get(&TextStyle::Body),
+            Some(&FontId::proportional(10.0))
+        );
+        assert_eq!(
+            small_style.text_styles.get(&TextStyle::Small),
+            Some(&FontId::proportional(9.0))
+        );
+
+        // Row/header/sidebar/tab heights are strictly even integers (24px at 12px, stepping by 2px)
+        // so vertically centered text always lands on whole-pixel coordinates.
+        assert_eq!(table_row_height(12), 24.0);
+        assert_eq!(table_row_height(13), 26.0);
+        assert_eq!(table_header_height(12), 24.0);
+        assert_eq!(sidebar_row_height(12), 24.0);
+        assert_eq!(detail_tab_height(12), 26.0);
+        for sz in MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE {
+            assert_eq!(table_row_height(sz) % 2.0, 0.0);
+            assert_eq!(table_header_height(sz) % 2.0, 0.0);
+            assert_eq!(sidebar_row_height(sz) % 2.0, 0.0);
+            assert_eq!(detail_tab_height(sz) % 2.0, 0.0);
+        }
+        assert!(table_row_height(16) > table_row_height(12));
+        assert!(table_row_height(18) > table_row_height(16));
+
+        // Status column & search input widths scale cleanly with font size.
+        assert_eq!(status_column_width(12), (144.0, 124.0));
+        assert!(status_column_width(13).0 > status_column_width(12).0);
+        assert!(status_column_width(18).0 > status_column_width(13).0);
+        assert_eq!(toolbar_search_width(12), 200.0);
+        assert!(toolbar_search_width(13) > toolbar_search_width(12));
+    }
+
+    #[test]
+    fn build_font_definitions_prepends_valid_sfnt_and_falls_back_on_missing_or_invalid_path() {
+        let valid_ttf = synthetic_sfnt_font("Test Sans", "Regular");
+        let valid_mono = synthetic_sfnt_font("Test Mono", "Regular");
+
+        let with_custom =
+            build_font_definitions_from_bytes(Some(valid_ttf.clone()), Some(valid_mono));
+        assert!(with_custom.font_data.contains_key(CUSTOM_SANS_KEY));
+        assert!(with_custom.font_data.contains_key(CUSTOM_MONO_KEY));
+        assert_eq!(
+            with_custom
+                .families
+                .get(&FontFamily::Proportional)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some(CUSTOM_SANS_KEY)
+        );
+        assert_eq!(
+            with_custom
+                .families
+                .get(&FontFamily::Monospace)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some(CUSTOM_MONO_KEY)
+        );
+
+        // Invalid bytes fall back safely to bundled Ubuntu-Light with default FontTweak (1.0 / 0.0).
+        let fallback_bytes = build_font_definitions_from_bytes(Some(b"not-a-font".to_vec()), None);
+        assert!(!fallback_bytes.font_data.contains_key(CUSTOM_SANS_KEY));
+        let ubuntu_tweak = fallback_bytes
+            .font_data
+            .get("Ubuntu-Light")
+            .map(|d| (d.tweak.scale, d.tweak.y_offset_factor))
+            .unwrap_or_default();
+        assert!((ubuntu_tweak.0 - 1.0).abs() < f32::EPSILON);
+        assert!(ubuntu_tweak.1.abs() < f32::EPSILON);
+
+        // Missing or invalid custom font path falls back cleanly to System Default without panicking.
+        let missing = Path::new("/nonexistent/peercraft_missing_font_file.ttf");
+        let default_defs = build_font_definitions(None);
+        let fallback_defs = build_font_definitions(Some(missing));
+        assert_eq!(
+            fallback_defs.families.get(&FontFamily::Proportional),
+            default_defs.families.get(&FontFamily::Proportional)
+        );
+
+        // Test temp dir discovery & preference for Regular over Bold + invalid file rejection.
+        let tmp =
+            std::env::temp_dir().join(format!("peercraft_font_scan_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp font dir");
+        fs::write(
+            tmp.join("Alpha-Bold.ttf"),
+            synthetic_sfnt_font("Alpha UI", "Bold"),
+        )
+        .expect("write bold font");
+        fs::write(
+            tmp.join("Alpha-Regular.ttf"),
+            synthetic_sfnt_font("Alpha UI", "Regular"),
+        )
+        .expect("write regular font");
+        fs::write(
+            tmp.join("JetBrainsMono-Regular.ttf"),
+            synthetic_sfnt_font("JetBrains Mono", "Regular"),
+        )
+        .expect("write mono font");
+        fs::write(
+            tmp.join("FiraCode-Regular.ttf"),
+            synthetic_sfnt_font("Fira Code", "Regular"),
+        )
+        .expect("write code font");
+        fs::write(
+            tmp.join("ArialUnicode-Regular.ttf"),
+            synthetic_sfnt_font("Arial Unicode MS", "Regular"),
+        )
+        .expect("write unicode proportional font");
+        fs::write(tmp.join("Corrupt.ttf"), b"not-an-sfnt").expect("write corrupt font");
+
+        let discovered = discover_fonts_in_dirs(std::slice::from_ref(&tmp));
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].0, "Alpha UI");
+        assert!(discovered[0].1.ends_with("Alpha-Regular.ttf"));
+        assert_eq!(discovered[1].0, "Arial Unicode MS");
+        assert!(!is_monospace_font_name("Inter"));
+        assert!(!is_monospace_font_name("Arial Unicode MS"));
+        assert!(is_monospace_font_name("DejaVu Sans Mono"));
+        assert!(is_monospace_font_name("Fira Code"));
+        assert!(is_monospace_font_name("Courier New"));
+        assert!(is_monospace_font_name("Lucida Console"));
+        assert!(is_monospace_font_name("Terminus Terminal"));
+        assert!(is_monospace_font_name("Fixedsys"));
+        assert!(is_monospace_font_name("American Typewriter"));
+
+        // Invalid file path passed to build_font_definitions falls back cleanly.
+        let bad_path_defs = build_font_definitions(Some(&tmp.join("Corrupt.ttf")));
+        assert_eq!(
+            bad_path_defs.families.get(&FontFamily::Proportional),
+            default_defs.families.get(&FontFamily::Proportional)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn configure_table_visuals_clears_vertical_resize_hover_strokes() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx, false, DEFAULT_UI_FONT_SIZE);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                configure_table_visuals(ui, false);
+                let v = ui.visuals();
+                assert_eq!(v.widgets.noninteractive.bg_stroke, Stroke::NONE);
+                assert_eq!(v.widgets.hovered.bg_stroke, Stroke::NONE);
+                assert_eq!(v.widgets.active.bg_stroke, Stroke::NONE);
+            });
+        });
+    }
+
+    #[test]
+    fn settings_font_preferences_roundtrip_and_default_cleanly() {
+        let default_settings = EngineSettings::default();
+        assert_eq!(default_settings.ui_font_family, None);
+        assert_eq!(default_settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
+
+        let custom = EngineSettings {
+            ui_font_family: Some("DejaVu Sans".to_owned()),
+            ui_font_size: 14,
+            dark_mode: true,
+            ..EngineSettings::default()
+        };
+        let roundtripped = EngineSettings::decode(&custom.encode());
+        assert_eq!(roundtripped.ui_font_family.as_deref(), Some("DejaVu Sans"));
+        assert_eq!(roundtripped.ui_font_size, 14);
+        assert!(roundtripped.dark_mode);
     }
 }

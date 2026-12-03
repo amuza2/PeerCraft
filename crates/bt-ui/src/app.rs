@@ -12,9 +12,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bt_core::{
-    clamp_transfer_history_days, AddTorrentOptions, CreateTorrentOptions, EngineCommand,
-    EngineEvent, EngineSettings, EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo,
-    PeerSnapshot, ProxyType, TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+    clamp_transfer_history_days, clamp_ui_font_size, AddTorrentOptions, CreateTorrentOptions,
+    EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, FileMode, InfoHash, MagnetLink,
+    Metainfo, PeerSnapshot, ProxyType, TorrentPriority, TorrentSnapshot, TorrentStatus,
+    TrackerSnapshot,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
@@ -219,6 +220,7 @@ pub struct PeercraftApp {
     show_details: bool,
     show_status_bar: bool,
     dark_mode: bool,
+    applied_font_family: Option<String>,
 
     // Navigation & selection
     category: SidebarCategory,
@@ -281,10 +283,17 @@ impl PeercraftApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         default_download_dir: PathBuf,
-        settings: EngineSettings,
+        mut settings: EngineSettings,
         bridge: Box<dyn EngineBridge>,
     ) -> Self {
-        theme::apply_style(&cc.egui_ctx, false);
+        settings.ui_font_size = clamp_ui_font_size(settings.ui_font_size);
+        let initial_dark = settings.dark_mode;
+        let initial_font_family = settings.ui_font_family.clone();
+        let initial_font_path = initial_font_family
+            .as_deref()
+            .and_then(theme::resolve_font_path_by_family);
+        theme::apply_fonts(&cc.egui_ctx, initial_font_path);
+        theme::apply_style(&cc.egui_ctx, initial_dark, settings.ui_font_size);
 
         let dir_str = default_download_dir.to_string_lossy().into_owned();
         let mut logs = VecDeque::with_capacity(200);
@@ -304,7 +313,8 @@ impl PeercraftApp {
             show_sidebar: true,
             show_details: true,
             show_status_bar: true,
-            dark_mode: false,
+            dark_mode: initial_dark,
+            applied_font_family: initial_font_family,
             category: SidebarCategory::All,
             selected_label: None,
             selected_hash: None,
@@ -700,9 +710,9 @@ impl PeercraftApp {
                 egui::Id::new("drop_overlay"),
             ));
             painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-            painter.text(
-                screen.center(),
-                egui::Align2::CENTER_CENTER,
+            theme::paint_centered_galley(
+                &painter,
+                screen,
                 "Drop .torrent file to add",
                 egui::FontId::proportional(22.0),
                 Color32::WHITE,
@@ -892,14 +902,25 @@ impl PeercraftApp {
         rows
     }
 
-    fn apply_theme(&self, ctx: &egui::Context) {
-        theme::apply_style(ctx, self.dark_mode);
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        self.settings.ui_font_size = clamp_ui_font_size(self.settings.ui_font_size);
+        if self.applied_font_family != self.settings.ui_font_family {
+            let font_path = self
+                .settings
+                .ui_font_family
+                .as_deref()
+                .and_then(theme::resolve_font_path_by_family);
+            theme::apply_fonts(ctx, font_path);
+            self.applied_font_family = self.settings.ui_font_family.clone();
+        }
+        theme::apply_style(ctx, self.dark_mode, self.settings.ui_font_size);
+        ctx.request_repaint();
     }
 
     fn render_menu_bar(&mut self, ctx: &egui::Context) {
         let dark = self.dark_mode;
         egui::TopBottomPanel::top("menu_bar")
-            .exact_height(24.0)
+            .exact_height(theme::table_header_height(self.settings.ui_font_size))
             .frame(theme::chrome_bar_frame(dark))
             .show(ctx, |ui| {
                 theme::paint_bottom_hairline(ui, dark);
@@ -945,7 +966,12 @@ impl PeercraftApp {
                         }
                         ui.separator();
                         if ui.checkbox(&mut self.dark_mode, "Dark Theme").changed() {
+                            self.settings.dark_mode = self.dark_mode;
                             self.apply_theme(ctx);
+                            self.bridge
+                                .send_command(EngineCommand::UpdateSettings(Box::new(
+                                    self.settings.clone(),
+                                )));
                         }
                         ui.separator();
                         ui.checkbox(&mut self.show_toolbar, "Show Toolbar");
@@ -970,7 +996,7 @@ impl PeercraftApp {
         }
         let dark = self.dark_mode;
         egui::TopBottomPanel::top("toolbar")
-            .exact_height(32.0)
+            .exact_height((theme::table_header_height(self.settings.ui_font_size) + 8.0).max(32.0))
             .frame(theme::chrome_bar_frame(dark))
             .show(ctx, |ui| {
                 theme::paint_bottom_hairline(ui, dark);
@@ -1038,16 +1064,19 @@ impl PeercraftApp {
                     // Right-aligned Preferences gear, Theme toggle, and Search input
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let theme_icon = if self.dark_mode {
-                            Icon::ThemeLight
+                        let (theme_icon, theme_tooltip) = if self.dark_mode {
+                            (Icon::ThemeLight, "Switch to Light Theme")
                         } else {
-                            Icon::ThemeDark
+                            (Icon::ThemeDark, "Switch to Dark Theme")
                         };
-                        if icons::toolbar_button(ui, theme_icon, "Toggle Light / Dark Theme", true)
-                            .clicked()
-                        {
+                        if icons::toolbar_button(ui, theme_icon, theme_tooltip, true).clicked() {
                             self.dark_mode = !self.dark_mode;
+                            self.settings.dark_mode = self.dark_mode;
                             self.apply_theme(ctx);
+                            self.bridge
+                                .send_command(EngineCommand::UpdateSettings(Box::new(
+                                    self.settings.clone(),
+                                )));
                         }
                         if icons::toolbar_button(
                             ui,
@@ -1062,10 +1091,12 @@ impl PeercraftApp {
 
                         theme::toolbar_divider(ui, dark);
 
+                        let search_w = theme::toolbar_search_width(self.settings.ui_font_size);
+                        let search_h = theme::table_row_height(self.settings.ui_font_size) - 2.0;
                         ui.push_id("toolbar_search_clear", |ui| {
                             let clear_resp = ui.add_visible(
                                 !self.search_query.is_empty(),
-                                egui::Button::new("×").min_size(Vec2::new(20.0, 22.0)),
+                                egui::Button::new("×").min_size(Vec2::new(search_h, search_h)),
                             );
                             if !self.search_query.is_empty()
                                 && clear_resp.on_hover_text("Clear filter (Esc)").clicked()
@@ -1075,15 +1106,15 @@ impl PeercraftApp {
                         });
                         let search_resp = ui
                             .allocate_ui_with_layout(
-                                Vec2::new(190.0, 22.0),
+                                Vec2::new(search_w, search_h),
                                 Layout::centered_and_justified(Direction::LeftToRight),
                                 |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.search_query)
                                             .id(egui::Id::new(SEARCH_FILTER_ID))
-                                            .hint_text("Filter torrents... (Ctrl+F)")
+                                            .hint_text("Filter... (Ctrl+F)")
                                             .vertical_align(Align::Center)
-                                            .desired_width(190.0),
+                                            .desired_width(search_w),
                                     )
                                     .on_hover_text("Filter torrents by name or label (Ctrl+F or /)")
                                 },
@@ -1145,7 +1176,7 @@ impl PeercraftApp {
                 let labels_snapshot = self.settings.labels.clone();
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Labels").strong().size(12.0));
+                    ui.label(RichText::new("Labels").strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("+").on_hover_text("Add Label").clicked() {
                             add_label_clicked = true;
@@ -1157,7 +1188,7 @@ impl PeercraftApp {
                 if labels_snapshot.is_empty() {
                     ui.label(
                         RichText::new("No labels yet")
-                            .size(11.0)
+                            .size(theme::small_font_size(ui))
                             .color(ui.visuals().weak_text_color()),
                     );
                 } else {
@@ -1279,59 +1310,41 @@ impl PeercraftApp {
 
         let dark = self.dark_mode;
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(24.0)
+            .exact_height(theme::table_header_height(self.settings.ui_font_size))
             .frame(theme::status_bar_frame(dark))
             .show(ctx, |ui| {
                 theme::paint_top_hairline(ui, dark);
+                let status_font_size = theme::small_font_size(ui);
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.add(
-                        egui::Label::new(RichText::new(dht_text).monospace().size(11.5))
-                            .selectable(false),
+                    theme::status_bar_label(ui, &dht_text, status_font_size);
+                    theme::status_bar_divider(ui, dark);
+                    theme::status_bar_label(
+                        ui,
+                        &format!(
+                            "D: {} (T: {})",
+                            format_speed(down_bps),
+                            format_bytes(total_down_bytes)
+                        ),
+                        status_font_size,
                     );
                     theme::status_bar_divider(ui, dark);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "D: {} (T: {})",
-                                format_speed(down_bps),
-                                format_bytes(total_down_bytes)
-                            ))
-                            .monospace()
-                            .size(11.5),
-                        )
-                        .selectable(false),
+                    theme::status_bar_label(
+                        ui,
+                        &format!(
+                            "U: {} (T: {})",
+                            format_speed(up_bps),
+                            format_bytes(total_up_bytes)
+                        ),
+                        status_font_size,
                     );
                     theme::status_bar_divider(ui, dark);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "U: {} (T: {})",
-                                format_speed(up_bps),
-                                format_bytes(total_up_bytes)
-                            ))
-                            .monospace()
-                            .size(11.5),
-                        )
-                        .selectable(false),
-                    );
-                    theme::status_bar_divider(ui, dark);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Peers: {peers}"))
-                                .monospace()
-                                .size(11.5),
-                        )
-                        .selectable(false),
-                    );
+                    theme::status_bar_label(ui, &format!("Peers: {peers}"), status_font_size);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let lbl_resp = ui.add(
-                            egui::Label::new(RichText::new(port_label).monospace().size(11.5))
-                                .selectable(false),
-                        );
-                        icons::inline_icon(ui, port_icon, 10.5, None);
+                        let lbl_resp = theme::status_bar_label(ui, &port_label, status_font_size);
+                        icons::inline_icon(ui, port_icon, 10.0, None);
                         lbl_resp.on_hover_text(port_tooltip);
                     });
                 });
@@ -1533,7 +1546,6 @@ impl PeercraftApp {
             let mut new_selection = self.selected_hash;
             let mut row_clicked = false;
             let panel_rect = ui.max_rect();
-            let divider_color = theme::table_divider_color(dark);
 
             // Horizontal scrolling prevents clipping right-side columns on narrow windows.
             theme::table_surface_frame(dark).show(ui, |ui| {
@@ -1545,22 +1557,35 @@ impl PeercraftApp {
                         ui.scope(|ui| {
                             theme::configure_table_visuals(ui, dark);
                             let table_clip_right = ui.clip_rect().right();
+                            let (status_col_init, status_col_min) =
+                                theme::status_column_width(self.settings.ui_font_size);
                             TableBuilder::new(ui)
                                 .striped(true)
                                 .resizable(true)
                                 .cell_layout(Layout::left_to_right(Align::Center))
                                 .sense(Sense::click())
-                                .column(Column::initial(32.0).at_least(28.0).clip(true))
+                                .column(
+                                    Column::initial(32.0)
+                                        .at_least(28.0)
+                                        .clip(true)
+                                        .resizable(false),
+                                )
                                 .column(Column::remainder().at_least(160.0).clip(true))
                                 .column(Column::initial(74.0).at_least(58.0).clip(true))
-                                .column(Column::initial(132.0).at_least(108.0).clip(true))
+                                .column(
+                                    Column::initial(status_col_init)
+                                        .at_least(status_col_min)
+                                        .clip(true),
+                                )
                                 .column(Column::initial(64.0).at_least(52.0).clip(true))
                                 .column(Column::initial(64.0).at_least(52.0).clip(true))
                                 .column(Column::initial(84.0).at_least(84.0).clip(true))
                                 .column(Column::initial(78.0).at_least(78.0).clip(true))
                                 .column(Column::initial(58.0).at_least(54.0).clip(true))
                                 .column(Column::initial(52.0).at_least(50.0).clip(true))
-                                .header(24.0, |mut header| {
+                                .header(
+                                    theme::table_header_height(self.settings.ui_font_size),
+                                    |mut header| {
                                     for (idx, (col, title, align)) in headers.iter().enumerate() {
                                         let col = *col;
                                         let title = *title;
@@ -1650,11 +1675,12 @@ impl PeercraftApp {
                                                 table_clip_right,
                                                 dark,
                                             );
-                                            if idx == 0 {
-                                                ui.painter().vline(
-                                                    r.right(),
-                                                    r.y_range(),
-                                                    Stroke::new(1.0_f32, divider_color),
+                                            if idx + 1 < headers.len() {
+                                                theme::paint_header_column_divider(
+                                                    ui,
+                                                    r,
+                                                    idx > 0,
+                                                    dark,
                                                 );
                                             }
                                             if clicked {
@@ -1676,7 +1702,9 @@ impl PeercraftApp {
                                         let (conn_seeds, swarm_seeds) = torrent_seed_counts(t);
                                         let (conn_peers, swarm_peers) = torrent_peer_counts(t);
 
-                                        body.row(23.0, |mut row| {
+                                        body.row(
+                                            theme::table_row_height(self.settings.ui_font_size),
+                                            |mut row| {
                                             let row_idx = row.index();
                                             let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
                                             row.set_selected(is_selected);
@@ -1687,19 +1715,6 @@ impl PeercraftApp {
                                                     ui,
                                                     &q_num.to_string(),
                                                     is_selected,
-                                                );
-                                                let r = ui.max_rect();
-                                                let stroke_color = if is_selected {
-                                                    Color32::from_rgba_unmultiplied(
-                                                        255, 255, 255, 70,
-                                                    )
-                                                } else {
-                                                    divider_color
-                                                };
-                                                ui.painter().vline(
-                                                    r.right(),
-                                                    r.y_range(),
-                                                    Stroke::new(1.0_f32, stroke_color),
                                                 );
                                             });
                                             row.col(|ui| {
@@ -1714,7 +1729,8 @@ impl PeercraftApp {
                                             });
                                             row.col(|ui| {
                                                 ui.horizontal_centered(|ui| {
-                                                    ui.add_space(4.0);
+                                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                                    ui.add_space(2.0);
                                                     paint_status_bar(
                                                         ui,
                                                         t.progress,
@@ -2680,6 +2696,7 @@ impl PeercraftApp {
             &mut self.download_dir_input,
         );
         if prefs_outcome.theme_changed {
+            self.settings.dark_mode = self.dark_mode;
             self.apply_theme(ctx);
         }
         if prefs_outcome.reset_transfer_history {
@@ -2691,6 +2708,9 @@ impl PeercraftApp {
         if prefs_outcome.saved {
             self.settings.transfer_history_days =
                 clamp_transfer_history_days(self.settings.transfer_history_days);
+            self.settings.ui_font_size = clamp_ui_font_size(self.settings.ui_font_size);
+            self.settings.dark_mode = self.dark_mode;
+            self.apply_theme(ctx);
             self.ui.default_download_dir = PathBuf::from(self.download_dir_input.trim());
             self.bridge
                 .send_command(EngineCommand::UpdateSettings(Box::new(
@@ -3276,13 +3296,15 @@ fn paint_status_bar(
     is_selected: bool,
     dark: bool,
 ) {
-    let pill_w = (ui.available_width() - 6.0).max(94.0);
-    let desired = Vec2::new(pill_w, 17.0);
+    let small_sz = theme::small_font_size(ui);
+    let pill_w = (ui.available_width() - 2.0).max(108.0).floor();
+    let pill_h = ((small_sz.round() as i32 + 7) & !1).max(18) as f32;
+    let desired = Vec2::new(pill_w, pill_h);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
     let rounding = CornerRadius::same(2);
     let clamped = progress.clamp(0.0, 1.0);
-    let font = FontId::proportional(11.0);
+    let font = FontId::proportional(small_sz);
     let text = format_status_bar_text(status, clamped);
 
     let is_finished =
@@ -3290,31 +3312,13 @@ fn paint_status_bar(
 
     if status == TorrentStatus::Seeding {
         painter.rect_filled(rect, rounding, theme::STATUS_SEEDING_FILL);
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            text,
-            font,
-            Color32::WHITE,
-        );
+        theme::paint_centered_galley(painter, rect, &text, font, Color32::WHITE);
     } else if is_finished {
         painter.rect_filled(rect, rounding, theme::STATUS_FINISHED_FILL);
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            text,
-            font,
-            Color32::WHITE,
-        );
+        theme::paint_centered_galley(painter, rect, &text, font, Color32::WHITE);
     } else if status == TorrentStatus::Error {
         painter.rect_filled(rect, rounding, theme::STATUS_ERROR_FILL);
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            text,
-            font,
-            Color32::WHITE,
-        );
+        theme::paint_centered_galley(painter, rect, &text, font, Color32::WHITE);
     } else {
         let (track_bg, fill_color, unfilled_text_color) = match status {
             TorrentStatus::Downloading => {
@@ -3355,13 +3359,7 @@ fn paint_status_bar(
             painter.rect_filled(fill_rect, rounding, fill_color);
         }
         if dark {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                font,
-                Color32::WHITE,
-            );
+            theme::paint_centered_galley(painter, rect, &text, font, Color32::WHITE);
         } else {
             theme::paint_split_centered_text(
                 painter,
@@ -3669,6 +3667,8 @@ fn render_trackers_tab(
             // the outer detail pane ScrollArea provides the single global right-edge scrollbar.
             theme::configure_table_visuals(ui, dark);
             let table_clip_right = ui.clip_rect().right();
+            let tracker_header_h = theme::table_header_height_for_ui(ui);
+            let tracker_row_h = theme::table_row_height_for_ui(ui);
             let tracker_headers = [
                 (TrackerSortColumn::Name, "Name", false),
                 (TrackerSortColumn::Status, "Status", false),
@@ -3689,7 +3689,7 @@ fn render_trackers_tab(
                 .column(Column::initial(68.0).at_least(52.0).clip(true))
                 .column(Column::initial(68.0).at_least(52.0).clip(true))
                 .column(Column::initial(92.0).at_least(68.0).clip(true))
-                .header(22.0, |mut header| {
+                .header(tracker_header_h, |mut header| {
                     for (idx, (col, title, right_align)) in tracker_headers.iter().enumerate() {
                         let col = *col;
                         let title = *title;
@@ -3704,13 +3704,17 @@ fn render_trackers_tab(
                             ) {
                                 clicked_sort = Some(col);
                             }
+                            let cell_rect = ui.max_rect();
                             paint_header_cell_bottom_border(
                                 ui,
-                                ui.max_rect(),
+                                cell_rect,
                                 idx + 1 == tracker_headers.len(),
                                 table_clip_right,
                                 dark,
                             );
+                            if idx + 1 < tracker_headers.len() {
+                                theme::paint_header_column_divider(ui, cell_rect, true, dark);
+                            }
                         });
                     }
                 })
@@ -3718,7 +3722,7 @@ fn render_trackers_tab(
                     for tr in &trackers {
                         let is_sel = selected_tracker_url.as_deref() == Some(tr.url.as_str());
 
-                        body.row(24.0, |mut row| {
+                        body.row(tracker_row_h, |mut row| {
                             let row_idx = row.index();
                             let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
                             row.set_selected(is_sel);
@@ -3895,6 +3899,8 @@ fn render_peers_tab(
         ui.scope(|ui| {
             theme::configure_table_visuals(ui, dark);
             let table_clip_right = ui.clip_rect().right();
+            let peer_header_h = theme::table_header_height_for_ui(ui);
+            let peer_row_h = theme::table_row_height_for_ui(ui);
             let peer_headers = [
                 (PeerSortColumn::Ip, "IP", false),
                 (PeerSortColumn::Country, "Country", false),
@@ -3917,7 +3923,7 @@ fn render_peers_tab(
                 .column(Column::initial(64.0).at_least(50.0).clip(true))
                 .column(Column::initial(104.0).at_least(86.0).clip(true))
                 .column(Column::initial(92.0).at_least(80.0).clip(true))
-                .header(22.0, |mut header| {
+                .header(peer_header_h, |mut header| {
                     for (idx, (col, title, right_align)) in peer_headers.iter().enumerate() {
                         let col = *col;
                         let title = *title;
@@ -3932,20 +3938,24 @@ fn render_peers_tab(
                             ) {
                                 clicked_sort = Some(col);
                             }
+                            let cell_rect = ui.max_rect();
                             paint_header_cell_bottom_border(
                                 ui,
-                                ui.max_rect(),
+                                cell_rect,
                                 idx + 1 == peer_headers.len(),
                                 table_clip_right,
                                 dark,
                             );
+                            if idx + 1 < peer_headers.len() {
+                                theme::paint_header_column_divider(ui, cell_rect, true, dark);
+                            }
                         });
                     }
                 })
                 .body(|mut body| {
                     for p in &peers {
                         let is_sel = selected_peer_addr.as_deref() == Some(p.addr.as_str());
-                        body.row(24.0, |mut row| {
+                        body.row(peer_row_h, |mut row| {
                             let row_idx = row.index();
                             let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
                             row.set_selected(is_sel);
@@ -4260,11 +4270,14 @@ fn render_speed_tab(ui: &mut egui::Ui, history: &VecDeque<SpeedSample>, dark: bo
         ));
     }
 
-    painter.text(
-        Pos2::new(rect.min.x + 6.0, rect.min.y + 4.0),
-        egui::Align2::LEFT_TOP,
+    let peak_galley = painter.layout_no_wrap(
         format!("Peak: {}", format_speed(y_ceiling.round() as u64)),
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(theme::small_font_size(ui)),
+        palette.label_text,
+    );
+    painter.galley(
+        Pos2::new((rect.min.x + 6.0).round(), (rect.min.y + 4.0).round()),
+        peak_galley,
         palette.label_text,
     );
     ui.horizontal(|ui| {

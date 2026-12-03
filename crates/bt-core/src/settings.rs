@@ -8,6 +8,24 @@ use crate::history::{
     clamp_transfer_history_days, DEFAULT_TRANSFER_HISTORY_DAYS, MAX_TRANSFER_HISTORY_DAYS,
 };
 
+/// Default desktop UI base font size in logical pixels.
+pub const DEFAULT_UI_FONT_SIZE: u8 = 13;
+/// Minimum allowed desktop UI base font size in logical pixels.
+pub const MIN_UI_FONT_SIZE: u8 = 10;
+/// Maximum allowed desktop UI base font size in logical pixels.
+pub const MAX_UI_FONT_SIZE: u8 = 18;
+
+/// Clamps a UI font size into the supported `10..=18` px range.
+pub const fn clamp_ui_font_size(size: u8) -> u8 {
+    if size < MIN_UI_FONT_SIZE {
+        MIN_UI_FONT_SIZE
+    } else if size > MAX_UI_FONT_SIZE {
+        MAX_UI_FONT_SIZE
+    } else {
+        size
+    }
+}
+
 /// Proxy protocol type for `Preferences -> Connection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyType {
@@ -149,6 +167,11 @@ pub struct EngineSettings {
     pub allow_incoming_legacy: bool,
 
     // UI & Labels
+    pub dark_mode: bool,
+    /// Optional custom UI font family name (`None` = `"System Default"`).
+    pub ui_font_family: Option<String>,
+    /// UI base font size in logical pixels (default `12`, clamped `10..=18`).
+    pub ui_font_size: u8,
     pub close_to_tray: bool,
     pub desktop_notifications: bool,
     pub labels: Vec<String>,
@@ -193,6 +216,9 @@ impl Default for EngineSettings {
             encryption_mode: EncryptionMode::Enabled,
             allow_incoming_legacy: true,
 
+            dark_mode: false,
+            ui_font_family: None,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
             close_to_tray: true,
             desktop_notifications: true,
             labels: vec!["Books".to_owned(), "Linux".to_owned(), "Media".to_owned()],
@@ -285,6 +311,18 @@ impl EngineSettings {
         );
         insert_str(&mut d, "encryption_mode", self.encryption_mode.as_str());
         insert_bool(&mut d, "allow_incoming_legacy", self.allow_incoming_legacy);
+        insert_bool(&mut d, "dark_mode", self.dark_mode);
+        if let Some(ref family) = self.ui_font_family {
+            let trimmed = family.trim();
+            if !trimmed.is_empty() {
+                insert_str(&mut d, "ui_font_family", trimmed);
+            }
+        }
+        insert_i64(
+            &mut d,
+            "ui_font_size",
+            i64::from(clamp_ui_font_size(self.ui_font_size)),
+        );
         insert_bool(&mut d, "close_to_tray", self.close_to_tray);
         insert_bool(&mut d, "desktop_notifications", self.desktop_notifications);
 
@@ -411,6 +449,19 @@ impl EngineSettings {
         }
         if let Some(v) = get_bool(d, "allow_incoming_legacy") {
             s.allow_incoming_legacy = v;
+        }
+        if let Some(v) = get_bool(d, "dark_mode") {
+            s.dark_mode = v;
+        }
+        if let Some(v) = get_str(d, "ui_font_family") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.ui_font_family = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(v) = get_i64(d, "ui_font_size") {
+            s.ui_font_size =
+                v.clamp(i64::from(MIN_UI_FONT_SIZE), i64::from(MAX_UI_FONT_SIZE)) as u8;
         }
         if let Some(v) = get_bool(d, "close_to_tray") {
             s.close_to_tray = v;
@@ -620,6 +671,49 @@ mod tests {
         let rt = EngineSettings::decode(&custom.encode());
         assert!(!rt.close_to_tray);
         assert!(!rt.desktop_notifications);
+    }
+
+    #[test]
+    fn ui_appearance_settings_roundtrip_clamp_and_legacy_defaults() {
+        // Legacy bencode dictionary missing font/theme fields loads cleanly with defaults.
+        let mut legacy = BTreeMap::new();
+        insert_i64(&mut legacy, "listen_port", 6881);
+        let decoded = EngineSettings::decode(&BencodeValue::Dict(legacy).encode());
+        assert!(!decoded.dark_mode);
+        assert_eq!(decoded.ui_font_family, None);
+        assert_eq!(decoded.ui_font_size, DEFAULT_UI_FONT_SIZE);
+
+        // Custom font family, dark mode, and size round-trip cleanly.
+        let custom = EngineSettings {
+            dark_mode: true,
+            ui_font_family: Some("Noto Sans".to_owned()),
+            ui_font_size: 15,
+            ..EngineSettings::default()
+        };
+        let rt = EngineSettings::decode(&custom.encode());
+        assert!(rt.dark_mode);
+        assert_eq!(rt.ui_font_family.as_deref(), Some("Noto Sans"));
+        assert_eq!(rt.ui_font_size, 15);
+
+        // Out-of-range font sizes clamp into 10..=18.
+        assert_eq!(clamp_ui_font_size(0), MIN_UI_FONT_SIZE);
+        assert_eq!(clamp_ui_font_size(9), MIN_UI_FONT_SIZE);
+        assert_eq!(clamp_ui_font_size(12), 12);
+        assert_eq!(clamp_ui_font_size(24), MAX_UI_FONT_SIZE);
+
+        let mut too_small = BTreeMap::new();
+        insert_i64(&mut too_small, "ui_font_size", 4);
+        assert_eq!(
+            EngineSettings::decode(&BencodeValue::Dict(too_small).encode()).ui_font_size,
+            MIN_UI_FONT_SIZE
+        );
+
+        let mut too_large = BTreeMap::new();
+        insert_i64(&mut too_large, "ui_font_size", 40);
+        assert_eq!(
+            EngineSettings::decode(&BencodeValue::Dict(too_large).encode()).ui_font_size,
+            MAX_UI_FONT_SIZE
+        );
     }
 
     #[test]

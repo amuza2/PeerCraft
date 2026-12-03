@@ -8,10 +8,10 @@ use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
-    clamp_transfer_history_days, CreateTorrentOptions, EncryptionMode, EngineCommand,
-    EngineSettings, EngineSnapshot, FilePriority, InfoHash, ProxyType, TorrentProperties,
-    TorrentSnapshot, TransportMode, PIECE_SIZE_CHOICES, TRANSFER_HISTORY_ALL_TIME,
-    TRANSFER_HISTORY_PERIOD_CHOICES,
+    clamp_transfer_history_days, clamp_ui_font_size, CreateTorrentOptions, EncryptionMode,
+    EngineCommand, EngineSettings, EngineSnapshot, FilePriority, InfoHash, ProxyType,
+    TorrentProperties, TorrentSnapshot, TransportMode, DEFAULT_UI_FONT_SIZE, PIECE_SIZE_CHOICES,
+    TRANSFER_HISTORY_ALL_TIME, TRANSFER_HISTORY_PERIOD_CHOICES,
 };
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, RichText, Sense, Vec2,
@@ -93,7 +93,7 @@ pub fn render_preferences_modal(
 
         // Pinned 1px-bordered footer bar with OK / Cancel / Apply
         egui::TopBottomPanel::bottom("prefs_footer")
-            .exact_height(40.0)
+            .exact_height((theme::table_row_height(settings.ui_font_size) + 16.0).max(40.0))
             .frame(theme::modal_footer_frame(dark))
             .show(vp_ctx, |ui| {
                 theme::paint_top_hairline(ui, dark);
@@ -152,8 +152,9 @@ pub fn render_preferences_modal(
                         ] {
                             let selected = *active_tab == tab;
                             let width = ui.available_width().max(100.0);
+                            let cat_row_h = theme::table_header_height_for_ui(ui);
                             let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(width, cat_row_h), Sense::click());
                             if selected {
                                 ui.painter()
                                     .rect_filled(rect, CornerRadius::same(2), ACCENT_BLUE);
@@ -255,6 +256,78 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
             &mut settings.desktop_notifications,
             "Show desktop notification when a torrent finishes",
         );
+    });
+
+    ui.add_space(8.0);
+
+    theme::modal_group_frame(dark).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::modal_section_title(ui, "Appearance", dark);
+        let discovered = theme::discover_system_fonts();
+        let selected_font_label = settings
+            .ui_font_family
+            .clone()
+            .unwrap_or_else(|| theme::SYSTEM_DEFAULT_FONT_LABEL.to_owned());
+
+        egui::Grid::new("prefs_appearance_grid")
+            .num_columns(2)
+            .min_col_width(140.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("UI Font:");
+                egui::ComboBox::from_id_salt("prefs_ui_font_combo")
+                    .width(240.0)
+                    .height(260.0)
+                    .selected_text(&selected_font_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                settings.ui_font_family.is_none(),
+                                theme::SYSTEM_DEFAULT_FONT_LABEL,
+                            )
+                            .clicked()
+                        {
+                            settings.ui_font_family = None;
+                        }
+                        for (family, _) in discovered {
+                            let is_selected =
+                                settings.ui_font_family.as_deref() == Some(family.as_str());
+                            if ui.selectable_label(is_selected, family).clicked() {
+                                settings.ui_font_family = Some(family.clone());
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Font Size:");
+                let current_size = clamp_ui_font_size(settings.ui_font_size);
+                settings.ui_font_size = current_size;
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("prefs_ui_font_size_combo")
+                        .width(96.0)
+                        .selected_text(format!("{current_size} px"))
+                        .show_ui(ui, |ui| {
+                            for &sz in theme::UI_FONT_SIZE_CHOICES {
+                                ui.selectable_value(
+                                    &mut settings.ui_font_size,
+                                    sz,
+                                    format!("{sz} px"),
+                                );
+                            }
+                        });
+                    ui.add_space(6.0);
+                    let is_default = settings.ui_font_family.is_none()
+                        && settings.ui_font_size == DEFAULT_UI_FONT_SIZE;
+                    if ui
+                        .add_enabled(!is_default, theme::secondary_button("Reset Font"))
+                        .clicked()
+                    {
+                        settings.ui_font_family = None;
+                        settings.ui_font_size = DEFAULT_UI_FONT_SIZE;
+                    }
+                });
+                ui.end_row();
+            });
     });
 }
 
@@ -1466,6 +1539,8 @@ pub fn render_files_tree_tab(
         ui.scope(|ui| {
             theme::configure_table_visuals(ui, dark);
             let table_clip_right = ui.clip_rect().right();
+            let file_header_h = theme::table_header_height_for_ui(ui);
+            let file_row_h = theme::table_row_height_for_ui(ui);
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
@@ -1477,7 +1552,7 @@ pub fn render_files_tree_tab(
                 .column(Column::initial(84.0).at_least(64.0).clip(true))
                 .column(Column::initial(104.0).at_least(78.0).clip(true))
                 .column(Column::initial(96.0).at_least(80.0).clip(true))
-                .header(22.0, |mut header| {
+                .header(file_header_h, |mut header| {
                     for (idx, (col, title, right_align)) in file_headers.iter().enumerate() {
                         let col = *col;
                         let title = *title;
@@ -1532,11 +1607,15 @@ pub fn render_files_tree_tab(
                                 })
                                 .inner
                             };
-                            let mut rect = ui.max_rect();
+                            let cell_rect = ui.max_rect();
+                            let mut rect = cell_rect;
                             if idx + 1 == file_headers.len() {
                                 rect.max.x = rect.max.x.max(table_clip_right);
                             }
                             theme::paint_header_bottom_border(ui, rect, dark);
+                            if idx + 1 < file_headers.len() {
+                                theme::paint_header_column_divider(ui, cell_rect, true, dark);
+                            }
                             if clicked {
                                 clicked_sort = Some(col);
                             }
@@ -1567,7 +1646,7 @@ pub fn render_files_tree_tab(
                                             .is_wanted()
                                     });
                                 let mut folder_checked = all_checked;
-                                body.row(24.0, |mut row| {
+                                body.row(file_row_h, |mut row| {
                                     row.set_selected(is_sel);
                                     row.col(|ui| {
                                         ui.add_space(theme::CELL_PAD_X + (*depth as f32) * 16.0);
@@ -1653,7 +1732,7 @@ pub fn render_files_tree_tab(
                                 let is_skipped = prio == FilePriority::Skip;
                                 let mut checked = !is_skipped;
                                 let full_path = resolve_file_path(t, rel_path);
-                                body.row(24.0, |mut row| {
+                                body.row(file_row_h, |mut row| {
                                     row.set_selected(is_sel);
                                     row.col(|ui| {
                                         ui.add_space(theme::CELL_PAD_X + (*depth as f32) * 16.0);
