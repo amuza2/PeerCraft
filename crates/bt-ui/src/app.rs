@@ -2887,7 +2887,11 @@ impl PeercraftApp {
                 .fixed_size(Vec2::new(420.0, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    theme::modal_header_banner(ui, "PeerCraft", Some("v0.1.0"));
+                    theme::modal_header_banner(
+                        ui,
+                        "PeerCraft",
+                        Some(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    );
                     ui.add_space(8.0);
                     ui.label("Pure-Rust, engine-first desktop BitTorrent client.");
                     ui.add_space(6.0);
@@ -2897,7 +2901,7 @@ impl PeercraftApp {
                         .spacing([10.0, 4.0])
                         .show(ui, |ui| {
                             ui.label("Version:");
-                            ui.monospace("0.1.0");
+                            ui.monospace(env!("CARGO_PKG_VERSION"));
                             ui.end_row();
                             ui.label("Architecture:");
                             ui.monospace("bt-core / bt-net / bt-storage / bt-engine / bt-ui");
