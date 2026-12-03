@@ -10,8 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bt_core::{
     clamp_transfer_history_days, clamp_ui_font_size, CreateTorrentOptions, EncryptionMode,
     EngineCommand, EngineSettings, EngineSnapshot, FilePriority, InfoHash, ProxyType,
-    TorrentProperties, TorrentSnapshot, TransportMode, DEFAULT_UI_FONT_SIZE, PIECE_SIZE_CHOICES,
-    TRANSFER_HISTORY_ALL_TIME, TRANSFER_HISTORY_PERIOD_CHOICES,
+    StreamPlayerPreference, TorrentProperties, TorrentSnapshot, TransportMode,
+    DEFAULT_UI_FONT_SIZE, PIECE_SIZE_CHOICES, TRANSFER_HISTORY_ALL_TIME,
+    TRANSFER_HISTORY_PERIOD_CHOICES,
 };
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, RichText, Sense, Vec2,
@@ -328,6 +329,54 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
                 });
                 ui.end_row();
             });
+    });
+
+    ui.add_space(8.0);
+
+    theme::modal_group_frame(dark).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::modal_section_title(ui, "Media Player (Streaming)", dark);
+        egui::Grid::new("prefs_stream_player_grid")
+            .num_columns(2)
+            .min_col_width(140.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Player:");
+                egui::ComboBox::from_id_salt("prefs_stream_player_combo")
+                    .width(200.0)
+                    .selected_text(settings.stream_player.display_name())
+                    .show_ui(ui, |ui| {
+                        for &opt in StreamPlayerPreference::ALL {
+                            ui.selectable_value(
+                                &mut settings.stream_player,
+                                opt,
+                                opt.display_name(),
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                if settings.stream_player == StreamPlayerPreference::Custom {
+                    ui.label("Custom command:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut settings.stream_player_custom_cmd)
+                            .desired_width(260.0)
+                            .hint_text("mpv --fs {url}"),
+                    );
+                    ui.end_row();
+                }
+            });
+        ui.add_space(4.0);
+        let hint = if settings.stream_player == StreamPlayerPreference::Custom {
+            "Use {url} and {title} placeholders (or leave omitted to append the stream URL automatically)."
+        } else {
+            "Probes native media players directly (never opens stream URLs in a web browser). Using mpv enables live playback controls in the Player tab."
+        };
+        ui.label(
+            RichText::new(hint)
+                .small()
+                .weak(),
+        );
     });
 }
 
@@ -1145,11 +1194,48 @@ pub fn toggle_files_sort(
     }
 }
 
+/// Media file extensions eligible for Watch-Without-Waiting HTTP range streaming.
+const STREAMABLE_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "avi", "mov", "m4v", "mp3", "flac", "ogg", "wav", "aac",
+];
+
+/// Returns `true` when `path` has a supported streamable audio or video extension.
+pub fn is_streamable_media_path(path: &str) -> bool {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .filter(|_| path.contains('.'))
+        .map(str::to_ascii_lowercase);
+    ext.as_deref()
+        .is_some_and(|e| STREAMABLE_MEDIA_EXTENSIONS.contains(&e))
+}
+
+/// Returns the index of the largest non-empty streamable media file in `files`, if any.
+pub fn primary_media_file_index(files: &[bt_core::FileSnapshot]) -> Option<usize> {
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.size > 0 && is_streamable_media_path(&f.path))
+        .max_by_key(|(_, f)| f.size)
+        .map(|(idx, _)| idx)
+}
+
 /// Action returned by [`render_files_tree_tab`].
 pub enum FilesTabAction {
     UpdateSelection(EngineCommand),
     OpenFile(PathBuf),
     OpenContainingFolder(PathBuf),
+    StreamInPlayer {
+        info_hash: InfoHash,
+        file_index: usize,
+    },
+    CopyStreamUrl {
+        info_hash: InfoHash,
+        file_index: usize,
+    },
+    StopStream {
+        info_hash: InfoHash,
+    },
 }
 
 #[derive(Default)]
@@ -1478,6 +1564,7 @@ pub fn render_files_tree_tab(
     let mut updates: Vec<(usize, FilePriority)> = Vec::new();
     let mut open_file_path: Option<PathBuf> = None;
     let mut open_folder_path: Option<PathBuf> = None;
+    let mut stream_action: Option<FilesTabAction> = None;
 
     let mut root = FolderNode::default();
     let mut cursor = 0u64;
@@ -1502,6 +1589,33 @@ pub fn render_files_tree_tab(
                     *slot = FilePriority::Skip;
                     updates.push((idx, FilePriority::Skip));
                 }
+            }
+        }
+        if let Some(stream_idx) = t.streaming_file_index {
+            ui.separator();
+            let stream_name = t
+                .files
+                .get(stream_idx)
+                .map(|f| f.path.rsplit('/').next().unwrap_or(&f.path))
+                .unwrap_or("file");
+            let badge_color = if ui.visuals().dark_mode {
+                Color32::from_rgb(138, 240, 206)
+            } else {
+                Color32::from_rgb(12, 98, 74)
+            };
+            ui.label(
+                RichText::new(format!("Streaming: {stream_name}"))
+                    .strong()
+                    .color(badge_color),
+            );
+            if ui
+                .small_button("Stop Streaming")
+                .on_hover_text("Stop streaming priority window for this torrent")
+                .clicked()
+            {
+                stream_action = Some(FilesTabAction::StopStream {
+                    info_hash: t.info_hash,
+                });
             }
         }
     });
@@ -1732,6 +1846,9 @@ pub fn render_files_tree_tab(
                                 let is_skipped = prio == FilePriority::Skip;
                                 let mut checked = !is_skipped;
                                 let full_path = resolve_file_path(t, rel_path);
+                                let is_playable = *size > 0 && is_streamable_media_path(rel_path);
+                                let is_streaming_this = t.streaming_file_index == Some(*idx);
+                                let is_streaming_any = t.streaming_file_index.is_some();
                                 body.row(file_row_h, |mut row| {
                                     row.set_selected(is_sel);
                                     row.col(|ui| {
@@ -1747,6 +1864,44 @@ pub fn render_files_tree_tab(
                                                 *slot = next;
                                             }
                                             updates.push((*idx, next));
+                                        }
+                                        if is_playable {
+                                            if is_streaming_this {
+                                                let stop_btn = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("■ Stop").small(),
+                                                        )
+                                                        .min_size(Vec2::new(0.0, 17.0)),
+                                                    )
+                                                    .on_hover_text("Stop streaming this file");
+                                                if stop_btn.clicked() {
+                                                    selected_row = Some(row_key.clone());
+                                                    stream_action =
+                                                        Some(FilesTabAction::StopStream {
+                                                            info_hash: t.info_hash,
+                                                        });
+                                                }
+                                            } else {
+                                                let play_btn = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("▶ Stream").small(),
+                                                        )
+                                                        .min_size(Vec2::new(0.0, 17.0)),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Stream in default media player without waiting",
+                                                    );
+                                                if play_btn.clicked() {
+                                                    selected_row = Some(row_key.clone());
+                                                    stream_action =
+                                                        Some(FilesTabAction::StreamInPlayer {
+                                                            info_hash: t.info_hash,
+                                                            file_index: *idx,
+                                                        });
+                                                }
+                                            }
                                         }
                                         let is_hovered = ui
                                             .rect_contains_pointer(ui.available_rect_before_wrap());
@@ -1778,12 +1933,16 @@ pub fn render_files_tree_tab(
                                             selected_row = Some(row_key.clone());
                                             render_file_row_context_menu(
                                                 ui,
+                                                t.info_hash,
                                                 *idx,
                                                 &full_path,
+                                                is_playable,
+                                                is_streaming_any,
                                                 &mut priorities,
                                                 &mut updates,
                                                 &mut open_file_path,
                                                 &mut open_folder_path,
+                                                &mut stream_action,
                                             );
                                         });
                                     });
@@ -1896,12 +2055,16 @@ pub fn render_files_tree_tab(
                                         selected_row = Some(row_key.clone());
                                         render_file_row_context_menu(
                                             ui,
+                                            t.info_hash,
                                             *idx,
                                             &full_path,
+                                            is_playable,
+                                            is_streaming_any,
                                             &mut priorities,
                                             &mut updates,
                                             &mut open_file_path,
                                             &mut open_folder_path,
+                                            &mut stream_action,
                                         );
                                     });
                                 });
@@ -1929,7 +2092,9 @@ pub fn render_files_tree_tab(
         ui.data_mut(|d| d.insert_temp(state_id, next_open));
     }
 
-    if let Some(p) = open_file_path {
+    if let Some(act) = stream_action {
+        Some(act)
+    } else if let Some(p) = open_file_path {
         Some(FilesTabAction::OpenFile(p))
     } else if let Some(p) = open_folder_path {
         Some(FilesTabAction::OpenContainingFolder(p))
@@ -1945,15 +2110,43 @@ pub fn render_files_tree_tab(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_row_context_menu(
     ui: &mut egui::Ui,
+    info_hash: InfoHash,
     idx: usize,
     full_path: &Path,
+    is_playable: bool,
+    is_streaming_torrent: bool,
     priorities: &mut [FilePriority],
     updates: &mut Vec<(usize, FilePriority)>,
     open_file_path: &mut Option<PathBuf>,
     open_folder_path: &mut Option<PathBuf>,
+    stream_action: &mut Option<FilesTabAction>,
 ) {
+    if is_playable {
+        if ui.button("Stream in Default Player").clicked() {
+            *stream_action = Some(FilesTabAction::StreamInPlayer {
+                info_hash,
+                file_index: idx,
+            });
+            ui.close_menu();
+        }
+        if ui.button("Copy Stream URL").clicked() {
+            *stream_action = Some(FilesTabAction::CopyStreamUrl {
+                info_hash,
+                file_index: idx,
+            });
+            ui.close_menu();
+        }
+    }
+    if is_streaming_torrent && ui.button("Stop Streaming").clicked() {
+        *stream_action = Some(FilesTabAction::StopStream { info_hash });
+        ui.close_menu();
+    }
+    if is_playable || is_streaming_torrent {
+        ui.separator();
+    }
     if ui.button("Open").clicked() {
         *open_file_path = Some(full_path.to_path_buf());
         ui.close_menu();
@@ -2721,6 +2914,68 @@ mod tests {
     }
 
     #[test]
+    fn detects_streamable_media_paths_and_primary_media_file() {
+        use bt_core::FileSnapshot;
+
+        for ok in [
+            "movie.mp4",
+            "Shows/S01E01.MKV",
+            "clip.webm",
+            "old.avi",
+            "camera.mov",
+            "video.m4v",
+            "song.mp3",
+            "lossless.FLAC",
+            "audio.ogg",
+            "sound.wav",
+            "track.aac",
+        ] {
+            assert!(is_streamable_media_path(ok), "expected streamable: {ok}");
+        }
+        for bad in [
+            "README.txt",
+            "archive.zip",
+            "ubuntu.iso",
+            "subtitles.srt",
+            "noext",
+        ] {
+            assert!(
+                !is_streamable_media_path(bad),
+                "expected non-streamable: {bad}"
+            );
+        }
+
+        let files = vec![
+            FileSnapshot {
+                path: "README.txt".to_owned(),
+                size: 500_000_000,
+                selected: true,
+                priority: FilePriority::Normal,
+            },
+            FileSnapshot {
+                path: "sample.mp4".to_owned(),
+                size: 10_000_000,
+                selected: true,
+                priority: FilePriority::Normal,
+            },
+            FileSnapshot {
+                path: "Feature/Main.mkv".to_owned(),
+                size: 1_500_000_000,
+                selected: true,
+                priority: FilePriority::Normal,
+            },
+            FileSnapshot {
+                path: "empty.mp4".to_owned(),
+                size: 0,
+                selected: true,
+                priority: FilePriority::Normal,
+            },
+        ];
+        assert_eq!(primary_media_file_index(&files), Some(2));
+        assert_eq!(primary_media_file_index(&files[..1]), None);
+    }
+
+    #[test]
     fn files_sort_orders_all_columns_and_defaults_numeric_descending() {
         use bt_core::{Bitfield, FileSnapshot, TorrentPriority, TorrentStatus};
 
@@ -2777,6 +3032,8 @@ mod tests {
             queue_position: 1,
             added_at: None,
             completed_at: None,
+            streaming_file_index: None,
+            stream_url: None,
         };
 
         let files = vec![

@@ -40,6 +40,7 @@ pub enum Icon {
     TabPeers,
     TabPieces,
     TabFiles,
+    TabPlayer,
     TabSpeed,
     TabLogger,
 
@@ -429,6 +430,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             );
             painter.rect_stroke(body, 1.0, thin, StrokeKind::Inside);
             painter.rect_filled(tab, 1.0, color);
+        }
+        Icon::TabPlayer => {
+            painter.circle_stroke(c, r * 0.85, thin);
+            let tri = vec![
+                Pos2::new(c.x - r * 0.28, c.y - r * 0.42),
+                Pos2::new(c.x + r * 0.48, c.y),
+                Pos2::new(c.x - r * 0.28, c.y + r * 0.42),
+            ];
+            painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
         }
         Icon::TabSpeed => {
             let pts = vec![

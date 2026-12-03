@@ -4,7 +4,7 @@
 //! Communicates with the engine and OS file utilities exclusively through [`EngineBridge`].
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use bt_core::{
     clamp_transfer_history_days, clamp_ui_font_size, AddTorrentOptions, CreateTorrentOptions,
     EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, FileMode, InfoHash, MagnetLink,
-    Metainfo, PeerSnapshot, ProxyType, TorrentColumn, TorrentPriority, TorrentSnapshot,
-    TorrentStatus, TrackerSnapshot,
+    Metainfo, PeerSnapshot, ProxyType, StreamPlayerPreference, TorrentColumn, TorrentPriority,
+    TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
@@ -32,12 +32,13 @@ use crate::format::{
 use crate::icons::{self, Icon};
 use crate::launch::LaunchInput;
 use crate::modals::{
-    find_existing_target_paths, render_create_torrent_modal, render_existing_files_modal,
-    render_files_tree_tab, render_preferences_modal, render_properties_modal,
-    render_remove_confirm_modal, CreateTorrentAction, CreateTorrentDialog, CreateTorrentJob,
-    ExistingFilesAction, FilesSortColumn, FilesTabAction, PrefsTab, PropertiesDialog,
-    RemoveConfirmAction, RemoveConfirmDialog,
+    find_existing_target_paths, primary_media_file_index, render_create_torrent_modal,
+    render_existing_files_modal, render_files_tree_tab, render_preferences_modal,
+    render_properties_modal, render_remove_confirm_modal, CreateTorrentAction, CreateTorrentDialog,
+    CreateTorrentJob, ExistingFilesAction, FilesSortColumn, FilesTabAction, PrefsTab,
+    PropertiesDialog, RemoveConfirmAction, RemoveConfirmDialog,
 };
+use crate::player::{MpvCommand, MpvPlayerState, PlayerLaunchError};
 use crate::theme;
 use crate::tray::{send_completion_notification, TrayCommand, TrayController};
 use crate::PeercraftUi;
@@ -58,6 +59,17 @@ pub trait EngineBridge {
     fn preview_magnet(&self, uri: &str) -> MagnetPreviewRx;
     fn open_in_folder(&self, path: &Path) -> Result<(), String>;
     fn open_file(&self, path: &Path) -> Result<(), String>;
+    fn launch_stream_player(
+        &mut self,
+        info_hash: InfoHash,
+        url: &str,
+        filename: &str,
+        pref: StreamPlayerPreference,
+        custom_cmd: &str,
+    ) -> Result<String, PlayerLaunchError>;
+    fn player_ipc_state(&mut self) -> Option<MpvPlayerState>;
+    fn send_player_command(&mut self, cmd: MpvCommand);
+    fn stop_player_session(&mut self);
     fn torrent_magnet_uri(&self, info_hash: InfoHash) -> Option<String>;
     fn export_torrent_bytes(&self, info_hash: InfoHash) -> Option<Vec<u8>>;
     fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
@@ -89,6 +101,7 @@ enum DetailTab {
     Peers,
     Pieces,
     Files,
+    Player,
     Speed,
     Logger,
 }
@@ -193,6 +206,56 @@ struct LabelModal {
     input: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamLaunchMode {
+    OpenPlayer,
+    CopyUrl,
+}
+
+struct PendingStreamRequest {
+    info_hash: InfoHash,
+    file_index: usize,
+    mode: StreamLaunchMode,
+    rx: mpsc::Receiver<Result<String, String>>,
+    started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct StreamPlayerNotice {
+    filename: String,
+    url: String,
+    message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingStreamResolution {
+    Ready {
+        info_hash: InfoHash,
+        file_index: usize,
+        mode: StreamLaunchMode,
+    },
+    NoMediaFound {
+        info_hash: InfoHash,
+        name: String,
+    },
+    TorrentRemoved {
+        info_hash: InfoHash,
+    },
+}
+
+enum PlayerTabAction {
+    StartPrimary(Box<TorrentSnapshot>),
+    LaunchPlayer {
+        info_hash: InfoHash,
+        url: String,
+        filename: String,
+    },
+    FocusPlayer,
+    CopyStreamUrl(String),
+    StopStream(InfoHash),
+    Mpv(MpvCommand),
+}
+
 /// Top-level `eframe::App` implementing the BitTorrent Classic desktop UI.
 pub struct PeercraftApp {
     ui: PeercraftUi,
@@ -254,6 +317,13 @@ pub struct PeercraftApp {
     // External CLI %U & single-instance IPC inputs
     pending_launch_inputs: VecDeque<LaunchInput>,
     ipc_rx: Option<mpsc::Receiver<LaunchInput>>,
+
+    // In-flight local HTTP stream setup requests, pending magnet auto-streams & mpv IPC state
+    pending_stream_requests: Vec<PendingStreamRequest>,
+    pending_stream_torrents: HashMap<InfoHash, StreamLaunchMode>,
+    stream_player_notice: Option<StreamPlayerNotice>,
+    player_state: Option<MpvPlayerState>,
+    player_seek_drag: Option<(InfoHash, f64)>,
 
     // System tray & desktop notifications
     tray: Option<TrayController>,
@@ -340,6 +410,11 @@ impl PeercraftApp {
             filter_logs_selected: false,
             pending_launch_inputs: VecDeque::new(),
             ipc_rx: None,
+            pending_stream_requests: Vec::new(),
+            pending_stream_torrents: HashMap::new(),
+            stream_player_notice: None,
+            player_state: None,
+            player_seek_drag: None,
             tray: None,
             tray_rx: None,
             tray_repaint_ctx,
@@ -349,6 +424,216 @@ impl PeercraftApp {
             hidden_since: None,
             quitting: false,
             external_shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn stream_filename_for(&self, info_hash: InfoHash, file_index: usize) -> String {
+        self.ui
+            .snapshot
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == info_hash)
+            .map(|t| torrent_file_display_name(t, file_index))
+            .unwrap_or_else(|| info_hash.to_hex())
+    }
+
+    fn launch_player_for_stream(&mut self, info_hash: InfoHash, url: &str, filename: &str) {
+        let pref = self.settings.stream_player;
+        let custom_cmd = self.settings.stream_player_custom_cmd.clone();
+        match self
+            .bridge
+            .launch_stream_player(info_hash, url, filename, pref, &custom_cmd)
+        {
+            Ok(player_name) => {
+                self.stream_player_notice = None;
+                self.player_seek_drag = None;
+                self.detail_tab = DetailTab::Player;
+                self.show_details = true;
+                self.push_log(
+                    Some(info_hash),
+                    format!("[stream] launched {player_name} for '{filename}' ({url})"),
+                );
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.push_log(Some(info_hash), format!("[stream] {message}"));
+                self.stream_player_notice = Some(StreamPlayerNotice {
+                    filename: filename.to_owned(),
+                    url: url.to_owned(),
+                    message,
+                });
+            }
+        }
+    }
+
+    fn trigger_stream_primary_for(
+        &mut self,
+        t: &TorrentSnapshot,
+        mode: StreamLaunchMode,
+        ctx: &egui::Context,
+    ) {
+        if t.status == TorrentStatus::FetchingMetadata || t.files.is_empty() {
+            self.pending_stream_torrents.insert(t.info_hash, mode);
+            if mode == StreamLaunchMode::OpenPlayer {
+                self.detail_tab = DetailTab::Player;
+                self.show_details = true;
+            }
+            self.push_log(
+                Some(t.info_hash),
+                format!(
+                    "[stream] queued auto-stream for '{}' until magnet metadata arrives",
+                    t.name
+                ),
+            );
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(file_index) = primary_media_file_index(&t.files) {
+            if mode == StreamLaunchMode::OpenPlayer {
+                self.detail_tab = DetailTab::Player;
+                self.show_details = true;
+            }
+            self.request_start_stream(t.info_hash, file_index, mode, ctx);
+        }
+    }
+
+    fn stop_player_if_for(&mut self, info_hash: InfoHash) {
+        if self
+            .player_state
+            .as_ref()
+            .is_some_and(|p| p.info_hash == info_hash)
+        {
+            self.bridge.stop_player_session();
+            self.player_state = None;
+            self.player_seek_drag = None;
+        }
+    }
+
+    fn stop_stream_for(&mut self, info_hash: InfoHash) {
+        self.pending_stream_torrents.remove(&info_hash);
+        self.bridge
+            .send_command(EngineCommand::StopStream { info_hash });
+        self.stop_player_if_for(info_hash);
+    }
+
+    fn process_pending_magnet_streams(&mut self, ctx: &egui::Context) {
+        if self.pending_stream_torrents.is_empty() {
+            return;
+        }
+        let resolved = resolve_pending_magnet_streams(
+            &mut self.pending_stream_torrents,
+            &self.ui.snapshot.torrents,
+        );
+        for item in resolved {
+            match item {
+                PendingStreamResolution::Ready {
+                    info_hash,
+                    file_index,
+                    mode,
+                } => {
+                    let filename = self.stream_filename_for(info_hash, file_index);
+                    self.push_log(
+                        Some(info_hash),
+                        format!("[stream] metadata arrived; starting stream for '{filename}'"),
+                    );
+                    if mode == StreamLaunchMode::OpenPlayer {
+                        self.detail_tab = DetailTab::Player;
+                        self.show_details = true;
+                    }
+                    self.request_start_stream(info_hash, file_index, mode, ctx);
+                }
+                PendingStreamResolution::NoMediaFound { info_hash, name } => {
+                    self.push_log(
+                        Some(info_hash),
+                        format!(
+                            "[stream] metadata arrived for '{name}', but no streamable media file was found"
+                        ),
+                    );
+                }
+                PendingStreamResolution::TorrentRemoved { .. } => {}
+            }
+        }
+    }
+
+    fn request_start_stream(
+        &mut self,
+        info_hash: InfoHash,
+        file_index: usize,
+        mode: StreamLaunchMode,
+        ctx: &egui::Context,
+    ) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.bridge.send_command(EngineCommand::StartStream {
+            info_hash,
+            file_index,
+            reply: reply_tx,
+        });
+        self.pending_stream_requests.push(PendingStreamRequest {
+            info_hash,
+            file_index,
+            mode,
+            rx: reply_rx,
+            started_at: Instant::now(),
+        });
+        ctx.request_repaint();
+    }
+
+    fn drain_stream_requests(&mut self, ctx: &egui::Context) {
+        if self.pending_stream_requests.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(self.pending_stream_requests.len());
+        let mut completed: Vec<(InfoHash, usize, StreamLaunchMode, Result<String, String>)> =
+            Vec::new();
+        for req in self.pending_stream_requests.drain(..) {
+            match req.rx.try_recv() {
+                Ok(res) => completed.push((req.info_hash, req.file_index, req.mode, res)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    completed.push((
+                        req.info_hash,
+                        req.file_index,
+                        req.mode,
+                        Err("engine dropped stream request".to_owned()),
+                    ));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if req.started_at.elapsed() >= Duration::from_secs(6) {
+                        completed.push((
+                            req.info_hash,
+                            req.file_index,
+                            req.mode,
+                            Err("timed out waiting for local stream server".to_owned()),
+                        ));
+                    } else {
+                        remaining.push(req);
+                    }
+                }
+            }
+        }
+        self.pending_stream_requests = remaining;
+
+        for (info_hash, file_index, mode, res) in completed {
+            match res {
+                Ok(url) => match mode {
+                    StreamLaunchMode::OpenPlayer => {
+                        let filename = self.stream_filename_for(info_hash, file_index);
+                        self.launch_player_for_stream(info_hash, &url, &filename);
+                    }
+                    StreamLaunchMode::CopyUrl => {
+                        ctx.copy_text(url.clone());
+                        self.push_log(
+                            Some(info_hash),
+                            format!("[stream] copied stream URL to clipboard: {url}"),
+                        );
+                    }
+                },
+                Err(err) => {
+                    self.push_log(
+                        Some(info_hash),
+                        format!("[stream] failed to start stream: {err}"),
+                    );
+                }
+            }
         }
     }
 
@@ -773,6 +1058,18 @@ impl PeercraftApp {
 
     fn flush_commands(&mut self) {
         for cmd in self.ui.drain_commands() {
+            match &cmd {
+                EngineCommand::Pause(h) => {
+                    self.stop_player_if_for(*h);
+                }
+                EngineCommand::Stop(h)
+                | EngineCommand::Remove { info_hash: h, .. }
+                | EngineCommand::StopStream { info_hash: h } => {
+                    self.pending_stream_torrents.remove(h);
+                    self.stop_player_if_for(*h);
+                }
+                _ => {}
+            }
             self.bridge.send_command(cmd);
         }
     }
@@ -967,6 +1264,62 @@ impl PeercraftApp {
                         if ui.button("Create Torrent...").clicked() {
                             if self.create_torrent_dialog.is_none() {
                                 self.create_torrent_dialog = Some(CreateTorrentDialog::default());
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        let selected_snap = self
+                            .selected_hash
+                            .and_then(|h| {
+                                self.ui.snapshot.torrents.iter().find(|t| t.info_hash == h)
+                            })
+                            .cloned();
+                        let is_pending_magnet = selected_snap.as_ref().is_some_and(|t| {
+                            t.status == TorrentStatus::FetchingMetadata || t.files.is_empty()
+                        });
+                        let can_stream = selected_snap.as_ref().is_some_and(|t| {
+                            t.status == TorrentStatus::FetchingMetadata
+                                || t.files.is_empty()
+                                || primary_media_file_index(&t.files).is_some()
+                        });
+                        let is_streaming = selected_snap
+                            .as_ref()
+                            .is_some_and(|t| t.streaming_file_index.is_some());
+                        let is_queued = selected_snap.as_ref().is_some_and(|t| {
+                            self.pending_stream_torrents.contains_key(&t.info_hash)
+                        });
+                        let stream_label = if is_pending_magnet {
+                            "Stream Primary File... (Queue)"
+                        } else {
+                            "Stream Primary File..."
+                        };
+                        if ui
+                            .add_enabled(can_stream, egui::Button::new(stream_label))
+                            .on_hover_text(
+                                "Stream the primary media file in an external player (or queue until magnet metadata arrives)",
+                            )
+                            .clicked()
+                        {
+                            if let Some(ref snap) = selected_snap {
+                                self.trigger_stream_primary_for(
+                                    snap,
+                                    StreamLaunchMode::OpenPlayer,
+                                    ctx,
+                                );
+                            }
+                            ui.close_menu();
+                        }
+                        if (is_streaming || is_queued)
+                            && ui
+                                .button(if is_streaming {
+                                    "Stop Streaming"
+                                } else {
+                                    "Cancel Queued Stream"
+                                })
+                                .clicked()
+                        {
+                            if let Some(ref snap) = selected_snap {
+                                self.stop_stream_for(snap.info_hash);
                             }
                             ui.close_menu();
                         }
@@ -1387,6 +1740,9 @@ impl PeercraftApp {
         let mut edit_trackers_for: Option<TorrentSnapshot> = None;
         let mut open_file_req: Option<PathBuf> = None;
         let mut open_folder_req: Option<PathBuf> = None;
+        let mut stream_file_req: Option<(InfoHash, usize, StreamLaunchMode)> = None;
+        let mut stop_stream_req: Option<InfoHash> = None;
+        let mut player_action: Option<PlayerTabAction> = None;
 
         let dark = self.dark_mode;
         egui::TopBottomPanel::bottom("detail_pane")
@@ -1417,6 +1773,7 @@ impl PeercraftApp {
                                 (DetailTab::Peers, Icon::TabPeers, "Peers"),
                                 (DetailTab::Pieces, Icon::TabPieces, "Pieces"),
                                 (DetailTab::Files, Icon::TabFiles, "Files"),
+                                (DetailTab::Player, Icon::TabPlayer, "Player"),
                                 (DetailTab::Speed, Icon::TabSpeed, "Speed"),
                                 (DetailTab::Logger, Icon::TabLogger, "Logger"),
                             ];
@@ -1442,9 +1799,11 @@ impl PeercraftApp {
 
                 let body_margin = match self.detail_tab {
                     DetailTab::Trackers | DetailTab::Peers | DetailTab::Files => Margin::ZERO,
-                    DetailTab::Info | DetailTab::Pieces | DetailTab::Speed | DetailTab::Logger => {
-                        Margin::same(8)
-                    }
+                    DetailTab::Info
+                    | DetailTab::Pieces
+                    | DetailTab::Player
+                    | DetailTab::Speed
+                    | DetailTab::Logger => Margin::same(8),
                 };
                 Frame::NONE
                     .fill(theme::surface_bg(dark))
@@ -1494,8 +1853,42 @@ impl PeercraftApp {
                                             FilesTabAction::OpenContainingFolder(p) => {
                                                 open_folder_req = Some(p);
                                             }
+                                            FilesTabAction::StreamInPlayer {
+                                                info_hash,
+                                                file_index,
+                                            } => {
+                                                stream_file_req = Some((
+                                                    info_hash,
+                                                    file_index,
+                                                    StreamLaunchMode::OpenPlayer,
+                                                ));
+                                            }
+                                            FilesTabAction::CopyStreamUrl {
+                                                info_hash,
+                                                file_index,
+                                            } => {
+                                                stream_file_req = Some((
+                                                    info_hash,
+                                                    file_index,
+                                                    StreamLaunchMode::CopyUrl,
+                                                ));
+                                            }
+                                            FilesTabAction::StopStream { info_hash } => {
+                                                stop_stream_req = Some(info_hash);
+                                            }
                                         }
                                     }
+                                }
+                                DetailTab::Player => {
+                                    player_action = render_player_tab(
+                                        ui,
+                                        selected.as_ref(),
+                                        &self.ui.snapshot.torrents,
+                                        &self.pending_stream_torrents,
+                                        self.player_state.as_ref(),
+                                        &mut self.player_seek_drag,
+                                        dark,
+                                    );
                                 }
                                 DetailTab::Speed => render_speed_tab(ui, &self.speed_history, dark),
                                 DetailTab::Logger => render_logger_tab(
@@ -1516,6 +1909,47 @@ impl PeercraftApp {
         }
         if let Some(snap) = edit_trackers_for {
             self.properties_dialog = Some(PropertiesDialog::from_snapshot(&snap, true));
+        }
+        if let Some((info_hash, file_index, mode)) = stream_file_req {
+            if mode == StreamLaunchMode::OpenPlayer {
+                self.detail_tab = DetailTab::Player;
+                self.show_details = true;
+            }
+            self.request_start_stream(info_hash, file_index, mode, ctx);
+        }
+        if let Some(info_hash) = stop_stream_req {
+            self.stop_stream_for(info_hash);
+        }
+        if let Some(action) = player_action {
+            match action {
+                PlayerTabAction::StartPrimary(snap) => {
+                    self.trigger_stream_primary_for(&snap, StreamLaunchMode::OpenPlayer, ctx);
+                }
+                PlayerTabAction::LaunchPlayer {
+                    info_hash,
+                    url,
+                    filename,
+                } => {
+                    self.launch_player_for_stream(info_hash, &url, &filename);
+                }
+                PlayerTabAction::FocusPlayer => {
+                    self.bridge.send_player_command(MpvCommand::FocusWindow);
+                }
+                PlayerTabAction::CopyStreamUrl(url) => {
+                    ctx.copy_text(url.clone());
+                    self.push_log(
+                        self.selected_hash,
+                        format!("[stream] copied stream URL to clipboard: {url}"),
+                    );
+                }
+                PlayerTabAction::StopStream(info_hash) => {
+                    self.stop_stream_for(info_hash);
+                }
+                PlayerTabAction::Mpv(cmd) => {
+                    self.bridge.send_player_command(cmd);
+                    ctx.request_repaint();
+                }
+            }
         }
         if let Some(path) = open_file_req {
             if let Err(err) = self.bridge.open_file(&path) {
@@ -1549,6 +1983,9 @@ impl PeercraftApp {
             let mut copy_hash: Option<String> = None;
             let mut copy_magnet_for: Option<InfoHash> = None;
             let mut save_torrent_for: Option<(InfoHash, String)> = None;
+            let mut stream_req: Option<(InfoHash, usize, StreamLaunchMode)> = None;
+            let mut queue_stream_req: Option<(TorrentSnapshot, StreamLaunchMode)> = None;
+            let mut stop_stream_req: Option<InfoHash> = None;
             let mut new_selection = self.selected_hash;
             let mut row_clicked = false;
             let panel_rect = ui.max_rect();
@@ -1744,11 +2181,36 @@ impl PeercraftApp {
                                                             );
                                                         }
                                                         TorrentColumn::Name => {
-                                                            theme::table_cell_left(
-                                                                ui,
-                                                                &t.name,
-                                                                is_selected,
-                                                            );
+                                                            let is_queued = self
+                                                                .pending_stream_torrents
+                                                                .contains_key(&t.info_hash);
+                                                            let badge = if t
+                                                                .streaming_file_index
+                                                                .is_some()
+                                                            {
+                                                                Some("Streaming")
+                                                            } else if is_queued {
+                                                                Some("Stream Queued")
+                                                            } else {
+                                                                None
+                                                            };
+                                                            let name_resp =
+                                                                theme::table_cell_left_with_badge(
+                                                                    ui,
+                                                                    &t.name,
+                                                                    badge,
+                                                                    is_selected,
+                                                                    dark,
+                                                                );
+                                                            if let Some(ref url) = t.stream_url {
+                                                                name_resp.on_hover_text(format!(
+                                                                    "Streaming: {url}"
+                                                                ));
+                                                            } else if is_queued {
+                                                                name_resp.on_hover_text(
+                                                                    "Auto-stream queued: will start once magnet metadata resolves",
+                                                                );
+                                                            }
                                                         }
                                                         TorrentColumn::Size => {
                                                             theme::table_cell_right(
@@ -1953,6 +2415,83 @@ impl PeercraftApp {
                                                     ui.close_menu();
                                                 }
                                                 ui.separator();
+                                                let has_metadata = t.status
+                                                    != TorrentStatus::FetchingMetadata
+                                                    && t.num_pieces > 0;
+                                                let primary_media = if has_metadata {
+                                                    primary_media_file_index(&t.files)
+                                                } else {
+                                                    None
+                                                };
+                                                let is_queued = self
+                                                    .pending_stream_torrents
+                                                    .contains_key(&t.info_hash);
+                                                if let Some(media_idx) = primary_media {
+                                                    if ui
+                                                        .button("Stream Primary File")
+                                                        .on_hover_text(
+                                                            "Stream largest media file in configured media player",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        stream_req = Some((
+                                                            t.info_hash,
+                                                            media_idx,
+                                                            StreamLaunchMode::OpenPlayer,
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("Copy Stream URL").clicked() {
+                                                        stream_req = Some((
+                                                            t.info_hash,
+                                                            media_idx,
+                                                            StreamLaunchMode::CopyUrl,
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                } else if !has_metadata {
+                                                    if ui
+                                                        .button("Stream Primary File (Queue)")
+                                                        .on_hover_text(
+                                                            "Auto-stream primary media file as soon as magnet metadata arrives",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        queue_stream_req = Some((
+                                                            t.clone(),
+                                                            StreamLaunchMode::OpenPlayer,
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("Copy Stream URL (Queue)").clicked()
+                                                    {
+                                                        queue_stream_req = Some((
+                                                            t.clone(),
+                                                            StreamLaunchMode::CopyUrl,
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                let stop_label = if t.streaming_file_index.is_some() {
+                                                    Some("Stop Streaming")
+                                                } else if is_queued {
+                                                    Some("Cancel Queued Stream")
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(label) = stop_label {
+                                                    if ui.button(label).clicked() {
+                                                        stop_stream_req = Some(t.info_hash);
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                if primary_media.is_some()
+                                                    || !has_metadata
+                                                    || t.streaming_file_index.is_some()
+                                                    || is_queued
+                                                {
+                                                    ui.separator();
+                                                }
                                                 if ui.button("Update Tracker").clicked() {
                                                     action_cmd =
                                                         Some(EngineCommand::AnnounceAllTrackers(
@@ -1960,9 +2499,6 @@ impl PeercraftApp {
                                                         ));
                                                     ui.close_menu();
                                                 }
-                                                let has_metadata = t.status
-                                                    != TorrentStatus::FetchingMetadata
-                                                    && t.num_pieces > 0;
                                                 if ui
                                                     .add_enabled(
                                                         has_metadata,
@@ -2155,7 +2691,28 @@ impl PeercraftApp {
                 }
             }
             if let Some(cmd) = action_cmd {
+                match &cmd {
+                    EngineCommand::Pause(h) => self.stop_player_if_for(*h),
+                    EngineCommand::Stop(h) => {
+                        self.pending_stream_torrents.remove(h);
+                        self.stop_player_if_for(*h);
+                    }
+                    _ => {}
+                }
                 self.bridge.send_command(cmd);
+            }
+            if let Some((hash, file_index, mode)) = stream_req {
+                if mode == StreamLaunchMode::OpenPlayer {
+                    self.detail_tab = DetailTab::Player;
+                    self.show_details = true;
+                }
+                self.request_start_stream(hash, file_index, mode, ctx);
+            }
+            if let Some((snap, mode)) = queue_stream_req {
+                self.trigger_stream_primary_for(&snap, mode, ctx);
+            }
+            if let Some(hash) = stop_stream_req {
+                self.stop_stream_for(hash);
             }
             if let Some(rem) = request_remove {
                 self.confirm_remove = Some(RemoveConfirmDialog::new(vec![rem]));
@@ -2934,10 +3491,73 @@ impl PeercraftApp {
                 self.show_about_modal = false;
             }
         }
+
+        if let Some(notice) = self.stream_player_notice.clone() {
+            let mut open = true;
+            let mut close_notice = false;
+            let mut open_prefs = false;
+            let mut copy_url = false;
+            egui::Window::new("Media Player Not Available")
+                .title_bar(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(Vec2::new(480.0, 0.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    theme::modal_header_banner(
+                        ui,
+                        "Media Player Not Available",
+                        Some(&notice.filename),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(&notice.message);
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Local stream URL:").strong());
+                    let mut url_buf = notice.url.clone();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut url_buf)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .interactive(true),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui.add(theme::secondary_button("Close")).clicked() {
+                            close_notice = true;
+                        }
+                        if ui.add(theme::secondary_button("Preferences...")).clicked() {
+                            open_prefs = true;
+                            close_notice = true;
+                        }
+                        if ui.add(theme::primary_button("Copy Stream URL")).clicked() {
+                            copy_url = true;
+                        }
+                    });
+                });
+            if copy_url {
+                ctx.copy_text(notice.url.clone());
+                self.push_log(
+                    None,
+                    format!("[stream] copied stream URL to clipboard: {}", notice.url),
+                );
+            }
+            if open_prefs {
+                self.prefs_tab = PrefsTab::General;
+                self.show_preferences_modal = true;
+            }
+            if !open || close_notice {
+                self.stream_player_notice = None;
+            }
+        }
     }
 
     fn has_open_modal(&self) -> bool {
-        self.existing_files_warning.is_some()
+        self.stream_player_notice.is_some()
+            || self.existing_files_warning.is_some()
             || self.confirm_remove.is_some()
             || self.label_modal.is_some()
             || self.add_dialog.is_some()
@@ -2950,6 +3570,9 @@ impl PeercraftApp {
 
     /// Closes the topmost open modal or dialog and returns `true` if one was closed.
     fn close_topmost_modal(&mut self) -> bool {
+        if self.stream_player_notice.take().is_some() {
+            return true;
+        }
         if self.existing_files_warning.take().is_some() {
             return true;
         }
@@ -3139,8 +3762,11 @@ impl eframe::App for PeercraftApp {
         }
 
         self.sync_engine();
+        self.process_pending_magnet_streams(ctx);
         self.drain_launch_inputs(ctx);
         self.drain_tray_commands(ctx);
+        self.drain_stream_requests(ctx);
+        self.player_state = self.bridge.player_ipc_state();
         self.update_tray_tooltip();
 
         let external_quit = self.external_shutdown.load(Ordering::Acquire);
@@ -3157,6 +3783,7 @@ impl eframe::App for PeercraftApp {
                 self.hide_to_tray(ctx);
             } else if !self.quitting {
                 self.quitting = true;
+                self.bridge.stop_player_session();
                 if let Some(ref tray) = self.tray {
                     tray.shutdown();
                 }
@@ -3175,8 +3802,16 @@ impl eframe::App for PeercraftApp {
         self.handle_dropped_files(ctx);
 
         self.flush_commands();
-        let repaint_ms = if self.has_checking_torrents() {
+        let repaint_ms = if !self.pending_stream_requests.is_empty() {
+            50
+        } else if self.has_checking_torrents() {
             100
+        } else if self
+            .player_state
+            .as_ref()
+            .is_some_and(|p| (p.connected || p.connecting) && !p.exited)
+        {
+            200
         } else if self.has_active_torrents() {
             500
         } else {
@@ -3186,6 +3821,7 @@ impl eframe::App for PeercraftApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.bridge.stop_player_session();
         if !self.quitting {
             self.quitting = true;
             if let Some(ref tray) = self.tray {
@@ -4311,6 +4947,448 @@ fn render_pieces_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
     paint_pieces_bar(ui, t, ui.style().visuals.dark_mode);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FilePieceReadiness {
+    verified: usize,
+    total: usize,
+    head_ready: bool,
+    tail_ready: bool,
+}
+
+fn torrent_file_display_name(t: &TorrentSnapshot, file_index: usize) -> String {
+    t.files
+        .get(file_index)
+        .and_then(|f| f.path.rsplit(['/', '\\']).next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| t.name.clone())
+}
+
+fn file_piece_readiness(t: &TorrentSnapshot, file_index: usize) -> FilePieceReadiness {
+    let Some(file) = t.files.get(file_index) else {
+        return FilePieceReadiness {
+            verified: 0,
+            total: 0,
+            head_ready: false,
+            tail_ready: false,
+        };
+    };
+    if file.size == 0 {
+        return FilePieceReadiness {
+            verified: 0,
+            total: 0,
+            head_ready: true,
+            tail_ready: true,
+        };
+    }
+    if t.piece_length == 0 || t.num_pieces == 0 {
+        return FilePieceReadiness {
+            verified: 0,
+            total: 0,
+            head_ready: false,
+            tail_ready: false,
+        };
+    }
+    let offset: u64 = t
+        .files
+        .iter()
+        .take(file_index)
+        .map(|f| f.size)
+        .fold(0u64, u64::saturating_add);
+    let end_byte = offset.saturating_add(file.size.saturating_sub(1));
+    let first_piece = (offset / t.piece_length) as usize;
+    let last_piece = ((end_byte / t.piece_length) as usize).min(t.num_pieces.saturating_sub(1));
+    if first_piece > last_piece {
+        return FilePieceReadiness {
+            verified: 0,
+            total: 0,
+            head_ready: false,
+            tail_ready: false,
+        };
+    }
+    let total = last_piece - first_piece + 1;
+    let verified = (first_piece..=last_piece)
+        .filter(|&p| t.pieces.has_piece(p))
+        .count();
+    FilePieceReadiness {
+        verified,
+        total,
+        head_ready: t.pieces.has_piece(first_piece),
+        tail_ready: t.pieces.has_piece(last_piece),
+    }
+}
+
+fn format_playback_time(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "00:00".to_owned();
+    }
+    let total = seconds.floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn resolve_pending_magnet_streams(
+    pending: &mut HashMap<InfoHash, StreamLaunchMode>,
+    torrents: &[TorrentSnapshot],
+) -> Vec<PendingStreamResolution> {
+    let mut keys: Vec<InfoHash> = pending.keys().copied().collect();
+    keys.sort_unstable();
+    let mut out = Vec::new();
+    for info_hash in keys {
+        let Some(t) = torrents.iter().find(|t| t.info_hash == info_hash) else {
+            pending.remove(&info_hash);
+            out.push(PendingStreamResolution::TorrentRemoved { info_hash });
+            continue;
+        };
+        if t.status == TorrentStatus::FetchingMetadata || t.files.is_empty() {
+            continue;
+        }
+        let Some(mode) = pending.remove(&info_hash) else {
+            continue;
+        };
+        if let Some(file_index) = primary_media_file_index(&t.files) {
+            out.push(PendingStreamResolution::Ready {
+                info_hash,
+                file_index,
+                mode,
+            });
+        } else {
+            out.push(PendingStreamResolution::NoMediaFound {
+                info_hash,
+                name: t.name.clone(),
+            });
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_player_tab(
+    ui: &mut egui::Ui,
+    selected: Option<&TorrentSnapshot>,
+    torrents: &[TorrentSnapshot],
+    pending_streams: &HashMap<InfoHash, StreamLaunchMode>,
+    player_state: Option<&MpvPlayerState>,
+    seek_drag: &mut Option<(InfoHash, f64)>,
+    dark: bool,
+) -> Option<PlayerTabAction> {
+    let mut action: Option<PlayerTabAction> = None;
+
+    // Prefer the selected torrent if it is actively streaming or queued; otherwise fall back to
+    // any actively streaming torrent so playback controls stay accessible across selection changes.
+    let active_target = selected
+        .filter(|t| t.streaming_file_index.is_some() || pending_streams.contains_key(&t.info_hash))
+        .or_else(|| torrents.iter().find(|t| t.streaming_file_index.is_some()))
+        .or_else(|| {
+            torrents
+                .iter()
+                .find(|t| pending_streams.contains_key(&t.info_hash))
+        });
+
+    let Some(t) = active_target else {
+        if let Some(sel) = selected {
+            let is_pending_magnet =
+                sel.status == TorrentStatus::FetchingMetadata || sel.files.is_empty();
+            let has_media = !is_pending_magnet && primary_media_file_index(&sel.files).is_some();
+            if is_pending_magnet || has_media {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&sel.name)
+                            .strong()
+                            .size(theme::body_font_size(ui)),
+                    );
+                });
+                ui.add_space(6.0);
+                let btn_label = if is_pending_magnet {
+                    "Queue Stream (starts once metadata arrives)"
+                } else {
+                    "Stream Primary File"
+                };
+                if ui.add(theme::primary_button(btn_label)).clicked() {
+                    action = Some(PlayerTabAction::StartPrimary(Box::new(sel.clone())));
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "PeerCraft prioritizes the playback window and head/tail atoms so playback starts before the download finishes.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                return action;
+            }
+        }
+        ui.label(
+            "No active torrent stream. Select a media torrent (or pending magnet) and choose File -> Stream Primary File... or right-click a torrent.",
+        );
+        return action;
+    };
+
+    // Pending magnet auto-stream waiting for BEP 9/10 metadata.
+    let Some(file_index) = t.streaming_file_index else {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&t.name).strong());
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Waiting for magnet metadata (BEP 9/10)...")
+                    .color(theme::STATUS_CHECKING_FILL),
+            );
+        });
+        ui.add_space(8.0);
+        if ui
+            .add(theme::secondary_button("Cancel Queued Stream"))
+            .clicked()
+        {
+            action = Some(PlayerTabAction::StopStream(t.info_hash));
+        }
+        return action;
+    };
+
+    let filename = torrent_file_display_name(t, file_index);
+    let stream_url = t.stream_url.clone().unwrap_or_default();
+    let readiness = file_piece_readiness(t, file_index);
+    let mpv = player_state.filter(|p| p.info_hash == t.info_hash);
+    let mpv_connected = mpv.is_some_and(|p| p.is_mpv && p.connected && !p.exited);
+
+    // Header row: filename + live status + action buttons.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&filename).strong());
+        ui.add_space(8.0);
+        let (status_label, status_color) = match mpv {
+            Some(p) if p.is_mpv && p.connected && !p.exited && p.paused_for_cache => (
+                "Buffering in mpv...".to_owned(),
+                theme::STATUS_CHECKING_FILL,
+            ),
+            Some(p) if p.is_mpv && p.connected && !p.exited => {
+                let state = if p.paused { "Paused" } else { "Playing" };
+                (
+                    format!("Connected to {} ({state})", p.player_name),
+                    theme::STATUS_SEEDING_FILL,
+                )
+            }
+            Some(p) if p.is_mpv && p.connecting && !p.exited => (
+                format!("Connecting to {} IPC...", p.player_name),
+                theme::STATUS_DOWNLOAD_FILL,
+            ),
+            Some(p) if !p.is_mpv && !p.exited => (
+                format!("Playing in {}", p.player_name),
+                theme::STATUS_SEEDING_FILL,
+            ),
+            Some(p) if p.exited => (
+                format!("{} closed", p.player_name),
+                theme::STATUS_INACTIVE_FILL,
+            ),
+            _ => (
+                "Local stream server ready".to_owned(),
+                theme::STATUS_DOWNLOAD_FILL,
+            ),
+        };
+        ui.label(RichText::new(status_label).color(status_color));
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui.add(theme::danger_button("Stop Streaming")).clicked() {
+                action = Some(PlayerTabAction::StopStream(t.info_hash));
+            }
+            if !stream_url.is_empty()
+                && ui.add(theme::secondary_button("Copy Stream URL")).clicked()
+            {
+                action = Some(PlayerTabAction::CopyStreamUrl(stream_url.clone()));
+            }
+            let open_label = if mpv_connected {
+                "Focus Player"
+            } else {
+                "Open Player"
+            };
+            if ui
+                .add_enabled(
+                    mpv_connected || !stream_url.is_empty(),
+                    theme::primary_button(open_label),
+                )
+                .clicked()
+            {
+                if mpv_connected {
+                    action = Some(PlayerTabAction::FocusPlayer);
+                } else {
+                    action = Some(PlayerTabAction::LaunchPlayer {
+                        info_hash: t.info_hash,
+                        url: stream_url.clone(),
+                        filename: filename.clone(),
+                    });
+                }
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Buffering / piece readiness bar for the streamed file.
+    let fraction = if readiness.total == 0 {
+        0.0
+    } else {
+        (readiness.verified as f32 / readiness.total as f32).clamp(0.0, 1.0)
+    };
+    let bar_fill = if readiness.head_ready && readiness.tail_ready {
+        theme::STATUS_SEEDING_FILL
+    } else {
+        theme::STATUS_DOWNLOAD_FILL
+    };
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .desired_height(15.0)
+            .fill(bar_fill)
+            .text(format!(
+                "{:.1}% ready ({} / {} file pieces)",
+                fraction * 100.0,
+                readiness.verified,
+                readiness.total
+            )),
+    );
+    ui.add_space(3.0);
+    ui.horizontal_wrapped(|ui| {
+        let head_txt = if readiness.head_ready {
+            "Ready"
+        } else {
+            "Buffering"
+        };
+        let tail_txt = if readiness.tail_ready {
+            "Ready"
+        } else {
+            "Buffering"
+        };
+        ui.label(
+            RichText::new(format!(
+                "Head: {head_txt}  •  Tail: {tail_txt}  •  Down: {}",
+                format_speed(t.download_rate_bps)
+            ))
+            .small()
+            .weak(),
+        );
+        if !stream_url.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new(&stream_url).monospace().small().weak());
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    // Live mpv JSON IPC playback controls.
+    if let Some(p) = mpv.filter(|p| p.is_mpv && p.connected && !p.exited) {
+        let dur = if p.duration.is_finite() && p.duration > 0.0 {
+            p.duration
+        } else {
+            0.0
+        };
+        let mut slider_pos = match *seek_drag {
+            Some((h, pos)) if h == t.info_hash => pos,
+            _ => p.time_pos.max(0.0),
+        };
+        let slider_max = dur.max(slider_pos).max(1.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let play_label = if p.paused { "Play" } else { "Pause" };
+            if ui.add(theme::primary_button(play_label)).clicked() {
+                action = Some(PlayerTabAction::Mpv(MpvCommand::TogglePause));
+            }
+            if ui.add(theme::secondary_button("-10s")).clicked() {
+                action = Some(PlayerTabAction::Mpv(MpvCommand::SeekRelative(-10.0)));
+            }
+            if ui.add(theme::secondary_button("+10s")).clicked() {
+                action = Some(PlayerTabAction::Mpv(MpvCommand::SeekRelative(10.0)));
+            }
+            ui.add_space(6.0);
+            let time_text = format!(
+                "{} / {}",
+                format_playback_time(slider_pos),
+                if dur > 0.0 {
+                    format_playback_time(dur)
+                } else {
+                    "--:--".to_owned()
+                }
+            );
+            let seek_width = (ui.available_width() - 120.0).max(120.0);
+            let prev_slider_w = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = seek_width;
+            let seek_resp = ui.add_enabled(
+                dur > 0.0,
+                egui::Slider::new(&mut slider_pos, 0.0..=slider_max).show_value(false),
+            );
+            ui.spacing_mut().slider_width = prev_slider_w;
+            if seek_resp.dragged() {
+                *seek_drag = Some((t.info_hash, slider_pos));
+            } else if seek_resp.drag_stopped() || (seek_resp.changed() && !seek_resp.dragged()) {
+                *seek_drag = None;
+                action = Some(PlayerTabAction::Mpv(MpvCommand::SeekAbsolute(slider_pos)));
+            }
+            ui.label(RichText::new(time_text).monospace());
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let mute_label = if p.mute { "Unmute" } else { "Mute" };
+            if ui.add(theme::secondary_button(mute_label)).clicked() {
+                action = Some(PlayerTabAction::Mpv(MpvCommand::SetMute(!p.mute)));
+            }
+            ui.label("Volume:");
+            let mut vol = p.volume.clamp(0.0, 100.0);
+            let prev_slider_w = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = 140.0;
+            let vol_resp = ui.add(
+                egui::Slider::new(&mut vol, 0.0..=100.0)
+                    .fixed_decimals(0)
+                    .suffix("%"),
+            );
+            ui.spacing_mut().slider_width = prev_slider_w;
+            if vol_resp.changed() {
+                action = Some(PlayerTabAction::Mpv(MpvCommand::SetVolume(vol)));
+            }
+            if p.paused_for_cache {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Buffering stream data from peers...")
+                        .color(theme::STATUS_CHECKING_FILL),
+                );
+            }
+        });
+    } else if let Some(p) = mpv.filter(|p| p.is_mpv && p.connecting && !p.exited) {
+        let _ = dark;
+        ui.label(
+            RichText::new(format!(
+                "Waiting for {} JSON IPC connection... Playback controls will appear automatically.",
+                p.player_name
+            ))
+            .weak(),
+        );
+    } else if let Some(p) = mpv.filter(|p| !p.is_mpv && !p.exited) {
+        ui.label(
+            RichText::new(format!(
+                "Playing externally in {}. Select 'mpv' (or Auto with mpv installed) in Options -> Preferences for live in-app Play/Pause, Seek, and Volume controls.",
+                p.player_name
+            ))
+            .weak(),
+        );
+    } else {
+        ui.label(
+            RichText::new(
+                "Click 'Open Player' to launch your configured media player, or copy the stream URL into mpv / VLC.",
+            )
+            .weak(),
+        );
+    }
+
+    action
+}
+
 const MIN_SPEED_Y_CEILING_BPS: f32 = 10.0 * 1024.0;
 
 fn speed_plot_y_ceiling(history: &VecDeque<SpeedSample>) -> f32 {
@@ -4759,6 +5837,8 @@ mod tests {
             queue_position: 1,
             added_at: None,
             completed_at: None,
+            streaming_file_index: None,
+            stream_url: None,
         };
 
         let (cs, ss) = torrent_seed_counts(&snap);
@@ -5093,6 +6173,8 @@ mod tests {
             queue_position: 1,
             added_at: None,
             completed_at: None,
+            streaming_file_index: None,
+            stream_url: None,
         };
 
         // Unverified / rejected socket traffic shows up only on overhead, never on payload Download.
@@ -5238,5 +6320,152 @@ mod tests {
         assert_eq!(format_status_bar_text(TorrentStatus::Error, 0.2), "Error");
         assert_eq!(format_rate_limit(0), "∞");
         assert_eq!(format_rate_limit(512), "512 kB/s");
+    }
+
+    #[test]
+    fn pending_magnet_auto_stream_waits_for_metadata_then_selects_primary_media_file() {
+        use super::{
+            file_piece_readiness, format_playback_time, resolve_pending_magnet_streams,
+            FilePieceReadiness, PendingStreamResolution, StreamLaunchMode,
+        };
+        use bt_core::{FilePriority, FileSnapshot};
+        use std::collections::HashMap;
+
+        let h_media = InfoHash::new([0x11; 20]);
+        let h_nomedia = InfoHash::new([0x22; 20]);
+        let h_removed = InfoHash::new([0x33; 20]);
+
+        let make_snap =
+            |hash: InfoHash, name: &str, status: TorrentStatus, files: Vec<FileSnapshot>| {
+                TorrentSnapshot {
+                    info_hash: hash,
+                    name: name.to_owned(),
+                    status,
+                    priority: TorrentPriority::Normal,
+                    label: None,
+                    total_bytes: files.iter().map(|f| f.size).sum(),
+                    downloaded_bytes: 0,
+                    uploaded_bytes: 0,
+                    remaining_bytes: files.iter().map(|f| f.size).sum(),
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    connected_peers: 0,
+                    seeds: 0,
+                    progress: 0.0,
+                    save_dir: std::path::PathBuf::from("/tmp"),
+                    save_path: std::path::PathBuf::from("/tmp/sample"),
+                    piece_length: 1024,
+                    num_pieces: 6,
+                    completed_pieces: 0,
+                    pieces: Bitfield::new(6),
+                    elapsed_secs: 0,
+                    trackers: Vec::new(),
+                    peers: Vec::new(),
+                    files,
+                    properties: TorrentProperties::default(),
+                    sequential_download: false,
+                    queue_position: 1,
+                    added_at: None,
+                    completed_at: None,
+                    streaming_file_index: None,
+                    stream_url: None,
+                }
+            };
+
+        let mut pending = HashMap::new();
+        pending.insert(h_media, StreamLaunchMode::OpenPlayer);
+        pending.insert(h_nomedia, StreamLaunchMode::CopyUrl);
+        pending.insert(h_removed, StreamLaunchMode::OpenPlayer);
+
+        // Step 1: magnet still fetching metadata -> stays queued; removed torrent is cleaned up.
+        let mut torrents = vec![
+            make_snap(
+                h_media,
+                "Pending Movie",
+                TorrentStatus::FetchingMetadata,
+                Vec::new(),
+            ),
+            make_snap(
+                h_nomedia,
+                "Pending Docs",
+                TorrentStatus::FetchingMetadata,
+                Vec::new(),
+            ),
+        ];
+        let step1 = resolve_pending_magnet_streams(&mut pending, &torrents);
+        assert_eq!(
+            step1,
+            vec![PendingStreamResolution::TorrentRemoved {
+                info_hash: h_removed,
+            }]
+        );
+        assert!(pending.contains_key(&h_media));
+        assert!(pending.contains_key(&h_nomedia));
+
+        // Step 2: metadata arrives -> primary (largest) media file is selected for auto-stream,
+        // and non-media torrent reports NoMediaFound.
+        torrents[0].status = TorrentStatus::Downloading;
+        torrents[0].files = vec![
+            FileSnapshot {
+                path: "Movie/README.txt".to_owned(),
+                size: 512,
+                selected: true,
+                priority: FilePriority::Normal,
+            },
+            FileSnapshot {
+                path: "Movie/trailer.mp4".to_owned(),
+                size: 1024,
+                selected: true,
+                priority: FilePriority::Normal,
+            },
+            FileSnapshot {
+                path: "Movie/feature.mkv".to_owned(),
+                size: 4096,
+                selected: true,
+                priority: FilePriority::Normal,
+            },
+        ];
+        torrents[1].status = TorrentStatus::Downloading;
+        torrents[1].files = vec![FileSnapshot {
+            path: "Docs/manual.pdf".to_owned(),
+            size: 2048,
+            selected: true,
+            priority: FilePriority::Normal,
+        }];
+
+        let step2 = resolve_pending_magnet_streams(&mut pending, &torrents);
+        assert!(pending.is_empty());
+        assert_eq!(
+            step2,
+            vec![
+                PendingStreamResolution::Ready {
+                    info_hash: h_media,
+                    file_index: 2,
+                    mode: StreamLaunchMode::OpenPlayer,
+                },
+                PendingStreamResolution::NoMediaFound {
+                    info_hash: h_nomedia,
+                    name: "Pending Docs".to_owned(),
+                },
+            ]
+        );
+
+        // Verify piece readiness calculation for file_index 2 (bytes 1536..5632 -> pieces 1..=5).
+        torrents[0].pieces.set_piece(1);
+        torrents[0].pieces.set_piece(5);
+        assert_eq!(
+            file_piece_readiness(&torrents[0], 2),
+            FilePieceReadiness {
+                verified: 2,
+                total: 5,
+                head_ready: true,
+                tail_ready: true,
+            }
+        );
+
+        assert_eq!(format_playback_time(0.0), "00:00");
+        assert_eq!(format_playback_time(75.4), "01:15");
+        assert_eq!(format_playback_time(3661.9), "1:01:01");
+        assert_eq!(format_playback_time(-5.0), "00:00");
     }
 }

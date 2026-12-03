@@ -79,7 +79,7 @@ impl Default for AddTorrentOptions {
 }
 
 /// Commands sent from `bt-ui` (or a CLI/MCP adapter) into the BitTorrent engine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum EngineCommand {
     AddTorrentBytes {
         bytes: Vec<u8>,
@@ -196,6 +196,18 @@ pub enum EngineCommand {
     MoveQueue {
         info_hash: InfoHash,
         delta: i32,
+    },
+    /// Activates HTTP range streaming for `(info_hash, file_index)`.
+    /// Promotes the file from `Skip` to `High` if needed, resumes the torrent if paused/stopped,
+    /// prioritizes streaming pieces, and replies with `Ok(local_stream_url)` or `Err(reason)`.
+    StartStream {
+        info_hash: InfoHash,
+        file_index: usize,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+    },
+    /// Clears any active streaming priority window on `info_hash`.
+    StopStream {
+        info_hash: InfoHash,
     },
     Remove {
         info_hash: InfoHash,
@@ -321,6 +333,10 @@ pub struct TorrentSnapshot {
     pub added_at: Option<u64>,
     /// Unix timestamp (UTC seconds) when the torrent finished downloading/verifying 100%.
     pub completed_at: Option<u64>,
+    /// File index currently being streamed via the local HTTP range server, if active.
+    pub streaming_file_index: Option<usize>,
+    /// Local loopback HTTP streaming URL while streaming is active, if any.
+    pub stream_url: Option<String>,
 }
 
 impl TorrentSnapshot {

@@ -46,8 +46,19 @@ fn copy_part_range(slices: &[(usize, Vec<u8>)], start: usize, end: usize, dst: &
 pub enum StorageError {
     Io(io::Error),
     InvalidPieceIndex(usize),
-    InvalidPieceLength { expected: usize, actual: usize },
-    HashMismatch { piece_index: usize },
+    InvalidFileIndex(usize),
+    InvalidRange {
+        offset: u64,
+        len: usize,
+        file_length: u64,
+    },
+    InvalidPieceLength {
+        expected: usize,
+        actual: usize,
+    },
+    HashMismatch {
+        piece_index: usize,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -55,6 +66,16 @@ impl fmt::Display for StorageError {
         match self {
             Self::Io(e) => write!(f, "storage I/O error: {e}"),
             Self::InvalidPieceIndex(idx) => write!(f, "piece index out of range: {idx}"),
+            Self::InvalidFileIndex(idx) => write!(f, "file index out of range: {idx}"),
+            Self::InvalidRange {
+                offset,
+                len,
+                file_length,
+            } => write!(
+                f,
+                "byte range {offset}..+{} out of bounds for file of length {file_length}",
+                len
+            ),
             Self::InvalidPieceLength { expected, actual } => {
                 write!(f, "invalid piece length: expected {expected}, got {actual}")
             }
@@ -555,6 +576,94 @@ impl FilePieceStore {
         Ok(buf)
     }
 
+    /// Reads an arbitrary byte slice `[offset .. offset + len]` from `file_index` using an
+    /// independent read-only handle so active piece writes to other offsets are never disturbed.
+    ///
+    /// Also resolves boundary slices stored in `.peercraft.parts` (e.g. if a previously skipped
+    /// file was just promoted to `High` for streaming and shares an already-verified boundary piece).
+    /// Callers must ensure all pieces overlapping `[offset .. offset + len]` are already verified.
+    pub fn read_file_range(
+        &self,
+        file_index: usize,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        let span = self
+            .files
+            .get(file_index)
+            .ok_or(StorageError::InvalidFileIndex(file_index))?;
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(StorageError::InvalidRange {
+                offset,
+                len,
+                file_length: span.length,
+            })?;
+        if end > span.length {
+            return Err(StorageError::InvalidRange {
+                offset,
+                len,
+                file_length: span.length,
+            });
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut buf = vec![0u8; len];
+        if !self.parts_path.exists() {
+            let mut file = OpenOptions::new().read(true).open(&span.path)?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf)?;
+            return Ok(buf);
+        }
+
+        // Sidecar-aware read path: consult `.peercraft.parts` per overlapping piece before
+        // falling back to the independent read-only file handle.
+        let parts = self.load_parts_map();
+        let piece_len = self.info.piece_length.max(1);
+        let global_start = span.start.saturating_add(offset);
+        let global_end = global_start.saturating_add(len as u64);
+        let mut cursor = global_start;
+        let mut file_handle: Option<File> = None;
+
+        while cursor < global_end {
+            let piece_idx = (cursor / piece_len) as usize;
+            let piece_origin = (piece_idx as u64).saturating_mul(piece_len);
+            let piece_end = piece_origin.saturating_add(piece_len);
+            let chunk_end = global_end.min(piece_end);
+            let dst_start = (cursor - global_start) as usize;
+            let dst_end = (chunk_end - global_start) as usize;
+            let piece_rel_start = (cursor - piece_origin) as usize;
+            let piece_rel_end = (chunk_end - piece_origin) as usize;
+
+            let loaded_from_parts = parts.get(&piece_idx).is_some_and(|slices| {
+                copy_part_range(
+                    slices,
+                    piece_rel_start,
+                    piece_rel_end,
+                    &mut buf[dst_start..dst_end],
+                )
+            });
+
+            if !loaded_from_parts {
+                let file = match file_handle {
+                    Some(ref mut f) => f,
+                    None => {
+                        let f = OpenOptions::new().read(true).open(&span.path)?;
+                        file_handle.insert(f)
+                    }
+                };
+                file.seek(SeekFrom::Start(cursor - span.start))?;
+                file.read_exact(&mut buf[dst_start..dst_end])?;
+            }
+
+            cursor = chunk_end;
+        }
+
+        Ok(buf)
+    }
+
     /// Removes downloaded files on disk for this torrent.
     pub fn delete_files_on_disk(&self) -> Result<(), StorageError> {
         for span in &self.files {
@@ -902,6 +1011,80 @@ mod tests {
         let (bf_missing, _) = reloaded.verify_existing_pieces();
         assert!(!bf_missing.has_piece(0));
         assert!(reloaded.read_piece(0).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn read_file_range_reads_arbitrary_slices_across_pieces_and_parts_sidecar() {
+        use bt_core::TorrentFile;
+
+        let file0: Vec<u8> = (0u8..50)
+            .map(|i| i.wrapping_mul(3).wrapping_add(1))
+            .collect();
+        let file1: Vec<u8> = (0u8..130)
+            .map(|i| i.wrapping_mul(5).wrapping_add(7))
+            .collect();
+        let mut full = Vec::new();
+        full.extend_from_slice(&file0);
+        full.extend_from_slice(&file1);
+
+        let piece_len = 64usize;
+        let pieces: Vec<[u8; 20]> = full.chunks(piece_len).map(sha1).collect();
+        let info = Info {
+            name: "stream_range_test".to_owned(),
+            piece_length: piece_len as u64,
+            pieces,
+            private: false,
+            mode: FileMode::MultiFile {
+                files: vec![
+                    TorrentFile {
+                        length: file0.len() as u64,
+                        path: vec!["notes.txt".to_owned()],
+                    },
+                    TorrentFile {
+                        length: file1.len() as u64,
+                        path: vec!["video.mp4".to_owned()],
+                    },
+                ],
+            },
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft-storage-file-range-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut store = FilePieceStore::new(info, &tmp_dir);
+        // Simulate File 1 initially Skipped when Piece 0 (covering 50..64 = first 14 bytes of video.mp4) arrived.
+        store.set_file_priorities(vec![FilePriority::Normal, FilePriority::Skip]);
+        store.write_verified_piece(0, &full[0..64]).unwrap();
+
+        // Promote File 1 to High for streaming and write pieces 1 and 2 directly to video.mp4.
+        store.set_file_priorities(vec![FilePriority::Normal, FilePriority::High]);
+        store.write_verified_piece(1, &full[64..128]).unwrap();
+        store.write_verified_piece(2, &full[128..180]).unwrap();
+
+        // Read across piece 0 (in `.peercraft.parts`), piece 1, and piece 2 seamlessly!
+        let head_and_mid = store.read_file_range(1, 0, 80).unwrap();
+        assert_eq!(head_and_mid, &file1[0..80]);
+
+        let tail = store.read_file_range(1, 90, 40).unwrap();
+        assert_eq!(tail, &file1[90..130]);
+
+        let empty = store.read_file_range(1, 130, 0).unwrap();
+        assert!(empty.is_empty());
+
+        // Error checks: invalid file index and out-of-bounds byte range.
+        assert!(matches!(
+            store.read_file_range(5, 0, 10),
+            Err(StorageError::InvalidFileIndex(5))
+        ));
+        assert!(matches!(
+            store.read_file_range(1, 120, 20),
+            Err(StorageError::InvalidRange { .. })
+        ));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

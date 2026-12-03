@@ -9,6 +9,7 @@ pub mod choker;
 mod magnet;
 pub mod rate_limit;
 pub mod session;
+mod stream;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -29,7 +30,7 @@ use bt_core::{
     AddTorrentOptions, BencodeValue, Bitfield, BlockSpec, EncryptionMode, EngineCommand,
     EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority, FileSnapshot, InfoHash,
     MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState, PiecePicker, ProxyType,
-    SpeedWindow, TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus,
+    SpeedWindow, StreamCursor, TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus,
     TrackerSnapshot, TransferHistory, TransportMode, DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
@@ -53,6 +54,7 @@ use crate::session::{
     load_session_state, load_settings, save_session_state, save_settings, SavedTorrent,
     SessionState,
 };
+use crate::stream::{spawn_stream_server, stream_url_for, StreamServerHandle};
 
 const PIECE_BLOCK_TIMEOUT: Duration = Duration::from_secs(12);
 /// Threshold above which a single iteration of the main coordinator loop logs a slow-tick warning.
@@ -727,6 +729,7 @@ pub struct EngineHandle {
     listen_addr_v6: Option<SocketAddr>,
     utp_listen_addr: Option<SocketAddr>,
     utp_listen_addr_v6: Option<SocketAddr>,
+    stream_addr: Option<SocketAddr>,
     peer_id: PeerId,
     dht: SharedDht,
     registry: SharedRegistry,
@@ -827,6 +830,39 @@ impl EngineHandle {
     /// Returns the bound IPv6 (`[::]`) UDP listener address for BEP 29 uTP peer connections, if bound.
     pub const fn utp_listen_addr_v6(&self) -> Option<SocketAddr> {
         self.utp_listen_addr_v6
+    }
+
+    /// Returns the bound loopback (`127.0.0.1:<port>`) HTTP range streaming server address, if bound.
+    pub const fn stream_addr(&self) -> Option<SocketAddr> {
+        self.stream_addr
+    }
+
+    /// Activates streaming prioritization for `(info_hash, file_index)` and returns its local HTTP URL.
+    pub async fn start_stream(
+        &self,
+        info_hash: InfoHash,
+        file_index: usize,
+    ) -> Result<String, String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.send(EngineCommand::StartStream {
+            info_hash,
+            file_index,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|err| format!("engine unavailable: {err}"))?;
+        tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .map_err(|err| format!("stream setup task failed: {err}"))?
+            .map_err(|err| format!("stream setup timed out: {err}"))?
+    }
+
+    /// Stops streaming prioritization for `info_hash`.
+    pub async fn stop_stream(
+        &self,
+        info_hash: InfoHash,
+    ) -> Result<(), mpsc::error::SendError<EngineCommand>> {
+        self.send(EngineCommand::StopStream { info_hash }).await
     }
 
     /// Replaces the engine's active BEP 5 DHT client (useful for custom bootstrap or tests).
@@ -976,6 +1012,7 @@ struct SharedDownloadState {
     seeds: usize,
     priority: TorrentPriority,
     sequential_download: bool,
+    stream_cursor: Option<StreamCursor>,
     status: TorrentStatus,
     desired_status: TorrentStatus,
     checked_on_disk: bool,
@@ -1019,6 +1056,7 @@ struct SharedDownloadState {
     peer_feed_tx: broadcast::Sender<SocketAddr>,
     holepunch_dial_tx: broadcast::Sender<SocketAddr>,
     priority_tx: watch::Sender<u64>,
+    piece_verified_tx: watch::Sender<u64>,
     last_dht_query: Option<Instant>,
     last_dht_announce: Option<Instant>,
     seeder_cooldowns: HashMap<SocketAddr, Instant>,
@@ -1222,6 +1260,12 @@ impl SharedDownloadState {
     fn cancel_current_run(&mut self) {
         self.run_generation = self.run_generation.wrapping_add(1).max(1);
         let _ = self.cancel_tx.send(true);
+        self.notify_piece_state_changed();
+    }
+
+    fn notify_piece_state_changed(&self) {
+        let next_rev = self.piece_verified_tx.borrow().wrapping_add(1);
+        let _ = self.piece_verified_tx.send(next_rev);
     }
 
     fn mark_seeder_cooldown(&mut self, addr: SocketAddr) {
@@ -1390,7 +1434,38 @@ impl SharedDownloadState {
                 candidate_bf.clear_piece(p_idx as usize);
             }
         }
-        let picked = if self.is_in_endgame() {
+        let picked = if let Some(ref cursor) = self.stream_cursor {
+            if self.is_in_endgame() {
+                let active_workers = self.active_workers_by_piece();
+                PiecePicker::select_streaming_endgame(
+                    cursor,
+                    &self.our_bitfield,
+                    &candidate_bf,
+                    &self.piece_priorities,
+                    &active_workers,
+                )
+            } else {
+                PiecePicker::select_streaming(
+                    cursor,
+                    &self.our_bitfield,
+                    &candidate_bf,
+                    &self.in_flight,
+                    &self.availability,
+                    &self.piece_priorities,
+                    self.sequential_download,
+                )
+                .or_else(|| {
+                    let active_workers = self.active_workers_by_piece();
+                    PiecePicker::select_streaming_endgame(
+                        cursor,
+                        &self.our_bitfield,
+                        &candidate_bf,
+                        &self.piece_priorities,
+                        &active_workers,
+                    )
+                })
+            }
+        } else if self.is_in_endgame() {
             let active_workers = self.active_workers_by_piece();
             PiecePicker::select_endgame_least_active(
                 &self.our_bitfield,
@@ -1599,6 +1674,7 @@ impl SharedDownloadState {
                     self.choker.record_downloaded(contrib_addr, contrib_bytes);
                 }
                 self.our_bitfield.set_piece(piece_idx as usize);
+                self.notify_piece_state_changed();
                 self.piece_tainted_peers.remove(&(piece_idx as usize));
                 self.downloaded_bytes += verified_len;
                 let _ = self.have_tx.send(piece_idx);
@@ -2260,6 +2336,8 @@ impl TorrentEngine {
             event_tx.clone(),
         ));
 
+        let stream_server = spawn_stream_server(Arc::clone(&registry), snapshot_rx.clone());
+        let stream_addr = stream_server.as_ref().map(StreamServerHandle::addr);
         let reg_coord = Arc::clone(&registry);
         let banned_coord = Arc::clone(&banned_ips);
         let settings_coord = Arc::clone(&shared_settings);
@@ -2275,6 +2353,7 @@ impl TorrentEngine {
             let mut exit_guard = CoordinatorExitGuard {
                 done_tx: shutdown_done_tx,
                 event_tx: event_tx_bg.clone(),
+                stream_server,
                 clean_exit: false,
             };
             let initial_session = session_path
@@ -4176,9 +4255,10 @@ impl TorrentEngine {
                                     });
                                     if let Some(ref shared) = entry.shared {
                                         let mut st = lock_state(shared);
-                                        st.cancel_current_run();
+                                        st.stream_cursor = None;
                                         st.status = TorrentStatus::Paused;
                                         st.desired_status = TorrentStatus::Paused;
+                                        st.cancel_current_run();
                                         st.down_speed.reset();
                                         st.up_speed.reset();
                                         st.peers.clear();
@@ -4192,6 +4272,8 @@ impl TorrentEngine {
                                     entry.snapshot.download_rate_bps = 0;
                                     entry.snapshot.upload_rate_bps = 0;
                                     entry.snapshot.peers.clear();
+                                    entry.snapshot.streaming_file_index = None;
+                                    entry.snapshot.stream_url = None;
                                     let _ = event_tx_bg.send(EngineEvent::StatusChanged {
                                         info_hash,
                                         status: TorrentStatus::Paused,
@@ -4216,9 +4298,10 @@ impl TorrentEngine {
                                     });
                                     let stop_announce_info = if let Some(ref shared) = entry.shared {
                                         let mut st = lock_state(shared);
-                                        st.cancel_current_run();
+                                        st.stream_cursor = None;
                                         st.status = TorrentStatus::Stopped;
                                         st.desired_status = TorrentStatus::Stopped;
+                                        st.cancel_current_run();
                                         st.down_speed.reset();
                                         st.up_speed.reset();
                                         st.peers.clear();
@@ -4242,6 +4325,8 @@ impl TorrentEngine {
                                     entry.snapshot.download_rate_bps = 0;
                                     entry.snapshot.upload_rate_bps = 0;
                                     entry.snapshot.peers.clear();
+                                    entry.snapshot.streaming_file_index = None;
+                                    entry.snapshot.stream_url = None;
                                     let _ = event_tx_bg.send(EngineEvent::StatusChanged {
                                         info_hash,
                                         status: TorrentStatus::Stopped,
@@ -4412,6 +4497,191 @@ impl TorrentEngine {
                                     }
                                 }
                             }
+                            EngineCommand::StartStream {
+                                info_hash,
+                                file_index,
+                                reply,
+                            } => {
+                                let Some(addr) = stream_addr else {
+                                    let _ = reply.send(Err(
+                                        "local HTTP streaming server is unavailable".to_owned(),
+                                    ));
+                                    continue;
+                                };
+                                let Some(entry) = torrents.get_mut(&info_hash) else {
+                                    let _ = reply.send(Err("torrent not found".to_owned()));
+                                    continue;
+                                };
+                                let Some(shared) = entry.shared.clone() else {
+                                    let _ = reply.send(Err(
+                                        "torrent metadata is not ready yet".to_owned(),
+                                    ));
+                                    continue;
+                                };
+                                let validated = {
+                                    let st = lock_state(&shared);
+                                    let win = StreamCursor::default_window_pieces(
+                                        st.meta.info.piece_length,
+                                    );
+                                    StreamCursor::for_file(&st.meta.info, file_index, win).map(
+                                        |cursor| {
+                                            let name = st
+                                                .meta
+                                                .info
+                                                .file_name(file_index)
+                                                .unwrap_or_else(|| st.meta.info.name.clone());
+                                            (cursor, name)
+                                        },
+                                    )
+                                };
+                                let Some((cursor, file_name)) = validated else {
+                                    let _ = reply.send(Err(format!(
+                                        "file index {file_index} out of bounds or empty"
+                                    )));
+                                    continue;
+                                };
+
+                                // If the streamed file was previously skipped, promote it to High.
+                                if entry.file_priorities.get(file_index)
+                                    == Some(&FilePriority::Skip)
+                                {
+                                    let eval = apply_file_priorities_update(
+                                        entry,
+                                        info_hash,
+                                        &[(file_index, FilePriority::High)],
+                                        peer_id,
+                                        effective_port,
+                                        &banned_coord,
+                                        &settings_coord,
+                                        &dht_coord,
+                                        &internal_tx,
+                                        &event_tx_bg,
+                                    );
+                                    should_eval_queue |= eval;
+                                    should_persist = true;
+                                }
+
+                                // Reap exited worker handle before checking active status.
+                                if entry.task.as_ref().is_some_and(JoinHandle::is_finished) {
+                                    entry.task = None;
+                                }
+
+                                // Set streaming priority cursor and wake peer sessions.
+                                {
+                                    let mut st = lock_state(&shared);
+                                    st.stream_cursor = Some(cursor);
+                                    let next_rev = st.priority_tx.borrow().wrapping_add(1);
+                                    let _ = st.priority_tx.send(next_rev);
+                                }
+
+                                // Resume torrent if inactive or ensure worker is running.
+                                if entry.snapshot.status == TorrentStatus::Checking {
+                                    entry.desired_status = TorrentStatus::Downloading;
+                                    lock_state(&shared).desired_status = TorrentStatus::Downloading;
+                                    if entry.task.is_none() {
+                                        let already_checked = {
+                                            let mut st = lock_state(&shared);
+                                            st.begin_new_run();
+                                            st.checked_on_disk
+                                        };
+                                        entry.task = Some(spawn_torrent_worker(
+                                            Arc::clone(&shared),
+                                            already_checked,
+                                            peer_id,
+                                            effective_port,
+                                            Arc::clone(&banned_coord),
+                                            Arc::clone(&settings_coord),
+                                            Arc::clone(&dht_coord),
+                                            internal_tx.clone(),
+                                            event_tx_bg.clone(),
+                                        ));
+                                    }
+                                    should_persist = true;
+                                } else {
+                                    let was_inactive = matches!(
+                                        entry.snapshot.status,
+                                        TorrentStatus::Paused
+                                            | TorrentStatus::Stopped
+                                            | TorrentStatus::Queued
+                                            | TorrentStatus::Error
+                                    );
+                                    if was_inactive || entry.task.is_none() {
+                                        let next_status = {
+                                            let mut st = lock_state(&shared);
+                                            st.clear_tracker_backoffs();
+                                            let target = if st.is_wanted_complete() {
+                                                TorrentStatus::Seeding
+                                            } else {
+                                                TorrentStatus::Downloading
+                                            };
+                                            st.status = target;
+                                            st.desired_status = target;
+                                            if entry.task.is_none() {
+                                                st.begin_new_run();
+                                            }
+                                            target
+                                        };
+                                        entry.desired_status = next_status;
+                                        entry.snapshot.status = next_status;
+                                        if entry.task.is_none() {
+                                            entry.task = Some(spawn_torrent_worker(
+                                                Arc::clone(&shared),
+                                                true,
+                                                peer_id,
+                                                effective_port,
+                                                Arc::clone(&banned_coord),
+                                                Arc::clone(&settings_coord),
+                                                Arc::clone(&dht_coord),
+                                                internal_tx.clone(),
+                                                event_tx_bg.clone(),
+                                            ));
+                                        }
+                                        if was_inactive {
+                                            let _ = event_tx_bg.send(EngineEvent::StatusChanged {
+                                                info_hash,
+                                                status: entry.snapshot.status,
+                                            });
+                                            should_persist = true;
+                                            should_eval_queue = true;
+                                        }
+                                    }
+                                }
+
+                                let url = stream_url_for(addr, info_hash, file_index);
+                                entry.snapshot.streaming_file_index = Some(file_index);
+                                entry.snapshot.stream_url = Some(url.clone());
+                                log_event(
+                                    &event_tx_bg,
+                                    info_hash,
+                                    format!(
+                                        "[stream] streaming '{file_name}' (file #{file_index}) at {url}"
+                                    ),
+                                );
+                                publish_snapshot(&torrents, &snapshot_tx);
+                                let _ = reply.send(Ok(url));
+                            }
+                            EngineCommand::StopStream { info_hash } => {
+                                if let Some(entry) = torrents.get_mut(&info_hash) {
+                                    if let Some(ref shared) = entry.shared {
+                                        let mut st = lock_state(shared);
+                                        st.stream_cursor = None;
+                                        let next_rev = st.priority_tx.borrow().wrapping_add(1);
+                                        let _ = st.priority_tx.send(next_rev);
+                                    }
+                                    if entry.snapshot.streaming_file_index.is_some()
+                                        || entry.snapshot.stream_url.is_some()
+                                    {
+                                        entry.snapshot.streaming_file_index = None;
+                                        entry.snapshot.stream_url = None;
+                                        log_event(
+                                            &event_tx_bg,
+                                            info_hash,
+                                            "[stream] stopped streaming".to_owned(),
+                                        );
+                                        publish_snapshot(&torrents, &snapshot_tx);
+                                    }
+                                }
+                            }
                             EngineCommand::Remove { info_hash, delete_files } => {
                                 if let Some(mut entry) = torrents.remove(&info_hash) {
                                     if let Some(task) = entry.task.take() {
@@ -4427,9 +4697,10 @@ impl TorrentEngine {
                                     });
                                     let delete_target = if let Some(ref shared) = entry.shared {
                                         let mut st = lock_state(shared);
-                                        st.cancel_current_run();
+                                        st.stream_cursor = None;
                                         st.status = TorrentStatus::Stopped;
                                         st.desired_status = TorrentStatus::Stopped;
+                                        st.cancel_current_run();
                                         st.peers.clear();
                                         st.peer_down_speeds.clear();
                                         st.peer_up_speeds.clear();
@@ -4561,6 +4832,9 @@ impl TorrentEngine {
                                 }
                                 if let Some(ref mux) = res_coord.utp_mux {
                                     mux.shutdown();
+                                }
+                                if let Some(srv) = exit_guard.stream_server.take() {
+                                    srv.shutdown();
                                 }
                                 lock_registry(&reg_coord).clear();
                                 publish_snapshot(&torrents, &snapshot_tx);
@@ -4906,6 +5180,7 @@ impl TorrentEngine {
             listen_addr_v6,
             utp_listen_addr,
             utp_listen_addr_v6,
+            stream_addr,
             peer_id,
             dht: shared_dht,
             registry,
@@ -5015,11 +5290,15 @@ fn spawn_port_remapping(
 struct CoordinatorExitGuard {
     done_tx: watch::Sender<bool>,
     event_tx: broadcast::Sender<EngineEvent>,
+    stream_server: Option<StreamServerHandle>,
     clean_exit: bool,
 }
 
 impl Drop for CoordinatorExitGuard {
     fn drop(&mut self) {
+        if let Some(srv) = self.stream_server.take() {
+            srv.shutdown();
+        }
         if !self.clean_exit {
             let _ = self.event_tx.send(EngineEvent::Error {
                 info_hash: None,
@@ -5060,6 +5339,8 @@ fn engine_command_label(cmd: &EngineCommand) -> &'static str {
         EngineCommand::ReorderTracker { .. } => "cmd::ReorderTracker",
         EngineCommand::SetSequentialDownload { .. } => "cmd::SetSequentialDownload",
         EngineCommand::MoveQueue { .. } => "cmd::MoveQueue",
+        EngineCommand::StartStream { .. } => "cmd::StartStream",
+        EngineCommand::StopStream { .. } => "cmd::StopStream",
         EngineCommand::Remove { .. } => "cmd::Remove",
         EngineCommand::Shutdown => "cmd::Shutdown",
     }
@@ -5388,6 +5669,7 @@ fn build_shared_state(
     let (peer_feed_tx, _) = broadcast::channel(256);
     let (holepunch_dial_tx, _) = broadcast::channel(64);
     let (priority_tx, _) = watch::channel(0u64);
+    let (piece_verified_tx, _) = watch::channel(0u64);
     let (cancel_tx, _) = watch::channel(false);
     let mut store = FilePieceStore::new(meta.info.clone(), download_dir);
     store.set_file_priorities(file_priorities.to_vec());
@@ -5412,6 +5694,7 @@ fn build_shared_state(
         seeds: 0,
         priority,
         sequential_download,
+        stream_cursor: None,
         status,
         desired_status,
         checked_on_disk: false,
@@ -5441,6 +5724,7 @@ fn build_shared_state(
         peer_feed_tx,
         holepunch_dial_tx,
         priority_tx,
+        piece_verified_tx,
         last_dht_query: None,
         last_dht_announce: None,
         seeder_cooldowns: HashMap::new(),
@@ -5538,8 +5822,20 @@ fn apply_file_priorities_update(
         return false;
     };
 
+    let clear_stream = entry
+        .snapshot
+        .streaming_file_index
+        .is_some_and(|idx| entry.file_priorities.get(idx) == Some(&FilePriority::Skip));
+    if clear_stream {
+        entry.snapshot.streaming_file_index = None;
+        entry.snapshot.stream_url = None;
+    }
+
     let (is_wanted_complete, has_any_wanted, new_progress, new_remaining) = {
         let mut st = lock_state(shared);
+        if clear_stream {
+            st.stream_cursor = None;
+        }
         st.store.set_file_priorities(entry.file_priorities.clone());
         st.piece_priorities = compute_piece_priorities(&st.meta.info, &entry.file_priorities);
         st.wanted_pieces = wanted_bitfield_from_priorities(&st.piece_priorities);
@@ -5747,6 +6043,8 @@ fn handle_add_magnet(
                 queue_position,
                 added_at: Some(now_unix_secs()),
                 completed_at: None,
+                streaming_file_index: None,
+                stream_url: None,
             };
             let task = if options.start_torrent {
                 log_event(
@@ -5963,6 +6261,7 @@ fn add_torrent_bytes_with_desired(
                             Ok(()) => {
                                 let have_count = bf.count_ones();
                                 st.our_bitfield = bf.clone();
+                                st.notify_piece_state_changed();
                                 st.downloaded_bytes = fr.downloaded_bytes.min(total_bytes);
                                 st.checked_on_disk = true;
                                 let is_complete = st.is_wanted_complete();
@@ -6056,6 +6355,8 @@ fn add_torrent_bytes_with_desired(
                 queue_position,
                 added_at: Some(now_ts),
                 completed_at: initial_completed_at,
+                streaming_file_index: None,
+                stream_url: None,
             };
             // Always run worker if checking is needed (even when desired_after_check is Paused/Stopped)
             // so on-disk verified percentage is calculated smoothly before resting in Paused/Stopped.
@@ -6436,7 +6737,7 @@ fn evaluate_queue(
         max_total
     };
 
-    let mut eligible: Vec<(InfoHash, usize, String, bool)> = torrents
+    let mut eligible: Vec<(InfoHash, bool, usize, String, bool)> = torrents
         .iter()
         .filter(|(_, m)| {
             matches!(
@@ -6452,8 +6753,10 @@ fn evaluate_queue(
                 .shared
                 .as_ref()
                 .is_some_and(|s| lock_state(s).is_wanted_complete());
+            let is_streaming = m.snapshot.streaming_file_index.is_some();
             (
                 ih,
+                is_streaming,
                 m.snapshot.queue_position,
                 m.snapshot.name.clone(),
                 is_complete,
@@ -6461,8 +6764,9 @@ fn evaluate_queue(
         })
         .collect();
     eligible.sort_by(|a, b| {
-        a.1.cmp(&b.1)
+        b.1.cmp(&a.1)
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
     });
 
@@ -6471,7 +6775,7 @@ fn evaluate_queue(
     let mut should_be_active: HashMap<InfoHash, bool> = HashMap::new();
 
     // First allocate slots to downloading torrents by queue order.
-    for &(ih, _, _, is_complete) in &eligible {
+    for &(ih, _, _, _, is_complete) in &eligible {
         if !is_complete {
             if active_down < down_limit && active_down < total_limit {
                 active_down += 1;
@@ -6482,7 +6786,7 @@ fn evaluate_queue(
         }
     }
     // Then allocate remaining total slots to seeding torrents by queue order.
-    for &(ih, _, _, is_complete) in &eligible {
+    for &(ih, _, _, _, is_complete) in &eligible {
         if is_complete {
             if active_seeds < seed_limit && (active_down + active_seeds) < total_limit {
                 active_seeds += 1;
@@ -6494,7 +6798,7 @@ fn evaluate_queue(
     }
 
     let mut changed = false;
-    for (ih, _, _, _) in eligible {
+    for (ih, _, _, _, _) in eligible {
         let active = should_be_active.get(&ih).copied().unwrap_or(false);
         let Some(entry) = torrents.get_mut(&ih) else {
             continue;
@@ -8266,6 +8570,7 @@ fn spawn_torrent_worker(
                         return;
                     }
                     st.our_bitfield = existing_bf;
+                    st.notify_piece_state_changed();
                     st.downloaded_bytes = existing_bytes;
                     st.checked_on_disk = true;
                     let is_complete = st.is_wanted_complete();

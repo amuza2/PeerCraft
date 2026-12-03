@@ -26,6 +26,55 @@ pub const fn clamp_ui_font_size(size: u8) -> u8 {
     }
 }
 
+/// Preferred external media player for Watch-Without-Waiting torrent streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamPlayerPreference {
+    /// Automatically probe `mpv`, `vlc`, and other native media players on `PATH`.
+    #[default]
+    Auto,
+    /// Prefer `mpv` (supports live in-app JSON IPC playback controls).
+    Mpv,
+    /// Prefer VLC media player.
+    Vlc,
+    /// Launch a user-configured custom command line.
+    Custom,
+}
+
+impl StreamPlayerPreference {
+    /// All selectable player modes in UI order.
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Mpv, Self::Vlc, Self::Custom];
+
+    /// Stable canonical string key for Bencode persistence.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mpv => "mpv",
+            Self::Vlc => "vlc",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Human-readable label shown in Preferences.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (mpv / VLC)",
+            Self::Mpv => "mpv",
+            Self::Vlc => "VLC",
+            Self::Custom => "Custom command",
+        }
+    }
+
+    /// Parses a persisted string key, defaulting to [`Self::Auto`] on unknown values.
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mpv" => Self::Mpv,
+            "vlc" => Self::Vlc,
+            "custom" => Self::Custom,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Configurable columns for the main torrent table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TorrentColumn {
@@ -355,6 +404,10 @@ pub struct EngineSettings {
     pub visible_torrent_columns: Vec<TorrentColumn>,
     pub close_to_tray: bool,
     pub desktop_notifications: bool,
+    /// Preferred external media player for torrent streaming.
+    pub stream_player: StreamPlayerPreference,
+    /// Custom player command used when `stream_player == StreamPlayerPreference::Custom`.
+    pub stream_player_custom_cmd: String,
     pub labels: Vec<String>,
 }
 
@@ -403,6 +456,8 @@ impl Default for EngineSettings {
             visible_torrent_columns: TorrentColumn::DEFAULTS.to_vec(),
             close_to_tray: true,
             desktop_notifications: true,
+            stream_player: StreamPlayerPreference::Auto,
+            stream_player_custom_cmd: String::new(),
             labels: vec!["Books".to_owned(), "Linux".to_owned(), "Media".to_owned()],
         }
     }
@@ -547,6 +602,11 @@ impl EngineSettings {
         );
         insert_bool(&mut d, "close_to_tray", self.close_to_tray);
         insert_bool(&mut d, "desktop_notifications", self.desktop_notifications);
+        insert_str(&mut d, "stream_player", self.stream_player.as_str());
+        let custom_cmd = self.stream_player_custom_cmd.trim();
+        if !custom_cmd.is_empty() {
+            insert_str(&mut d, "stream_player_custom_cmd", custom_cmd);
+        }
 
         let cols: Vec<BencodeValue> = self
             .visible_columns()
@@ -700,6 +760,12 @@ impl EngineSettings {
         }
         if let Some(v) = get_bool(d, "desktop_notifications") {
             s.desktop_notifications = v;
+        }
+        if let Some(v) = get_str(d, "stream_player") {
+            s.stream_player = StreamPlayerPreference::from_str_lossy(v);
+        }
+        if let Some(v) = get_str(d, "stream_player_custom_cmd") {
+            s.stream_player_custom_cmd = v.trim().to_owned();
         }
 
         if let Some(list) = d
@@ -926,18 +992,24 @@ mod tests {
         assert!(!decoded.dark_mode);
         assert_eq!(decoded.ui_font_family, None);
         assert_eq!(decoded.ui_font_size, DEFAULT_UI_FONT_SIZE);
+        assert_eq!(decoded.stream_player, StreamPlayerPreference::Auto);
+        assert!(decoded.stream_player_custom_cmd.is_empty());
 
         // Custom font family, dark mode, and size round-trip cleanly.
         let custom = EngineSettings {
             dark_mode: true,
             ui_font_family: Some("Noto Sans".to_owned()),
             ui_font_size: 15,
+            stream_player: StreamPlayerPreference::Custom,
+            stream_player_custom_cmd: "mpv --fs {url}".to_owned(),
             ..EngineSettings::default()
         };
         let rt = EngineSettings::decode(&custom.encode());
         assert!(rt.dark_mode);
         assert_eq!(rt.ui_font_family.as_deref(), Some("Noto Sans"));
         assert_eq!(rt.ui_font_size, 15);
+        assert_eq!(rt.stream_player, StreamPlayerPreference::Custom);
+        assert_eq!(rt.stream_player_custom_cmd, "mpv --fs {url}");
 
         // Out-of-range font sizes clamp into 10..=18.
         assert_eq!(clamp_ui_font_size(0), MIN_UI_FONT_SIZE);

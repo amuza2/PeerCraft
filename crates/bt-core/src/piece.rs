@@ -1,4 +1,4 @@
-//! Piece selection (rarest-first), block slicing, and SHA-1 piece verification.
+//! Piece selection (rarest-first, sequential, streaming), block slicing, and SHA-1 verification.
 
 use crate::bitfield::Bitfield;
 use crate::engine::FilePriority;
@@ -14,6 +14,116 @@ pub struct BlockSpec {
     pub piece_index: u32,
     pub begin: u32,
     pub length: u32,
+}
+
+/// Per-torrent streaming priority window for watch-without-waiting playback.
+///
+/// Guides [`PiecePicker`] to prioritize:
+/// 1. `start_piece` (current playback cursor piece),
+/// 2. `head_pieces` and `tail_pieces` (container header/footer boundary pieces of the streamed file),
+/// 3. remaining lookahead window pieces in ascending order (clamped to `file_last_piece`),
+/// 4. normal file priority / rarest-first (or sequential) order for everything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamCursor {
+    /// Index of the file currently being streamed within the torrent's file list.
+    pub file_index: usize,
+    /// First piece overlapping the streamed file (inclusive).
+    pub file_first_piece: u32,
+    /// Last piece overlapping the streamed file (inclusive).
+    pub file_last_piece: u32,
+    /// Current playback cursor piece index.
+    pub start_piece: u32,
+    /// Number of sequential lookahead pieces starting at `start_piece` (inclusive).
+    pub window_pieces: u32,
+    /// Leading boundary pieces of the streamed file (e.g. MP4 `ftyp`/`moov`, MKV EBML header).
+    pub head_pieces: Vec<u32>,
+    /// Trailing boundary pieces of the streamed file (e.g. MP4 trailing `moov`, MKV cues).
+    pub tail_pieces: Vec<u32>,
+}
+
+impl StreamCursor {
+    /// Returns a sensible lookahead window in pieces (~16 MiB, clamped to `4..=64` pieces).
+    pub fn default_window_pieces(piece_length: u64) -> u32 {
+        let target_bytes: u64 = 16 * 1024 * 1024;
+        (target_bytes / piece_length.max(1)).clamp(4, 64) as u32
+    }
+
+    /// Builds a [`StreamCursor`] scoped to `file_index` in `info`, computing leading and trailing
+    /// boundary pieces for container headers/indices. Returns `None` if `file_index` is out of
+    /// bounds, empty (`length == 0`), or the torrent has no pieces.
+    pub fn for_file(info: &Info, file_index: usize, window_pieces: u32) -> Option<Self> {
+        let num_pieces = info.pieces.len();
+        if num_pieces == 0 {
+            return None;
+        }
+        let (file_start, file_len) = info.file_byte_range(file_index)?;
+        if file_len == 0 {
+            return None;
+        }
+        let piece_len = info.piece_length.max(1);
+        let max_piece = (num_pieces - 1) as u32;
+        let first_piece = ((file_start / piece_len) as u32).min(max_piece);
+        let last_piece = (((file_start.saturating_add(file_len - 1)) / piece_len) as u32)
+            .min(max_piece)
+            .max(first_piece);
+
+        let span = last_piece - first_piece + 1;
+        // Fetch up to ~2 MiB (1..=2 pieces) from the start and end of the file for container headers/footers.
+        let boundary_count = ((2 * 1024 * 1024) / piece_len).clamp(1, 2) as u32;
+        let head_count = boundary_count.min(span);
+        let head_pieces: Vec<u32> = (first_piece..first_piece + head_count).collect();
+
+        let tail_start = last_piece
+            .saturating_sub(boundary_count.saturating_sub(1))
+            .max(first_piece);
+        let tail_pieces: Vec<u32> = (tail_start..=last_piece)
+            .filter(|p| !head_pieces.contains(p))
+            .collect();
+
+        Some(Self {
+            file_index,
+            file_first_piece: first_piece,
+            file_last_piece: last_piece,
+            start_piece: first_piece,
+            window_pieces: window_pieces.max(1),
+            head_pieces,
+            tail_pieces,
+        })
+    }
+
+    /// Moves the playback cursor to `piece_index`, clamped to `[file_first_piece, file_last_piece]`.
+    /// Returns `true` if `start_piece` changed.
+    pub fn seek_to_piece(&mut self, piece_index: u32) -> bool {
+        let clamped = piece_index.clamp(self.file_first_piece, self.file_last_piece);
+        if clamped != self.start_piece {
+            self.start_piece = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves the playback cursor to the piece covering `file_offset` bytes into the streamed file.
+    /// Returns `true` if `start_piece` changed.
+    pub fn seek_to_file_offset(
+        &mut self,
+        file_start_byte: u64,
+        file_offset: u64,
+        piece_length: u64,
+    ) -> bool {
+        let piece_index =
+            (file_start_byte.saturating_add(file_offset) / piece_length.max(1)) as u32;
+        self.seek_to_piece(piece_index)
+    }
+
+    /// Inclusive end of the sequential lookahead window, clamped to `file_last_piece`.
+    fn lookahead_end_inclusive(&self, num_pieces: usize) -> u32 {
+        let max_valid = num_pieces.saturating_sub(1) as u32;
+        self.start_piece
+            .saturating_add(self.window_pieces.saturating_sub(1))
+            .min(self.file_last_piece)
+            .min(max_valid)
+    }
 }
 
 /// Splits a piece of `piece_size` bytes into sequential [`BlockSpec`] requests.
@@ -89,10 +199,175 @@ pub fn compute_piece_priorities(
     piece_prios
 }
 
-/// Pure rarest-first piece selector.
+/// Pure rarest-first, sequential, and streaming piece selector.
 pub struct PiecePicker;
 
 impl PiecePicker {
+    fn is_stream_candidate(
+        piece_idx: u32,
+        num_pieces: usize,
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        in_flight: Option<&Bitfield>,
+        piece_priorities: &[FilePriority],
+    ) -> bool {
+        let idx = piece_idx as usize;
+        if idx >= num_pieces {
+            return false;
+        }
+        let prio = piece_priorities
+            .get(idx)
+            .copied()
+            .unwrap_or(FilePriority::Normal);
+        prio != FilePriority::Skip
+            && !our_bitfield.has_piece(idx)
+            && peer_bitfield.has_piece(idx)
+            && in_flight.is_none_or(|inf| !inf.has_piece(idx))
+    }
+
+    fn select_from_stream_cursor(
+        cursor: &StreamCursor,
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        in_flight: Option<&Bitfield>,
+        piece_priorities: &[FilePriority],
+    ) -> Option<u32> {
+        let num_pieces = our_bitfield.num_pieces().min(peer_bitfield.num_pieces());
+        if num_pieces == 0 {
+            return None;
+        }
+
+        // 1. Current cursor piece.
+        if Self::is_stream_candidate(
+            cursor.start_piece,
+            num_pieces,
+            our_bitfield,
+            peer_bitfield,
+            in_flight,
+            piece_priorities,
+        ) {
+            return Some(cursor.start_piece);
+        }
+
+        // 2. Leading boundary (head) pieces of the streamed file.
+        for &p in &cursor.head_pieces {
+            if Self::is_stream_candidate(
+                p,
+                num_pieces,
+                our_bitfield,
+                peer_bitfield,
+                in_flight,
+                piece_priorities,
+            ) {
+                return Some(p);
+            }
+        }
+
+        // 3. Trailing boundary (tail) pieces of the streamed file.
+        for &p in &cursor.tail_pieces {
+            if Self::is_stream_candidate(
+                p,
+                num_pieces,
+                our_bitfield,
+                peer_bitfield,
+                in_flight,
+                piece_priorities,
+            ) {
+                return Some(p);
+            }
+        }
+
+        // 4. Remaining lookahead window pieces in ascending order.
+        let win_start = cursor.start_piece.saturating_add(1);
+        let win_end = cursor.lookahead_end_inclusive(num_pieces);
+        if win_start <= win_end {
+            for p in win_start..=win_end {
+                if Self::is_stream_candidate(
+                    p,
+                    num_pieces,
+                    our_bitfield,
+                    peer_bitfield,
+                    in_flight,
+                    piece_priorities,
+                ) {
+                    return Some(p);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Streaming-aware piece selector:
+    /// prioritizes **current cursor piece** -> **head/tail boundary pieces** ->
+    /// **lookahead window pieces** (ascending), then falls back to normal prioritized
+    /// sequential or rarest-first selection while strictly preserving `FilePriority::Skip`.
+    pub fn select_streaming(
+        cursor: &StreamCursor,
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        in_flight: &Bitfield,
+        availability: &[u32],
+        piece_priorities: &[FilePriority],
+        sequential_fallback: bool,
+    ) -> Option<u32> {
+        if let Some(p) = Self::select_from_stream_cursor(
+            cursor,
+            our_bitfield,
+            peer_bitfield,
+            Some(in_flight),
+            piece_priorities,
+        ) {
+            return Some(p);
+        }
+
+        if sequential_fallback {
+            Self::select_sequential_prioritized(
+                our_bitfield,
+                peer_bitfield,
+                in_flight,
+                piece_priorities,
+            )
+        } else {
+            Self::select_rarest_first_prioritized(
+                our_bitfield,
+                peer_bitfield,
+                in_flight,
+                availability,
+                piece_priorities,
+            )
+        }
+    }
+
+    /// Streaming-aware block-level endgame selector:
+    /// prioritizes any missing piece in the active streaming cursor/head/tail/lookahead window
+    /// (even if already in-flight so fast peers can assist slow peers on the playback frontier),
+    /// then falls back to [`Self::select_endgame_least_active`], strictly respecting `Skip`.
+    pub fn select_streaming_endgame(
+        cursor: &StreamCursor,
+        our_bitfield: &Bitfield,
+        peer_bitfield: &Bitfield,
+        piece_priorities: &[FilePriority],
+        active_workers: &[usize],
+    ) -> Option<u32> {
+        if let Some(p) = Self::select_from_stream_cursor(
+            cursor,
+            our_bitfield,
+            peer_bitfield,
+            None,
+            piece_priorities,
+        ) {
+            return Some(p);
+        }
+
+        Self::select_endgame_least_active(
+            our_bitfield,
+            peer_bitfield,
+            piece_priorities,
+            active_workers,
+        )
+    }
+
     /// Selects the rarest piece that:
     /// 1. We do not already have (`!our_bitfield.has_piece(i)`),
     /// 2. The candidate peer has (`peer_bitfield.has_piece(i)`),
@@ -592,6 +867,154 @@ mod tests {
         assert_eq!(
             PiecePicker::select_endgame_least_active(&ours_only_skip, &peer, &prios, &[1, 1, 1, 0]),
             None
+        );
+    }
+
+    #[test]
+    fn streaming_picker_prioritizes_cursor_head_tail_lookahead_and_handles_seeks() {
+        // 12-piece torrent; piece 8 is rarest (avail=1) and High priority,
+        // while streamed file spans pieces 0..=11 with cursor at 4, window=3 (4,5,6),
+        // head=[0, 1], tail=[11].
+        let num_pieces = 12;
+        let mut ours = Bitfield::new(num_pieces);
+        let mut peer = Bitfield::new(num_pieces);
+        for i in 0..num_pieces {
+            peer.set_piece(i);
+        }
+        let in_flight = Bitfield::new(num_pieces);
+        let avail = [10, 10, 9, 8, 10, 10, 10, 7, 1, 6, 5, 10];
+        let mut prios = vec![FilePriority::Normal; num_pieces];
+        prios[8] = FilePriority::High;
+        prios[2] = FilePriority::Skip;
+
+        let mut cursor = StreamCursor {
+            file_index: 0,
+            file_first_piece: 0,
+            file_last_piece: 11,
+            start_piece: 4,
+            window_pieces: 3,
+            head_pieces: vec![0, 1],
+            tail_pieces: vec![11],
+        };
+
+        // Expected order:
+        // 1. cursor start_piece (4)
+        // 2. head_pieces (0, 1)
+        // 3. tail_pieces (11)
+        // 4. remaining lookahead window (5, 6)
+        // 5. normal rarest-first / priority fallback: High piece 8 before Normal pieces (10, 9, 7, 3)
+        //    and NEVER Skip piece 2!
+        let expected_before_seek = [4u32, 0, 1, 11, 5, 6, 8];
+        for &exp in &expected_before_seek {
+            let picked = PiecePicker::select_streaming(
+                &cursor, &ours, &peer, &in_flight, &avail, &prios, false,
+            );
+            assert_eq!(picked, Some(exp));
+            ours.set_piece(exp as usize);
+        }
+
+        // Now seek cursor to piece 9 (window 3 -> 9, 10, 11; 11 already verified).
+        assert!(cursor.seek_to_piece(9));
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            Some(9)
+        );
+        ours.set_piece(9);
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            Some(10)
+        );
+        ours.set_piece(10);
+
+        // Next falls back to sequential (piece 3; piece 2 is Skip -> never picked!).
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            Some(3)
+        );
+        ours.set_piece(3);
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            Some(7)
+        );
+        ours.set_piece(7);
+        // Only Skip piece 2 remains -> must return None!
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            None
+        );
+    }
+
+    #[test]
+    fn streaming_cursor_respects_skip_file_bounds_and_endgame() {
+        use crate::metainfo::TorrentFile;
+
+        // Multi-file torrent:
+        // - file 0: 0..400 (pieces 0..=3)
+        // - file 1: 400..800 (pieces 4..=7)
+        let info = Info {
+            name: "series".to_owned(),
+            piece_length: 100,
+            pieces: vec![[0u8; 20]; 8],
+            private: false,
+            mode: FileMode::MultiFile {
+                files: vec![
+                    TorrentFile {
+                        length: 400,
+                        path: vec!["ep1.mkv".to_owned()],
+                    },
+                    TorrentFile {
+                        length: 400,
+                        path: vec!["ep2.mkv".to_owned()],
+                    },
+                ],
+            },
+        };
+
+        let mut cursor = StreamCursor::for_file(&info, 0, 6).expect("valid file 0");
+        assert_eq!(cursor.file_first_piece, 0);
+        assert_eq!(cursor.file_last_piece, 3);
+        assert_eq!(cursor.head_pieces, vec![0, 1]);
+        assert_eq!(cursor.tail_pieces, vec![2, 3]);
+
+        // Seeking past file 0's end clamps to file_last_piece (3).
+        cursor.seek_to_piece(7);
+        assert_eq!(cursor.start_piece, 3);
+
+        // If file 0 is Skip, streaming picker must NOT violate Skip isolation.
+        let ours = Bitfield::new(8);
+        let mut peer = Bitfield::new(8);
+        for i in 0..8 {
+            peer.set_piece(i);
+        }
+        let mut in_flight = Bitfield::new(8);
+        let avail = [5u32; 8];
+        let skip_file0 =
+            compute_piece_priorities(&info, &[FilePriority::Skip, FilePriority::Normal]);
+        assert_eq!(
+            PiecePicker::select_streaming(
+                &cursor,
+                &ours,
+                &peer,
+                &in_flight,
+                &avail,
+                &skip_file0,
+                true,
+            ),
+            Some(4)
+        );
+
+        // Streaming endgame selects cursor piece even while in-flight before falling back to least-active.
+        let normal_all = vec![FilePriority::Normal; 8];
+        in_flight.set_piece(3);
+        assert_eq!(
+            PiecePicker::select_streaming_endgame(
+                &cursor,
+                &ours,
+                &peer,
+                &normal_all,
+                &[0, 0, 0, 2, 0, 0, 0, 0],
+            ),
+            Some(3)
         );
     }
 }

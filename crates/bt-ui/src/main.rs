@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use bt_core::{
     create_torrent_bytes, CreateTorrentOptions, EngineCommand, EngineEvent, EngineSettings,
-    EngineSnapshot, Metainfo,
+    EngineSnapshot, InfoHash, Metainfo, StreamPlayerPreference,
 };
 use bt_engine::session::{default_session_path, default_settings_path, load_settings};
 use bt_engine::{EngineHandle, TorrentEngine};
 use bt_ui::app::{EngineBridge, PeercraftApp};
 use bt_ui::launch::parse_cli_args;
+use bt_ui::player::{ActivePlayerSession, MpvCommand, MpvPlayerState, PlayerLaunchError};
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -27,10 +28,12 @@ struct LiveEngineBridge {
     runtime: Option<Runtime>,
     handle: EngineHandle,
     events: broadcast::Receiver<EngineEvent>,
+    player_session: Option<ActivePlayerSession>,
 }
 
 impl Drop for LiveEngineBridge {
     fn drop(&mut self) {
+        self.player_session = None;
         if let Some(rt) = self.runtime.take() {
             let handle = self.handle.clone();
             let _ = rt.block_on(handle.shutdown_with_timeout(ENGINE_SHUTDOWN_WAIT));
@@ -106,6 +109,42 @@ impl EngineBridge for LiveEngineBridge {
         }
         let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         open::that_detached(&abs).map_err(|e| format!("{}: {e}", abs.display()))
+    }
+
+    fn launch_stream_player(
+        &mut self,
+        info_hash: InfoHash,
+        url: &str,
+        filename: &str,
+        pref: StreamPlayerPreference,
+        custom_cmd: &str,
+    ) -> Result<String, PlayerLaunchError> {
+        // Close any previous managed mpv session cleanly before launching a new stream.
+        if let Some(mut prev) = self.player_session.take() {
+            prev.stop_and_quit();
+        }
+        let (session, player_name) =
+            ActivePlayerSession::launch(info_hash, url, filename, pref, custom_cmd)?;
+        self.player_session = Some(session);
+        Ok(player_name)
+    }
+
+    fn player_ipc_state(&mut self) -> Option<MpvPlayerState> {
+        self.player_session
+            .as_ref()
+            .map(ActivePlayerSession::snapshot)
+    }
+
+    fn send_player_command(&mut self, cmd: MpvCommand) {
+        if let Some(ref session) = self.player_session {
+            session.send_command(cmd);
+        }
+    }
+
+    fn stop_player_session(&mut self) {
+        if let Some(mut session) = self.player_session.take() {
+            session.stop_and_quit();
+        }
     }
 
     fn torrent_magnet_uri(&self, info_hash: bt_core::InfoHash) -> Option<String> {
@@ -213,6 +252,7 @@ fn main() -> eframe::Result {
         runtime: Some(runtime),
         handle,
         events,
+        player_session: None,
     };
 
     let default_dir = std::env::current_dir()

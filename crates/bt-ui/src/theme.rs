@@ -1027,6 +1027,101 @@ pub fn table_cell_left(ui: &mut Ui, text: &str, is_selected: bool) -> Response {
     response
 }
 
+/// Renders a left-aligned proportional table cell with an optional right-pinned status badge
+/// (e.g. `"Streaming"`), clipping the label cleanly and snapping all coordinates to whole pixels.
+pub fn table_cell_left_with_badge(
+    ui: &mut Ui,
+    text: &str,
+    badge: Option<&str>,
+    is_selected: bool,
+    dark: bool,
+) -> Response {
+    let Some(badge_text) = badge else {
+        return table_cell_left(ui, text, is_selected);
+    };
+    let color = cell_text_color(ui, is_selected);
+    let body_size = body_font_size(ui);
+    let font = FontId::proportional(body_size);
+    let badge_font = FontId::proportional((body_size - 1.5).max(9.5));
+    let avail = Vec2::new(
+        ui.available_width().max(0.0),
+        ui.available_height().max(0.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(avail, Sense::hover());
+    let inner_w = (rect.width() - 2.0 * CELL_PAD_X).max(0.0);
+    if inner_w > 0.0 && ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (badge_fill, badge_fg, badge_stroke) = if is_selected {
+            (
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                SELECTION_FG,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+            )
+        } else if dark {
+            (
+                Color32::from_rgb(20, 74, 62),
+                Color32::from_rgb(138, 240, 206),
+                Color32::from_rgb(38, 128, 106),
+            )
+        } else {
+            (
+                Color32::from_rgb(220, 246, 237),
+                Color32::from_rgb(12, 98, 74),
+                Color32::from_rgb(122, 206, 178),
+            )
+        };
+        let badge_galley = painter.layout_no_wrap(badge_text.to_owned(), badge_font, badge_fg);
+        let badge_pad_x = 5.0;
+        let badge_w = (badge_galley.size().x + 2.0 * badge_pad_x).ceil();
+        let badge_h = (badge_galley.size().y + 3.0)
+            .ceil()
+            .min((rect.height() - 4.0).max(12.0));
+        let gap = 6.0;
+        let show_badge = inner_w >= badge_w + gap + 24.0;
+        let text_max_w = if show_badge {
+            (inner_w - badge_w - gap).max(0.0)
+        } else {
+            inner_w
+        };
+
+        let galley = layout_single_line_truncated(painter, text, font, color, text_max_w);
+        let text_pos = Pos2::new(
+            (rect.min.x + CELL_PAD_X).round(),
+            (rect.center().y - galley.size().y * 0.5).round(),
+        );
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.min.x + CELL_PAD_X, rect.min.y),
+            Pos2::new(
+                (rect.min.x + CELL_PAD_X + text_max_w).max(rect.min.x + CELL_PAD_X),
+                rect.max.y,
+            ),
+        )
+        .intersect(painter.clip_rect());
+        painter
+            .with_clip_rect(text_clip)
+            .galley(text_pos, galley, color);
+
+        if show_badge {
+            let bx = (rect.max.x - CELL_PAD_X - badge_w).round();
+            let by = (rect.center().y - badge_h * 0.5).round();
+            let pill = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(badge_w, badge_h));
+            painter.rect(
+                pill,
+                CornerRadius::same(3),
+                badge_fill,
+                Stroke::new(1.0_f32, badge_stroke),
+                egui::StrokeKind::Inside,
+            );
+            let btext_pos = Pos2::new(
+                (pill.min.x + badge_pad_x).round(),
+                (pill.center().y - badge_galley.size().y * 0.5).round(),
+            );
+            painter.galley(btext_pos, badge_galley, badge_fg);
+        }
+    }
+    response
+}
+
 /// Renders a right-aligned tabular/monospaced numeric table cell with `8px` horizontal padding
 /// and whole-pixel `(x, y)` galley snapping.
 pub fn table_cell_right(ui: &mut Ui, text: &str, is_selected: bool) {

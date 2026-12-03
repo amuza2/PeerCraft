@@ -305,6 +305,44 @@ impl Info {
         Some(self.piece_length.min(total - offset))
     }
 
+    /// Returns `(byte_offset, byte_length)` within the torrent's concatenated byte space
+    /// for `file_index`, or `None` if `file_index` is out of bounds.
+    pub fn file_byte_range(&self, file_index: usize) -> Option<(u64, u64)> {
+        match &self.mode {
+            FileMode::SingleFile { length } => {
+                if file_index == 0 {
+                    Some((0, *length))
+                } else {
+                    None
+                }
+            }
+            FileMode::MultiFile { files } => {
+                let mut offset = 0u64;
+                for (idx, file) in files.iter().enumerate() {
+                    if idx == file_index {
+                        return Some((offset, file.length));
+                    }
+                    offset = offset.saturating_add(file.length);
+                }
+                None
+            }
+        }
+    }
+
+    /// Returns the display/relative file name for `file_index`, or `None` if out of bounds.
+    pub fn file_name(&self, file_index: usize) -> Option<String> {
+        match &self.mode {
+            FileMode::SingleFile { .. } => {
+                if file_index == 0 {
+                    Some(self.name.clone())
+                } else {
+                    None
+                }
+            }
+            FileMode::MultiFile { files } => files.get(file_index).map(|f| f.path.join("/")),
+        }
+    }
+
     pub fn piece_hash(&self, index: usize) -> Option<&[u8; 20]> {
         self.pieces.get(index)
     }
