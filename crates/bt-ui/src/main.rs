@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use bt_core::{
     create_torrent_bytes, CreateTorrentOptions, EngineCommand, EngineEvent, EngineSettings,
@@ -17,10 +18,23 @@ use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
 
+const ENGINE_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct LiveEngineBridge {
-    runtime: Runtime,
+    runtime: Option<Runtime>,
     handle: EngineHandle,
     events: broadcast::Receiver<EngineEvent>,
+}
+
+impl Drop for LiveEngineBridge {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            let handle = self.handle.clone();
+            let _ = rt.block_on(handle.shutdown_with_timeout(ENGINE_SHUTDOWN_WAIT));
+            rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        }
+    }
 }
 
 impl EngineBridge for LiveEngineBridge {
@@ -52,9 +66,13 @@ impl EngineBridge for LiveEngineBridge {
 
     fn preview_magnet(&self, uri: &str) -> mpsc::Receiver<Result<(Metainfo, Vec<u8>), String>> {
         let (tx, rx) = mpsc::channel();
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.send(Err("engine runtime is shutting down".to_owned()));
+            return rx;
+        };
         let handle = self.handle.clone();
         let uri_owned = uri.to_owned();
-        self.runtime.spawn(async move {
+        rt.spawn(async move {
             let oneshot_rx = handle.preview_magnet(uri_owned);
             let res = match oneshot_rx.await {
                 Ok(r) => r,
@@ -159,8 +177,38 @@ fn main() -> eframe::Result {
     let handle = runtime
         .block_on(async { TorrentEngine::spawn_with_session(listen_port, Some(session_path)) });
     let events = handle.subscribe_events();
+
+    // Handle Ctrl+C (SIGINT) gracefully: flush session.bencode via bounded EngineCommand::Shutdown,
+    // ask the GUI viewport to close (bypassing minimize-to-tray), and force-exit if the native
+    // window event loop does not unwind within the grace window.
+    let force_exit = Arc::new(AtomicBool::new(false));
+    {
+        let force_exit_sig = Arc::clone(&force_exit);
+        let handle_sig = handle.clone();
+        let repaint_sig = Arc::clone(&repaint_ctx);
+        runtime.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                force_exit_sig.store(true, Ordering::Release);
+                if let Ok(guard) = repaint_sig.lock() {
+                    if let Some(ref ctx) = *guard {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx.request_repaint();
+                    }
+                }
+                let _ = handle_sig
+                    .shutdown_with_timeout(Duration::from_millis(2500))
+                    .await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+                std::process::exit(130);
+            }
+        });
+    }
+
     let bridge = LiveEngineBridge {
-        runtime,
+        runtime: Some(runtime),
         handle,
         events,
     };
@@ -200,6 +248,7 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(
                 PeercraftApp::new(cc, default_dir, initial_settings, Box::new(bridge))
+                    .with_shutdown_flag(force_exit)
                     .with_launch_inputs(initial_inputs, Some(ipc_rx))
                     .with_tray(&cc.egui_ctx, tray_icon_rgba),
             ))

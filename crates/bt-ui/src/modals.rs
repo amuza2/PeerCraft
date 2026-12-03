@@ -8,8 +8,10 @@ use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
-    CreateTorrentOptions, EncryptionMode, EngineCommand, EngineSettings, FilePriority, InfoHash,
-    ProxyType, TorrentProperties, TorrentSnapshot, TransportMode, PIECE_SIZE_CHOICES,
+    clamp_transfer_history_days, CreateTorrentOptions, EncryptionMode, EngineCommand,
+    EngineSettings, EngineSnapshot, FilePriority, InfoHash, ProxyType, TorrentProperties,
+    TorrentSnapshot, TransportMode, PIECE_SIZE_CHOICES, TRANSFER_HISTORY_ALL_TIME,
+    TRANSFER_HISTORY_PERIOD_CHOICES,
 };
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, RichText, Sense, Vec2,
@@ -28,6 +30,7 @@ pub enum PrefsTab {
     General,
     Connection,
     Bandwidth,
+    TransferHistory,
     BitTorrent,
     Queueing,
 }
@@ -38,28 +41,39 @@ impl PrefsTab {
             Self::General => "General",
             Self::Connection => "Connection",
             Self::Bandwidth => "Bandwidth",
+            Self::TransferHistory => "Transfer History",
             Self::BitTorrent => "BitTorrent",
             Self::Queueing => "Queueing",
         }
     }
 }
 
+/// Outcome returned from [`render_preferences_modal`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PrefsModalOutcome {
+    pub saved: bool,
+    pub theme_changed: bool,
+    pub reset_transfer_history: bool,
+}
+
 /// Renders the BitTorrent Classic Preferences window as a separate native OS viewport
-/// (draggable outside the main window). Returns `(saved, theme_changed)`.
+/// (draggable outside the main window).
 pub fn render_preferences_modal(
     ctx: &egui::Context,
     open: &mut bool,
     active_tab: &mut PrefsTab,
     settings: &mut EngineSettings,
+    snapshot: &EngineSnapshot,
     dark_mode: &mut bool,
     download_dir: &mut String,
-) -> (bool, bool) {
+) -> PrefsModalOutcome {
     if !*open {
-        return (false, false);
+        return PrefsModalOutcome::default();
     }
 
     let mut saved = false;
     let mut theme_changed = false;
+    let mut reset_transfer_history = false;
     let mut close_now = false;
     let dark = *dark_mode;
 
@@ -132,6 +146,7 @@ pub fn render_preferences_modal(
                             PrefsTab::General,
                             PrefsTab::Connection,
                             PrefsTab::Bandwidth,
+                            PrefsTab::TransferHistory,
                             PrefsTab::BitTorrent,
                             PrefsTab::Queueing,
                         ] {
@@ -201,19 +216,30 @@ pub fn render_preferences_modal(
                             render_connection_page(ui, settings, download_dir, dark)
                         }
                         PrefsTab::Bandwidth => render_bandwidth_page(ui, settings, dark),
+                        PrefsTab::TransferHistory => render_transfer_history_page(
+                            ui,
+                            settings,
+                            snapshot,
+                            dark,
+                            &mut reset_transfer_history,
+                        ),
                         PrefsTab::BitTorrent => render_bittorrent_page(ui, settings, dark),
                         PrefsTab::Queueing => render_queueing_page(ui, settings, dark),
                     });
             });
     });
 
-    if saved {
+    if saved || reset_transfer_history {
         ctx.request_repaint();
     }
     if close_now {
         *open = false;
     }
-    (saved, theme_changed)
+    PrefsModalOutcome {
+        saved,
+        theme_changed,
+        reset_transfer_history,
+    }
 }
 
 fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
@@ -620,6 +646,108 @@ fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark
                 });
                 ui.end_row();
             });
+    });
+}
+
+fn format_period_choice(days: u32) -> String {
+    match clamp_transfer_history_days(days) {
+        TRANSFER_HISTORY_ALL_TIME => "All".to_owned(),
+        1 => "1 day".to_owned(),
+        d => format!("{d} days"),
+    }
+}
+
+fn format_history_period_label(days: u32) -> String {
+    match clamp_transfer_history_days(days) {
+        TRANSFER_HISTORY_ALL_TIME => "All time".to_owned(),
+        1 => "Last 1 day".to_owned(),
+        d => format!("Last {d} days"),
+    }
+}
+
+fn render_transfer_history_page(
+    ui: &mut egui::Ui,
+    settings: &mut EngineSettings,
+    snapshot: &EngineSnapshot,
+    dark: bool,
+    reset_transfer_history: &mut bool,
+) {
+    let selected_days = clamp_transfer_history_days(settings.transfer_history_days);
+    settings.transfer_history_days = selected_days;
+
+    theme::modal_group_frame(dark).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::modal_section_title(ui, "Transfer Cap & History Period", dark);
+        egui::Grid::new("prefs_transfer_history_period_grid")
+            .num_columns(2)
+            .min_col_width(220.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Time Period (days):");
+                egui::ComboBox::from_id_salt("prefs_transfer_history_days_combo")
+                    .width(140.0)
+                    .selected_text(format_period_choice(selected_days))
+                    .show_ui(ui, |ui| {
+                        for &days in TRANSFER_HISTORY_PERIOD_CHOICES {
+                            ui.selectable_value(
+                                &mut settings.transfer_history_days,
+                                days,
+                                format_period_choice(days),
+                            );
+                        }
+                    });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(8.0);
+    let active_days = clamp_transfer_history_days(snapshot.history_period_days);
+    let uploaded = snapshot.history_uploaded_bytes;
+    let downloaded = snapshot.history_downloaded_bytes;
+    let combined = uploaded.saturating_add(downloaded);
+
+    theme::modal_group_frame(dark).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::modal_section_title(ui, "Usage history for selected period", dark);
+        egui::Grid::new("prefs_transfer_history_usage_grid")
+            .num_columns(2)
+            .min_col_width(220.0)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Uploaded:");
+                ui.label(RichText::new(format_bytes(uploaded)).monospace().strong());
+                ui.end_row();
+
+                ui.label("Downloaded:");
+                ui.label(RichText::new(format_bytes(downloaded)).monospace().strong());
+                ui.end_row();
+
+                ui.label("Uploaded + Downloaded:");
+                ui.label(RichText::new(format_bytes(combined)).monospace().strong());
+                ui.end_row();
+
+                ui.label("Time period:");
+                ui.label(RichText::new(format_history_period_label(active_days)).monospace());
+                ui.end_row();
+            });
+
+        if selected_days != active_days {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Click Apply or OK to recalculate usage totals for the selected period.",
+                )
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(theme::secondary_button("Reset History")).clicked() {
+                *reset_transfer_history = true;
+            }
+        });
     });
 }
 
@@ -2636,6 +2764,27 @@ mod tests {
         assert_eq!(
             sorted_file_indices(&snap, &files, &prios, col, asc),
             vec![2, 0, 1]
+        );
+    }
+
+    #[test]
+    fn transfer_history_period_labels_format_singular_plural_and_all_time() {
+        assert_eq!(format_period_choice(TRANSFER_HISTORY_ALL_TIME), "All");
+        assert_eq!(format_period_choice(1), "1 day");
+        assert_eq!(format_period_choice(31), "31 days");
+        assert_eq!(format_period_choice(365), "365 days");
+        assert_eq!(format_period_choice(999), "365 days");
+
+        assert_eq!(
+            format_history_period_label(TRANSFER_HISTORY_ALL_TIME),
+            "All time"
+        );
+        assert_eq!(format_history_period_label(1), "Last 1 day");
+        assert_eq!(format_history_period_label(31), "Last 31 days");
+        assert_eq!(format_history_period_label(365), "Last 365 days");
+        assert_eq!(
+            TRANSFER_HISTORY_PERIOD_CHOICES,
+            &[1, 7, 14, 31, 90, 365, TRANSFER_HISTORY_ALL_TIME]
         );
     }
 }

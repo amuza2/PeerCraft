@@ -12,9 +12,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bt_core::{
-    AddTorrentOptions, CreateTorrentOptions, EngineCommand, EngineEvent, EngineSettings,
-    EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo, PeerSnapshot, ProxyType,
-    TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+    clamp_transfer_history_days, AddTorrentOptions, CreateTorrentOptions, EngineCommand,
+    EngineEvent, EngineSettings, EngineSnapshot, FileMode, InfoHash, MagnetLink, Metainfo,
+    PeerSnapshot, ProxyType, TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
@@ -274,6 +274,7 @@ pub struct PeercraftApp {
     window_hidden: bool,
     hidden_since: Option<Instant>,
     quitting: bool,
+    external_shutdown: Arc<AtomicBool>,
 }
 
 impl PeercraftApp {
@@ -347,7 +348,15 @@ impl PeercraftApp {
             window_hidden: false,
             hidden_since: None,
             quitting: false,
+            external_shutdown: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Attaches an external shutdown flag (e.g. triggered by `SIGINT` / `Ctrl+C`) so window
+    /// close requests bypass minimize-to-tray and terminate the UI cleanly.
+    pub fn with_shutdown_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.external_shutdown = flag;
+        self
     }
 
     /// Spawns the native Linux StatusNotifierItem tray icon if supported by the desktop session.
@@ -2661,18 +2670,27 @@ impl PeercraftApp {
             self.bridge.send_command(cmd);
         }
 
-        let (prefs_saved, theme_changed) = render_preferences_modal(
+        let prefs_outcome = render_preferences_modal(
             ctx,
             &mut self.show_preferences_modal,
             &mut self.prefs_tab,
             &mut self.settings,
+            &self.ui.snapshot,
             &mut self.dark_mode,
             &mut self.download_dir_input,
         );
-        if theme_changed {
+        if prefs_outcome.theme_changed {
             self.apply_theme(ctx);
         }
-        if prefs_saved {
+        if prefs_outcome.reset_transfer_history {
+            self.ui.snapshot.history_downloaded_bytes = 0;
+            self.ui.snapshot.history_uploaded_bytes = 0;
+            self.bridge
+                .send_command(EngineCommand::ResetTransferHistory);
+        }
+        if prefs_outcome.saved {
+            self.settings.transfer_history_days =
+                clamp_transfer_history_days(self.settings.transfer_history_days);
             self.ui.default_download_dir = PathBuf::from(self.download_dir_input.trim());
             self.bridge
                 .send_command(EngineCommand::UpdateSettings(Box::new(
@@ -2980,12 +2998,16 @@ impl eframe::App for PeercraftApp {
         self.drain_tray_commands(ctx);
         self.update_tray_tooltip();
 
+        let external_quit = self.external_shutdown.load(Ordering::Acquire);
+        if external_quit && !self.quitting {
+            self.request_quit(ctx);
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
             self.request_quit(ctx);
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             let tray_available = self.tray.as_ref().is_some_and(TrayController::is_running);
-            if !self.quitting && self.settings.close_to_tray && tray_available {
+            if !self.quitting && !external_quit && self.settings.close_to_tray && tray_available {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(ctx);
             } else if !self.quitting {
@@ -3016,6 +3038,16 @@ impl eframe::App for PeercraftApp {
             1000
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.quitting {
+            self.quitting = true;
+            if let Some(ref tray) = self.tray {
+                tray.shutdown();
+            }
+            self.bridge.send_command(EngineCommand::Shutdown);
+        }
     }
 }
 

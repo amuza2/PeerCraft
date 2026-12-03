@@ -9,6 +9,7 @@ pub mod creator;
 pub mod engine;
 pub mod extension;
 pub mod geoip;
+pub mod history;
 pub mod magnet;
 pub mod metainfo;
 pub mod peer;
@@ -29,6 +30,11 @@ pub use engine::{
     PeerSnapshot, TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
 pub use geoip::lookup_country;
+pub use history::{
+    clamp_transfer_history_days, utc_day_index, TransferHistory, DEFAULT_TRANSFER_HISTORY_DAYS,
+    MAX_TRANSFER_HISTORY_DAYS, SECONDS_PER_DAY, TRANSFER_HISTORY_ALL_TIME,
+    TRANSFER_HISTORY_PERIOD_CHOICES,
+};
 pub use magnet::{MagnetError, MagnetLink};
 pub use metainfo::{
     build_magnet_uri, export_torrent_bytes, FileMode, Info, Metainfo, MetainfoError, TorrentFile,

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
-    bencode, BencodeValue, EngineSettings, FilePriority, TorrentPriority, TorrentStatus,
-    TransportMode,
+    bencode, utc_day_index, BencodeValue, EngineSettings, FilePriority, TorrentPriority,
+    TorrentStatus, TransferHistory, TransportMode,
 };
 
 fn now_unix_secs() -> u64 {
@@ -17,7 +17,7 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Full persisted session state in `session.bencode` (torrents + warm DHT seed nodes + dead tracker / bad peer backoff).
+/// Full persisted session state in `session.bencode` (torrents + warm DHT seed nodes + dead tracker / bad peer backoff + transfer history).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionState {
     pub torrents: Vec<SavedTorrent>,
@@ -29,6 +29,12 @@ pub struct SessionState {
     pub bad_peer_cooldowns: Vec<(IpAddr, u32, u64)>,
     /// Optional persisted peer transport preference (`prefer_utp`, `prefer_tcp`, `tcp_only`, `utp_only`).
     pub transport_mode: Option<TransportMode>,
+    /// Rolling daily transfer ledger mapping UTC day index (`unix_secs / 86_400`) to `(downloaded_bytes, uploaded_bytes)`, pruned to at most 365 days.
+    pub transfer_history: BTreeMap<u64, (u64, u64)>,
+    /// Persistent multi-year all-time downloaded payload bytes (preserved even after >365-day daily buckets are pruned).
+    pub all_time_downloaded_bytes: u64,
+    /// Persistent multi-year all-time uploaded payload bytes (preserved even after >365-day daily buckets are pruned).
+    pub all_time_uploaded_bytes: u64,
 }
 
 /// One persisted torrent entry in `session.bencode`.
@@ -111,11 +117,15 @@ pub fn save_session(path: &Path, entries: &[SavedTorrent]) -> Result<(), std::io
             dead_trackers: Vec::new(),
             bad_peer_cooldowns: Vec::new(),
             transport_mode: None,
+            transfer_history: BTreeMap::new(),
+            all_time_downloaded_bytes: 0,
+            all_time_uploaded_bytes: 0,
         },
     )
 }
 
-/// Persists torrents, warm DHT node addresses, dead tracker backoffs, and active bad-peer cooldowns atomically to `path`.
+/// Persists torrents, warm DHT node addresses, dead tracker backoffs, active bad-peer cooldowns,
+/// and rolling daily transfer history atomically to `path`.
 pub fn save_session_state(path: &Path, state: &SessionState) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -169,6 +179,39 @@ pub fn save_session_state(path: &Path, state: &SessionState) -> Result<(), std::
         root.insert(
             b"transport_mode".to_vec(),
             BencodeValue::Bytes(mode.as_str().as_bytes().to_vec()),
+        );
+    }
+    let mut pruned_history = TransferHistory::from_parts(
+        state.transfer_history.clone(),
+        Some(state.all_time_downloaded_bytes),
+        Some(state.all_time_uploaded_bytes),
+    );
+    pruned_history.prune(utc_day_index(now_secs));
+    if !pruned_history.buckets().is_empty() {
+        let rows: Vec<BencodeValue> = pruned_history
+            .buckets()
+            .iter()
+            .map(|(&day, &(down, up))| {
+                BencodeValue::List(vec![
+                    BencodeValue::Int(day.min(i64::MAX as u64) as i64),
+                    BencodeValue::Int(down.min(i64::MAX as u64) as i64),
+                    BencodeValue::Int(up.min(i64::MAX as u64) as i64),
+                ])
+            })
+            .collect();
+        root.insert(b"transfer_history".to_vec(), BencodeValue::List(rows));
+    }
+    let (all_down, all_up) = pruned_history.all_time_totals();
+    if all_down > 0 {
+        root.insert(
+            b"all_time_downloaded_bytes".to_vec(),
+            BencodeValue::Int(all_down.min(i64::MAX as u64) as i64),
+        );
+    }
+    if all_up > 0 {
+        root.insert(
+            b"all_time_uploaded_bytes".to_vec(),
+            BencodeValue::Int(all_up.min(i64::MAX as u64) as i64),
         );
     }
 
@@ -286,7 +329,7 @@ pub fn load_session(path: &Path) -> Vec<SavedTorrent> {
     load_session_state(path).torrents
 }
 
-/// Loads full session state (torrents + warm DHT nodes + active backoffs) from `path`.
+/// Loads full session state (torrents + warm DHT nodes + active backoffs + transfer history) from `path`.
 /// Backwards-compatible with legacy list-only and older dict `session.bencode` files.
 pub fn load_session_state(path: &Path) -> SessionState {
     let Ok(bytes) = fs::read(path) else {
@@ -357,12 +400,57 @@ pub fn load_session_state(path: &Path) -> SessionState {
             .get(b"transport_mode".as_slice())
             .and_then(BencodeValue::as_str)
             .map(TransportMode::from_str_lossy);
+        let raw_history: BTreeMap<u64, (u64, u64)> = root
+            .get(b"transfer_history".as_slice())
+            .and_then(BencodeValue::as_list)
+            .map(|l| {
+                let mut map = BTreeMap::new();
+                for entry in l {
+                    let Some(items) = entry.as_list() else {
+                        continue;
+                    };
+                    let (Some(day_i64), Some(down_i64), Some(up_i64)) = (
+                        items.first().and_then(BencodeValue::as_int),
+                        items.get(1).and_then(BencodeValue::as_int),
+                        items.get(2).and_then(BencodeValue::as_int),
+                    ) else {
+                        continue;
+                    };
+                    if day_i64 < 0 || down_i64 < 0 || up_i64 < 0 {
+                        continue;
+                    }
+                    let day = day_i64 as u64;
+                    let down = down_i64 as u64;
+                    let up = up_i64 as u64;
+                    if down > 0 || up > 0 {
+                        let slot = map.entry(day).or_insert((0u64, 0u64));
+                        slot.0 = slot.0.saturating_add(down);
+                        slot.1 = slot.1.saturating_add(up);
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
+        let saved_all_down = root
+            .get(b"all_time_downloaded_bytes".as_slice())
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u64::try_from(v).ok());
+        let saved_all_up = root
+            .get(b"all_time_uploaded_bytes".as_slice())
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u64::try_from(v).ok());
+        let mut history = TransferHistory::from_parts(raw_history, saved_all_down, saved_all_up);
+        history.prune(utc_day_index(now_secs));
+        let (all_time_downloaded_bytes, all_time_uploaded_bytes) = history.all_time_totals();
         return SessionState {
             torrents: decode_torrents(&list),
             dht_nodes: nodes,
             dead_trackers,
             bad_peer_cooldowns,
             transport_mode,
+            transfer_history: history.into_buckets(),
+            all_time_downloaded_bytes,
+            all_time_uploaded_bytes,
         };
     } else {
         return SessionState::default();
@@ -374,6 +462,9 @@ pub fn load_session_state(path: &Path) -> SessionState {
         dead_trackers: Vec::new(),
         bad_peer_cooldowns: Vec::new(),
         transport_mode: None,
+        transfer_history: BTreeMap::new(),
+        all_time_downloaded_bytes: 0,
+        all_time_uploaded_bytes: 0,
     }
 }
 
@@ -611,6 +702,9 @@ mod tests {
             dead_trackers: vec![("udp://dead.example:6969/announce".to_owned(), future_until)],
             bad_peer_cooldowns: vec![("198.51.100.7".parse().unwrap(), 2, future_until)],
             transport_mode: Some(TransportMode::PreferTcp),
+            transfer_history: BTreeMap::new(),
+            all_time_downloaded_bytes: 0,
+            all_time_uploaded_bytes: 0,
         };
         save_session_state(&path, &state).unwrap();
         let loaded = load_session_state(&path);
@@ -618,6 +712,7 @@ mod tests {
         assert_eq!(loaded.dead_trackers, state.dead_trackers);
         assert_eq!(loaded.bad_peer_cooldowns, state.bad_peer_cooldowns);
         assert_eq!(loaded.transport_mode, Some(TransportMode::PreferTcp));
+        assert!(loaded.transfer_history.is_empty());
         assert!(loaded.torrents.is_empty());
 
         // Legacy list-format session file without dict wrapper must load with empty tables.
@@ -628,6 +723,7 @@ mod tests {
         assert!(legacy.dead_trackers.is_empty());
         assert!(legacy.bad_peer_cooldowns.is_empty());
         assert_eq!(legacy.transport_mode, None);
+        assert!(legacy.transfer_history.is_empty());
         assert!(legacy.torrents.is_empty());
 
         let _ = fs::remove_file(&path);
@@ -653,6 +749,9 @@ mod tests {
             dead_trackers: Vec::new(),
             bad_peer_cooldowns: vec![(active_ip, 3, active_until), (expired_ip, 1, expired_until)],
             transport_mode: None,
+            transfer_history: BTreeMap::new(),
+            all_time_downloaded_bytes: 0,
+            all_time_uploaded_bytes: 0,
         };
         save_session_state(&path, &state).unwrap();
 
@@ -704,6 +803,89 @@ mod tests {
         let legacy = load_session_state(&path);
         assert!(legacy.bad_peer_cooldowns.is_empty());
         assert_eq!(legacy.transport_mode, None);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_transfer_history_roundtrip_pruning_and_legacy_compat() {
+        let path = std::env::temp_dir().join(format!(
+            "peercraft-session-transfer-history-{}.bencode",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let today = utc_day_index(now_unix_secs());
+        let mut buckets = BTreeMap::new();
+        buckets.insert(today, (1_500_000, 750_000));
+        buckets.insert(today.saturating_sub(10), (500_000, 250_000));
+        buckets.insert(today.saturating_sub(364), (10_000, 5_000));
+        // Older than 365 days (must be pruned on save).
+        buckets.insert(today.saturating_sub(365), (999_999, 888_888));
+
+        let state = SessionState {
+            transfer_history: buckets,
+            all_time_downloaded_bytes: 50_000_000,
+            all_time_uploaded_bytes: 25_000_000,
+            ..SessionState::default()
+        };
+        save_session_state(&path, &state).unwrap();
+
+        let loaded = load_session_state(&path);
+        assert_eq!(loaded.transfer_history.len(), 3);
+        assert_eq!(
+            loaded.transfer_history.get(&today),
+            Some(&(1_500_000, 750_000))
+        );
+        assert_eq!(
+            loaded.transfer_history.get(&today.saturating_sub(10)),
+            Some(&(500_000, 250_000))
+        );
+        assert_eq!(
+            loaded.transfer_history.get(&today.saturating_sub(364)),
+            Some(&(10_000, 5_000))
+        );
+        assert!(!loaded
+            .transfer_history
+            .contains_key(&today.saturating_sub(365)));
+        // Multi-year all-time totals persist intact even when >365-day daily buckets are pruned.
+        assert_eq!(loaded.all_time_downloaded_bytes, 50_000_000);
+        assert_eq!(loaded.all_time_uploaded_bytes, 25_000_000);
+
+        // Older session.bencode with `transfer_history` buckets but NO all-time keys seeds
+        // all-time totals from existing daily buckets (including >365-day buckets before pruning).
+        let mut root = BTreeMap::new();
+        root.insert(b"torrents".to_vec(), BencodeValue::List(Vec::new()));
+        root.insert(
+            b"transfer_history".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::List(vec![
+                    BencodeValue::Int(today.saturating_sub(400) as i64),
+                    BencodeValue::Int(123_456),
+                    BencodeValue::Int(654_321),
+                ]),
+                BencodeValue::List(vec![
+                    BencodeValue::Int(today as i64),
+                    BencodeValue::Int(4_096),
+                    BencodeValue::Int(2_048),
+                ]),
+            ]),
+        );
+        fs::write(&path, BencodeValue::Dict(root).encode()).unwrap();
+        let pruned = load_session_state(&path);
+        assert_eq!(pruned.transfer_history.len(), 1);
+        assert_eq!(pruned.transfer_history.get(&today), Some(&(4_096, 2_048)));
+        assert_eq!(pruned.all_time_downloaded_bytes, 123_456 + 4_096);
+        assert_eq!(pruned.all_time_uploaded_bytes, 654_321 + 2_048);
+
+        // Legacy session.bencode without `transfer_history` or all-time keys loads cleanly with zeros.
+        let mut legacy_dict = BTreeMap::new();
+        legacy_dict.insert(b"torrents".to_vec(), BencodeValue::List(Vec::new()));
+        fs::write(&path, BencodeValue::Dict(legacy_dict).encode()).unwrap();
+        let legacy = load_session_state(&path);
+        assert!(legacy.transfer_history.is_empty());
+        assert_eq!(legacy.all_time_downloaded_bytes, 0);
+        assert_eq!(legacy.all_time_uploaded_bytes, 0);
 
         let _ = fs::remove_file(&path);
     }

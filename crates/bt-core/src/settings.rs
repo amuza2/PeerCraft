@@ -4,6 +4,9 @@
 use std::collections::BTreeMap;
 
 use crate::bencode::{self, BencodeValue};
+use crate::history::{
+    clamp_transfer_history_days, DEFAULT_TRANSFER_HISTORY_DAYS, MAX_TRANSFER_HISTORY_DAYS,
+};
 
 /// Proxy protocol type for `Preferences -> Connection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,7 +119,7 @@ pub struct EngineSettings {
     pub proxy_username: String,
     pub proxy_password: String,
 
-    // Bandwidth (0 = unlimited)
+    // Bandwidth (0 = unlimited) & Transfer History
     pub max_upload_kbps: u64,
     pub alt_upload_when_not_downloading: bool,
     pub alt_upload_kbps: u64,
@@ -124,6 +127,8 @@ pub struct EngineSettings {
     pub max_global_connections: usize,
     pub max_peers_per_torrent: usize,
     pub upload_slots_per_torrent: usize,
+    /// Rolling window in days (`1..=365`), or `0` ([`crate::TRANSFER_HISTORY_ALL_TIME`]) for all-time totals.
+    pub transfer_history_days: u32,
 
     // Queueing (0 = unlimited)
     pub max_active_downloads: usize,
@@ -170,6 +175,7 @@ impl Default for EngineSettings {
             max_global_connections: 200,
             max_peers_per_torrent: 50,
             upload_slots_per_torrent: 4,
+            transfer_history_days: DEFAULT_TRANSFER_HISTORY_DAYS,
 
             max_active_downloads: 3,
             max_active_seeds: 5,
@@ -242,6 +248,11 @@ impl EngineSettings {
             &mut d,
             "upload_slots_per_torrent",
             self.upload_slots_per_torrent as i64,
+        );
+        insert_i64(
+            &mut d,
+            "transfer_history_days",
+            i64::from(clamp_transfer_history_days(self.transfer_history_days)),
         );
         insert_i64(
             &mut d,
@@ -352,6 +363,9 @@ impl EngineSettings {
         }
         if let Some(v) = get_i64(d, "upload_slots_per_torrent") {
             s.upload_slots_per_torrent = v.max(0) as usize;
+        }
+        if let Some(v) = get_i64(d, "transfer_history_days") {
+            s.transfer_history_days = v.clamp(0, i64::from(MAX_TRANSFER_HISTORY_DAYS)) as u32;
         }
         if let Some(v) = get_i64(d, "max_active_downloads") {
             s.max_active_downloads = v.max(0) as usize;
@@ -529,6 +543,7 @@ mod tests {
             max_upload_kbps: 500,
             alt_upload_when_not_downloading: true,
             alt_upload_kbps: 1200,
+            transfer_history_days: 90,
             enable_dht_new_torrents: false,
             limit_local_peer_bandwidth: true,
             proxy_type: ProxyType::Socks5,
@@ -541,6 +556,40 @@ mod tests {
         let encoded = s.encode();
         let decoded = EngineSettings::decode(&encoded);
         assert_eq!(decoded, s);
+    }
+
+    #[test]
+    fn transfer_history_days_defaults_and_clamps() {
+        // Legacy bencode dictionary missing `transfer_history_days` defaults to 31.
+        let mut legacy = BTreeMap::new();
+        insert_i64(&mut legacy, "listen_port", 6881);
+        let decoded = EngineSettings::decode(&BencodeValue::Dict(legacy).encode());
+        assert_eq!(decoded.transfer_history_days, 31);
+
+        // `0` (`TRANSFER_HISTORY_ALL_TIME`) round-trips cleanly.
+        let all_time = EngineSettings {
+            transfer_history_days: 0,
+            ..EngineSettings::default()
+        };
+        assert_eq!(
+            EngineSettings::decode(&all_time.encode()).transfer_history_days,
+            0
+        );
+
+        // Negative values clamp to `0` (All time), values > 365 clamp to `365`.
+        let mut negative = BTreeMap::new();
+        insert_i64(&mut negative, "transfer_history_days", -5);
+        assert_eq!(
+            EngineSettings::decode(&BencodeValue::Dict(negative).encode()).transfer_history_days,
+            0
+        );
+
+        let mut too_large = BTreeMap::new();
+        insert_i64(&mut too_large, "transfer_history_days", 1000);
+        assert_eq!(
+            EngineSettings::decode(&BencodeValue::Dict(too_large).encode()).transfer_history_days,
+            365
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use crate::bitfield::Bitfield;
+use crate::history::DEFAULT_TRANSFER_HISTORY_DAYS;
 use crate::metainfo::Metainfo;
 use crate::settings::{EngineSettings, TorrentProperties};
 use crate::sha1::InfoHash;
@@ -139,6 +140,9 @@ pub enum EngineCommand {
     },
     /// Updates global engine settings (Connection, Bandwidth, BitTorrent, Labels).
     UpdateSettings(Box<EngineSettings>),
+    /// Clears all recorded daily transfer history buckets, resets active period totals to `0`,
+    /// and persists the cleared ledger immediately.
+    ResetTransferHistory,
     /// Disconnects a specific peer (`ip:port`) from a torrent.
     DisconnectPeer {
         info_hash: InfoHash,
@@ -327,7 +331,7 @@ impl TorrentSnapshot {
 }
 
 /// Read-only snapshot of the entire engine state.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EngineSnapshot {
     pub torrents: Vec<TorrentSnapshot>,
     /// Number of active nodes in the DHT routing table (0 if DHT is disabled).
@@ -350,6 +354,32 @@ pub struct EngineSnapshot {
     pub overhead_down_rate_bps: u64,
     /// Live global wire overhead upload rate (bytes/sec).
     pub overhead_up_rate_bps: u64,
+    /// Persistent downloaded bytes across `history_period_days` (or all-time when `0`).
+    pub history_downloaded_bytes: u64,
+    /// Persistent uploaded bytes across `history_period_days` (or all-time when `0`).
+    pub history_uploaded_bytes: u64,
+    /// Active transfer history period in days (`1..=365`, or `0` for all time).
+    pub history_period_days: u32,
+}
+
+impl Default for EngineSnapshot {
+    fn default() -> Self {
+        Self {
+            torrents: Vec::new(),
+            dht_nodes: 0,
+            payload_down_bytes: 0,
+            payload_up_bytes: 0,
+            overhead_down_bytes: 0,
+            overhead_up_bytes: 0,
+            payload_down_rate_bps: 0,
+            payload_up_rate_bps: 0,
+            overhead_down_rate_bps: 0,
+            overhead_up_rate_bps: 0,
+            history_downloaded_bytes: 0,
+            history_uploaded_bytes: 0,
+            history_period_days: DEFAULT_TRANSFER_HISTORY_DAYS,
+        }
+    }
 }
 
 /// Events emitted by the engine to observers (UI, logger, CLI).

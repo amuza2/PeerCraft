@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use bt_core::{EngineCommand, EngineEvent, FileMode, Metainfo, TorrentStatus};
 use bt_engine::TorrentEngine;
@@ -150,6 +151,10 @@ async fn run_download(path: &Path, out_dir: PathBuf, port: u16) -> Result<(), St
 
     loop {
         tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\n[cli] interrupted (Ctrl+C), shutting down...");
+                break;
+            }
             ev = events.recv() => {
                 match ev {
                     Ok(EngineEvent::TorrentAdded(hash)) => {
@@ -203,12 +208,11 @@ async fn run_download(path: &Path, out_dir: PathBuf, port: u16) -> Result<(), St
         }
     }
 
-    let _ = engine.send(EngineCommand::Shutdown).await;
+    let _ = engine.shutdown_with_timeout(Duration::from_secs(2)).await;
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cmd = match parse_args(env::args()) {
         Ok(c) => c,
         Err(msg) => {
@@ -228,7 +232,17 @@ async fn main() -> ExitCode {
             torrent_path,
             out_dir,
             port,
-        } => run_download(&torrent_path, out_dir, port).await,
+        } => match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => {
+                let res = rt.block_on(run_download(&torrent_path, out_dir, port));
+                rt.shutdown_timeout(Duration::from_secs(2));
+                res
+            }
+            Err(err) => Err(format!("failed to start async runtime: {err}")),
+        },
     };
 
     match result {
@@ -246,32 +260,29 @@ mod tests {
 
     #[test]
     fn parses_inspect_and_download_args() {
-        let cmd =
-            parse_args(["peercraft-cli", "inspect", "demo.torrent"].map(str::to_owned)).unwrap();
+        let cmd = parse_args(["peercraft-cli".into(), "inspect".into(), "a.torrent".into()])
+            .expect("inspect args");
         assert_eq!(
             cmd,
             CliCommand::Inspect {
-                torrent_path: PathBuf::from("demo.torrent")
+                torrent_path: PathBuf::from("a.torrent")
             }
         );
 
-        let cmd = parse_args(
-            [
-                "peercraft-cli",
-                "download",
-                "demo.torrent",
-                "--out",
-                "/tmp/out",
-                "--port",
-                "7000",
-            ]
-            .map(str::to_owned),
-        )
-        .unwrap();
+        let cmd = parse_args([
+            "peercraft-cli".into(),
+            "download".into(),
+            "a.torrent".into(),
+            "--out".into(),
+            "/tmp/out".into(),
+            "-p".into(),
+            "7000".into(),
+        ])
+        .expect("download args");
         assert_eq!(
             cmd,
             CliCommand::Download {
-                torrent_path: PathBuf::from("demo.torrent"),
+                torrent_path: PathBuf::from("a.torrent"),
                 out_dir: PathBuf::from("/tmp/out"),
                 port: 7000,
             }
