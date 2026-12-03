@@ -5,6 +5,64 @@ All notable changes to **PeerCraft** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Protocol & Networking (`bt-core`, `bt-net`)**
+  - **IPv6 Dual-Stack & Multi-Address Fallback:** Full multi-address DNS resolution (`order_resolved_addrs`, `resolve_tracker_addrs`) with IPv6/IPv4 family interleaving, `IPV6_V6ONLY` UDP announce/scrape fallback, and bounded per-address HTTP/HTTPS tracker dialing fallback for IPv4-only hosts.
+  - **Message Stream Encryption (MSE/PE):** RC4 encrypted peer handshakes with automatic plaintext fallback.
+  - **Proxy Support:** SOCKS5 and HTTP proxying with leak suppression (direct hostname routing through the proxy without local DNS resolution, plus UDP tracker blocking when proxied).
+  - **BEP 55 & Port Mapping:** `ut_holepunch` peer hole-punching support alongside UDP UPnP / NAT-PMP port mapping.
+  - **Block-Level Endgame:** Fine-grained block-level endgame request and cancellation handling.
+- **Engine (`bt-engine`)**
+  - Persistent transfer usage history with daily tracking, configurable rolling day windows, an **All** (all-time) option, and `ResetTransferHistory`.
+  - Preferences wiring and torrent `added_at` / `completed_at` timestamps.
+  - Coordinator `biased;` `tokio::select!` scheduling with `MissedTickBehavior::Skip`, worker panic reaping, slow-tick (`> 2s`) watchdog diagnostics, and `EngineHandle::shutdown_with_timeout`.
+- **Desktop Client (`bt-ui`) & CLI (`bt-cli`)**
+  - **Keyboard Navigation & Shortcuts:** `ArrowUp`/`ArrowDown`/`Home`/`End` with auto-scroll, `Space` (Pause/Resume), `Delete` (Remove), `Ctrl+F` / `/` (Search), `Ctrl+O` (Add `.torrent`), `Ctrl+M` (Add Magnet/URL), `Ctrl+,` (Preferences), and `Escape` to close modals/child viewports or clear search.
+  - **Typography & Font Picker:** System UI font and font-size selector in **Preferences** with live switching and proportional row scaling.
+  - **Customizable Columns:** Right-click table header menu to show/hide torrent columns (with **Reset Columns**), plus a dynamically stretching `Name` column.
+  - **Custom Toolbar Icons:** Redesigned vector icons for **Add Magnet/URL**, **Create Torrent**, **Preferences**, and a state-aware **Sun / Crescent Moon** theme toggle.
+
+### Changed
+- **Desktop UI Polish (`bt-ui`)**
+  - Refined Light and Dark themes with `1px` hairline borders, even `24px` table/sidebar rows, higher-contrast text with pixel-snapped galley alignment, and header-only column resize dividers.
+  - Upgraded the **Status** column to inline progress bars (`Seeding`, `Finished`, `Downloading %`, `Paused`/`Stopped`), organized the **Info** tab into a 3-column `egui::Grid`, and standardized all modals (`Preferences`, `Add Torrent`, `Add Magnet`, `Properties`, `Create Torrent`, `Remove`, `Labels`, `About`) with `egui::Grid`-aligned forms.
+- **Off-Loop Persistence & Hashing (`bt-engine`)**
+  - Moved SHA-1 piece verification, disk writes, `session.bencode` persistence (`SessionPersister`), and data deletion off the coordinator loop onto `spawn_blocking`.
+- **Graceful Shutdown (`bt-engine`, `bt-ui`, `bt-cli`)**
+  - Replaced the library-level `tokio::signal::ctrl_c()` handler in `bt-engine` with application-level `Ctrl+C` (`SIGINT`) handling and bounded `shutdown_timeout` runtime teardown.
+
+### Fixed
+- Eliminated `lock_settings` ↔ `lock_state` and `lock_banned` ↔ `lock_state` AB-BA mutex deadlocks that could freeze the coordinator loop while leaving the UI responsive.
+- Fixed `Ctrl+C` (`SIGINT`) and window-close hangs caused by swallowed signals and unbounded `tokio::runtime::Runtime` drops.
+- Fixed table column hover dividers painting full-height vertical lines through body rows and removed heavy faux-bolding on active inspector tabs.
+
+## [0.2.0] - 2026-12-01
+
+### Added
+- **Protocol & Transport (`bt-net`, `bt-core`, `bt-engine`)**
+  - **BEP 29 uTP (Micro Transport Protocol):** 20-byte BEP 29 v1 framing, Selective ACK (SACK) extensions, wrapping `u16` sequence arithmetic, LEDBAT congestion control, fast retransmit / RTO backoff, `UtpStream` (`AsyncRead` + `AsyncWrite`), and `UtpMux` UDP connection multiplexing with KRPC DHT packet discrimination.
+  - **Unified `PeerStream` & `TransportMode`:** Upgraded `PeerConnection` to a unified `PeerStream` (TCP / uTP) with non-double-counted wire overhead accounting; added `TransportMode` (`PreferUtp`, `PreferTcp`, `TcpOnly`, `UtpOnly`) with backwards-compatible settings/session persistence, dual-transport inbound acceptance, and automatic 2.5s `PreferUtp` → TCP fallback.
+  - **BEP 14 Local Peer Discovery (LSD):** IPv4 multicast (`239.192.152.143:6771`) `BT-SEARCH` framing, parsing, self-cookie filtering, `SO_REUSEPORT` / `SO_REUSEADDR` socket sharing on Unix, and strict `private = 1` isolation.
+- **Rate Limiting, Traffic Accounting & Integrity (`bt-core`, `bt-net`, `bt-engine`)**
+  - **Continuous Sub-Piece Speed Metering:** Tracked accepted 16 KiB piece blocks via `RollbackSpeedWindow` for smooth download speed telemetry (rolling failed/duplicate pieces back into overhead), plus per-peer verified download speed decay.
+  - **Corrupt-Peer Escalation:** Escalated per-IP SHA-1 mismatch penalties (`5m` → `30m` → permanent session ban), attributed failures strictly to block contributors, retained in-memory strike counts across `persist_session`, and persisted bad-peer exponential cooldowns in `session.bencode` with backwards compatibility.
+- **Desktop UI/UX (`bt-ui`)**
+  - Sortable `Proto` (`uTP` / `TCP`) column in the **Peers** tab and a **Peer Transport** dropdown in **Options → Preferences → BitTorrent**.
+  - Clickable column sorting with sort indicators across **Trackers**, **Peers**, and **Files** tabs (numeric/priority default descending, text default ascending).
+- **Testing**
+  - Added unit, localhost end-to-end, and BEP 29 uTP + cross-transport rate-limiting characterization test suites across `bt-net`, `bt-engine`, and `bt-ui` (156 workspace tests passing).
+
+### Changed
+- **Smooth Cross-Transport Rate Limiting (`bt-engine`, `bt-net`):** Clamped token-bucket burst accumulation and dynamically scaled per-peer request pipeline depth for smooth TCP/uTP bandwidth caps with immediate live reconfiguration.
+- **Separated Payload vs. Wire Overhead (`bt-core`, `bt-net`, `bt-engine`):** Split verified payload and wire overhead counters so handshakes, trackers, DHT, and unverified or SHA-1-failed blocks appear only in overhead without phantom payload spikes.
+- **Speed Graph & Table Polish (`bt-ui`):** Aligned Speed graph payload curves with verified per-torrent throughput with a 10 KiB/s minimum Y-axis floor and light/dark canvas palettes; refined `theme.rs` with high-contrast selection styling, full-width row highlights/striping, dark-mode progress pill track, formatted swarm counts, blank sub-threshold speed cells, and refined column widths.
+
+### Fixed
+- **Multi-File Boundary Verification (`bt-storage`):** Fixed multi-file boundary piece SHA-1 verification and `.peercraft.parts` sidecar offset handling when files use `FilePriority::Skip`.
+- **Tracker & DHT Scheduling (`bt-engine`):** Fixed excessive tracker and DHT re-announce frequency by enforcing per-tracker scheduling intervals and unified DHT lookup cooldowns.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added
