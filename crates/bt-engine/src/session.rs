@@ -63,6 +63,10 @@ pub struct SavedTorrent {
     pub queue_position: usize,
     /// Per-torrent BEP 5 DHT enabled flag (defaults to `true` on legacy sessions).
     pub enable_dht: bool,
+    /// Unix timestamp (UTC seconds) when the torrent was added (`None` for legacy sessions).
+    pub added_at: Option<u64>,
+    /// Unix timestamp (UTC seconds) when the torrent reached 100% completion (`None` if unfinished or legacy).
+    pub completed_at: Option<u64>,
 }
 
 /// Default config path for Peercraft's session state file.
@@ -319,6 +323,18 @@ fn encode_torrents(entries: &[SavedTorrent]) -> Vec<BencodeValue> {
                 b"enable_dht".to_vec(),
                 BencodeValue::Int(i64::from(entry.enable_dht)),
             );
+            if let Some(ts) = entry.added_at {
+                d.insert(
+                    b"added_at".to_vec(),
+                    BencodeValue::Int(ts.min(i64::MAX as u64) as i64),
+                );
+            }
+            if let Some(ts) = entry.completed_at {
+                d.insert(
+                    b"completed_at".to_vec(),
+                    BencodeValue::Int(ts.min(i64::MAX as u64) as i64),
+                );
+            }
             BencodeValue::Dict(d)
         })
         .collect()
@@ -581,6 +597,14 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             .get(b"enable_dht".as_slice())
             .and_then(BencodeValue::as_int)
             .is_none_or(|v| v != 0);
+        let added_at = d
+            .get(b"added_at".as_slice())
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u64::try_from(v).ok());
+        let completed_at = d
+            .get(b"completed_at".as_slice())
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u64::try_from(v).ok());
 
         out.push(SavedTorrent {
             torrent_bytes,
@@ -598,6 +622,8 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             sequential_download,
             queue_position,
             enable_dht,
+            added_at,
+            completed_at,
         });
     }
     out
@@ -655,6 +681,8 @@ mod tests {
                 sequential_download: true,
                 queue_position: 1,
                 enable_dht: true,
+                added_at: Some(1_700_000_123),
+                completed_at: Some(1_700_005_678),
             },
             SavedTorrent {
                 torrent_bytes: None,
@@ -674,12 +702,38 @@ mod tests {
                 sequential_download: false,
                 queue_position: 2,
                 enable_dht: false,
+                added_at: None,
+                completed_at: None,
             },
         ];
 
         save_session(&path, &entries).unwrap();
         let loaded = load_session(&path);
         assert_eq!(loaded, entries);
+
+        // Legacy torrent entry lacking `added_at` / `completed_at` loads cleanly with `None`.
+        let mut legacy_entry = BTreeMap::new();
+        legacy_entry.insert(
+            b"magnet_uri".to_vec(),
+            BencodeValue::Bytes(
+                b"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_vec(),
+            ),
+        );
+        legacy_entry.insert(
+            b"download_dir".to_vec(),
+            BencodeValue::Bytes(b"/tmp/legacy".to_vec()),
+        );
+        let mut legacy_root = BTreeMap::new();
+        legacy_root.insert(
+            b"torrents".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(legacy_entry)]),
+        );
+        fs::write(&path, BencodeValue::Dict(legacy_root).encode()).unwrap();
+        let legacy_loaded = load_session(&path);
+        assert_eq!(legacy_loaded.len(), 1);
+        assert_eq!(legacy_loaded[0].added_at, None);
+        assert_eq!(legacy_loaded[0].completed_at, None);
+
         let _ = fs::remove_file(&path);
     }
 

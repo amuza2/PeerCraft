@@ -2736,6 +2736,7 @@ mod tests {
             total_bytes: 3500,
             downloaded_bytes: 2000,
             uploaded_bytes: 0,
+            remaining_bytes: 1500,
             download_rate_bps: 0,
             upload_rate_bps: 0,
             connected_peers: 0,
@@ -2774,6 +2775,8 @@ mod tests {
             properties: TorrentProperties::default(),
             sequential_download: false,
             queue_position: 1,
+            added_at: None,
+            completed_at: None,
         };
 
         let files = vec![

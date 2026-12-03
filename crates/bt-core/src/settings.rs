@@ -26,6 +26,185 @@ pub const fn clamp_ui_font_size(size: u8) -> u8 {
     }
 }
 
+/// Configurable columns for the main torrent table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TorrentColumn {
+    Queue,
+    Name,
+    Size,
+    Status,
+    Seeds,
+    Peers,
+    DownSpeed,
+    UpSpeed,
+    Eta,
+    Ratio,
+    Downloaded,
+    Uploaded,
+    Remaining,
+    Label,
+    Added,
+    CompletedOn,
+    SavePath,
+}
+
+impl TorrentColumn {
+    /// Canonical list of all torrent table columns in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Queue,
+        Self::Name,
+        Self::Size,
+        Self::Status,
+        Self::Seeds,
+        Self::Peers,
+        Self::DownSpeed,
+        Self::UpSpeed,
+        Self::Eta,
+        Self::Ratio,
+        Self::Downloaded,
+        Self::Uploaded,
+        Self::Remaining,
+        Self::Label,
+        Self::Added,
+        Self::CompletedOn,
+        Self::SavePath,
+    ];
+
+    /// Columns visible by default in a fresh configuration.
+    pub const DEFAULTS: &'static [Self] = &[
+        Self::Queue,
+        Self::Name,
+        Self::Size,
+        Self::Status,
+        Self::Seeds,
+        Self::Peers,
+        Self::DownSpeed,
+        Self::UpSpeed,
+        Self::Eta,
+        Self::Ratio,
+    ];
+
+    /// Stable canonical string key for Bencode persistence.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Status => "status",
+            Self::Seeds => "seeds",
+            Self::Peers => "peers",
+            Self::DownSpeed => "down_speed",
+            Self::UpSpeed => "up_speed",
+            Self::Eta => "eta",
+            Self::Ratio => "ratio",
+            Self::Downloaded => "downloaded",
+            Self::Uploaded => "uploaded",
+            Self::Remaining => "remaining",
+            Self::Label => "label",
+            Self::Added => "added",
+            Self::CompletedOn => "completed_on",
+            Self::SavePath => "save_path",
+        }
+    }
+
+    /// Parses a persisted column key string.
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "queue" => Some(Self::Queue),
+            "name" => Some(Self::Name),
+            "size" => Some(Self::Size),
+            "status" => Some(Self::Status),
+            "seeds" => Some(Self::Seeds),
+            "peers" => Some(Self::Peers),
+            "down_speed" => Some(Self::DownSpeed),
+            "up_speed" => Some(Self::UpSpeed),
+            "eta" => Some(Self::Eta),
+            "ratio" => Some(Self::Ratio),
+            "downloaded" => Some(Self::Downloaded),
+            "uploaded" => Some(Self::Uploaded),
+            "remaining" => Some(Self::Remaining),
+            "label" => Some(Self::Label),
+            "added" => Some(Self::Added),
+            "completed_on" => Some(Self::CompletedOn),
+            "save_path" => Some(Self::SavePath),
+            _ => None,
+        }
+    }
+
+    /// Human-readable column header and context-menu label.
+    pub const fn header_label(self) -> &'static str {
+        match self {
+            Self::Queue => "#",
+            Self::Name => "Name",
+            Self::Size => "Size",
+            Self::Status => "Status",
+            Self::Seeds => "Seeds",
+            Self::Peers => "Peers",
+            Self::DownSpeed => "Down Speed",
+            Self::UpSpeed => "Up Speed",
+            Self::Eta => "ETA",
+            Self::Ratio => "Ratio",
+            Self::Downloaded => "Downloaded",
+            Self::Uploaded => "Uploaded",
+            Self::Remaining => "Remaining",
+            Self::Label => "Label",
+            Self::Added => "Added",
+            Self::CompletedOn => "Completed On",
+            Self::SavePath => "Save Path",
+        }
+    }
+
+    /// Returns `true` for columns that cannot be hidden (`Name`).
+    pub const fn is_required(self) -> bool {
+        matches!(self, Self::Name)
+    }
+
+    /// Returns `true` if this column is enabled by default.
+    pub const fn default_visible(self) -> bool {
+        matches!(
+            self,
+            Self::Queue
+                | Self::Name
+                | Self::Size
+                | Self::Status
+                | Self::Seeds
+                | Self::Peers
+                | Self::DownSpeed
+                | Self::UpSpeed
+                | Self::Eta
+                | Self::Ratio
+        )
+    }
+
+    fn canonical_index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&c| c == self)
+            .unwrap_or(Self::ALL.len())
+    }
+}
+
+/// Normalizes a column list by deduplicating entries and ensuring `TorrentColumn::Name` is always present.
+pub fn normalize_visible_columns(cols: &[TorrentColumn]) -> Vec<TorrentColumn> {
+    if cols.is_empty() {
+        return TorrentColumn::DEFAULTS.to_vec();
+    }
+    let mut out = Vec::with_capacity(cols.len() + 1);
+    for &col in cols {
+        if !out.contains(&col) {
+            out.push(col);
+        }
+    }
+    if !out.contains(&TorrentColumn::Name) {
+        let insert_idx = out
+            .iter()
+            .position(|c| c.canonical_index() > TorrentColumn::Name.canonical_index())
+            .unwrap_or(out.len());
+        out.insert(insert_idx, TorrentColumn::Name);
+    }
+    out
+}
+
 /// Proxy protocol type for `Preferences -> Connection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyType {
@@ -170,8 +349,10 @@ pub struct EngineSettings {
     pub dark_mode: bool,
     /// Optional custom UI font family name (`None` = `"System Default"`).
     pub ui_font_family: Option<String>,
-    /// UI base font size in logical pixels (default `12`, clamped `10..=18`).
+    /// UI base font size in logical pixels (default `13`, clamped `10..=18`).
     pub ui_font_size: u8,
+    /// Ordered list of visible torrent table columns (`TorrentColumn::Name` is always kept visible).
+    pub visible_torrent_columns: Vec<TorrentColumn>,
     pub close_to_tray: bool,
     pub desktop_notifications: bool,
     pub labels: Vec<String>,
@@ -219,6 +400,7 @@ impl Default for EngineSettings {
             dark_mode: false,
             ui_font_family: None,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
+            visible_torrent_columns: TorrentColumn::DEFAULTS.to_vec(),
             close_to_tray: true,
             desktop_notifications: true,
             labels: vec!["Books".to_owned(), "Linux".to_owned(), "Media".to_owned()],
@@ -236,6 +418,46 @@ impl EngineSettings {
         } else {
             self.max_upload_kbps
         }
+    }
+
+    /// Returns the normalized ordered list of visible torrent table columns,
+    /// always guaranteeing `TorrentColumn::Name` is present.
+    pub fn visible_columns(&self) -> Vec<TorrentColumn> {
+        normalize_visible_columns(&self.visible_torrent_columns)
+    }
+
+    /// Returns `true` if `col` is currently visible in the torrent table.
+    pub fn is_column_visible(&self, col: TorrentColumn) -> bool {
+        self.visible_columns().contains(&col)
+    }
+
+    /// Shows or hides a torrent table column (`TorrentColumn::Name` cannot be hidden).
+    pub fn set_column_visible(&mut self, col: TorrentColumn, visible: bool) {
+        let mut cols = self.visible_columns();
+        if visible {
+            if !cols.contains(&col) {
+                let target_idx = col.canonical_index();
+                let insert_pos = cols
+                    .iter()
+                    .position(|c| c.canonical_index() > target_idx)
+                    .unwrap_or(cols.len());
+                cols.insert(insert_pos, col);
+            }
+        } else if !col.is_required() {
+            cols.retain(|&c| c != col);
+        }
+        self.visible_torrent_columns = normalize_visible_columns(&cols);
+    }
+
+    /// Toggles visibility of a torrent table column (`TorrentColumn::Name` remains visible).
+    pub fn toggle_column_visible(&mut self, col: TorrentColumn) {
+        let currently_visible = self.is_column_visible(col);
+        self.set_column_visible(col, !currently_visible);
+    }
+
+    /// Restores torrent table column visibility and order to defaults.
+    pub fn reset_visible_columns(&mut self) {
+        self.visible_torrent_columns = TorrentColumn::DEFAULTS.to_vec();
     }
 
     /// Encodes settings into canonical Bencode bytes for disk persistence.
@@ -325,6 +547,16 @@ impl EngineSettings {
         );
         insert_bool(&mut d, "close_to_tray", self.close_to_tray);
         insert_bool(&mut d, "desktop_notifications", self.desktop_notifications);
+
+        let cols: Vec<BencodeValue> = self
+            .visible_columns()
+            .into_iter()
+            .map(|c| BencodeValue::Bytes(c.as_str().as_bytes().to_vec()))
+            .collect();
+        d.insert(
+            b"visible_torrent_columns".to_vec(),
+            BencodeValue::List(cols),
+        );
 
         let lbls: Vec<BencodeValue> = self
             .labels
@@ -468,6 +700,18 @@ impl EngineSettings {
         }
         if let Some(v) = get_bool(d, "desktop_notifications") {
             s.desktop_notifications = v;
+        }
+
+        if let Some(list) = d
+            .get(b"visible_torrent_columns".as_slice())
+            .and_then(BencodeValue::as_list)
+        {
+            let parsed: Vec<TorrentColumn> = list
+                .iter()
+                .filter_map(BencodeValue::as_str)
+                .filter_map(TorrentColumn::from_str_opt)
+                .collect();
+            s.visible_torrent_columns = normalize_visible_columns(&parsed);
         }
 
         if let Some(list) = d.get(b"labels".as_slice()).and_then(BencodeValue::as_list) {
@@ -714,6 +958,58 @@ mod tests {
             EngineSettings::decode(&BencodeValue::Dict(too_large).encode()).ui_font_size,
             MAX_UI_FONT_SIZE
         );
+    }
+
+    #[test]
+    fn visible_torrent_columns_defaults_toggle_reset_and_legacy_backcompat() {
+        // Legacy bencode missing `visible_torrent_columns` loads with the 10 defaults.
+        let mut legacy = BTreeMap::new();
+        insert_i64(&mut legacy, "listen_port", 6881);
+        let decoded = EngineSettings::decode(&BencodeValue::Dict(legacy).encode());
+        assert_eq!(decoded.visible_columns(), TorrentColumn::DEFAULTS);
+        assert!(decoded.is_column_visible(TorrentColumn::Name));
+        assert!(decoded.is_column_visible(TorrentColumn::Ratio));
+        assert!(!decoded.is_column_visible(TorrentColumn::Added));
+        assert!(!decoded.is_column_visible(TorrentColumn::CompletedOn));
+        assert!(!decoded.is_column_visible(TorrentColumn::SavePath));
+
+        // Toggling optional columns on/off works while Name cannot be hidden.
+        let mut s = EngineSettings::default();
+        s.toggle_column_visible(TorrentColumn::Name);
+        assert!(s.is_column_visible(TorrentColumn::Name));
+        s.set_column_visible(TorrentColumn::Name, false);
+        assert!(s.is_column_visible(TorrentColumn::Name));
+
+        s.toggle_column_visible(TorrentColumn::Added);
+        s.toggle_column_visible(TorrentColumn::SavePath);
+        s.toggle_column_visible(TorrentColumn::Ratio);
+        assert!(s.is_column_visible(TorrentColumn::Added));
+        assert!(s.is_column_visible(TorrentColumn::SavePath));
+        assert!(!s.is_column_visible(TorrentColumn::Ratio));
+
+        // Round-trip via canonical bencode preserves visibility cleanly.
+        let rt = EngineSettings::decode(&s.encode());
+        assert_eq!(rt.visible_columns(), s.visible_columns());
+
+        // Decoding a corrupted list missing Name still forces Name visible.
+        let mut no_name = BTreeMap::new();
+        no_name.insert(
+            b"visible_torrent_columns".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Bytes(b"size".to_vec()),
+                BencodeValue::Bytes(b"unknown_col".to_vec()),
+                BencodeValue::Bytes(b"size".to_vec()),
+            ]),
+        );
+        let repaired = EngineSettings::decode(&BencodeValue::Dict(no_name).encode());
+        assert_eq!(
+            repaired.visible_columns(),
+            vec![TorrentColumn::Name, TorrentColumn::Size]
+        );
+
+        // Reset Columns restores the exact 10 default columns.
+        s.reset_visible_columns();
+        assert_eq!(s.visible_columns(), TorrentColumn::DEFAULTS);
     }
 
     #[test]

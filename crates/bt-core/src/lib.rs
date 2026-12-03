@@ -48,8 +48,9 @@ pub use piece::{
     DEFAULT_BLOCK_SIZE,
 };
 pub use settings::{
-    clamp_ui_font_size, EncryptionMode, EngineSettings, ProxyType, TorrentProperties,
-    TransportMode, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE,
+    clamp_ui_font_size, normalize_visible_columns, EncryptionMode, EngineSettings, ProxyType,
+    TorrentColumn, TorrentProperties, TransportMode, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE,
+    MIN_UI_FONT_SIZE,
 };
 pub use sha1::{sha1, InfoHash, InfoHashError, Sha1};
 pub use speed::SpeedWindow;

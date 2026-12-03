@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use bt_core::{
     clamp_transfer_history_days, clamp_ui_font_size, AddTorrentOptions, CreateTorrentOptions,
     EngineCommand, EngineEvent, EngineSettings, EngineSnapshot, FileMode, InfoHash, MagnetLink,
-    Metainfo, PeerSnapshot, ProxyType, TorrentPriority, TorrentSnapshot, TorrentStatus,
-    TrackerSnapshot,
+    Metainfo, PeerSnapshot, ProxyType, TorrentColumn, TorrentPriority, TorrentSnapshot,
+    TorrentStatus, TrackerSnapshot,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
@@ -27,7 +27,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::flags;
 use crate::format::{
     format_bytes, format_duration, format_eta, format_ratio, format_speed, format_speed_or_empty,
-    format_swarm_count,
+    format_swarm_count, format_timestamp_opt,
 };
 use crate::icons::{self, Icon};
 use crate::launch::LaunchInput;
@@ -91,20 +91,6 @@ enum DetailTab {
     Files,
     Speed,
     Logger,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SortColumn {
-    Queue,
-    Name,
-    Size,
-    Status,
-    Seeds,
-    Peers,
-    DownSpeed,
-    UpSpeed,
-    Eta,
-    Ratio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,9 +219,11 @@ pub struct PeercraftApp {
     pending_top_hashes: Vec<InfoHash>,
     detail_tab: DetailTab,
 
-    // Sorting & search filter
-    sort_col: SortColumn,
+    // Sorting, columns & search filter
+    sort_col: TorrentColumn,
     sort_asc: bool,
+    last_table_viewport_width: f32,
+    table_reset_nonce: u64,
     trackers_sort_col: TrackerSortColumn,
     trackers_sort_asc: bool,
     peers_sort_col: PeerSortColumn,
@@ -324,8 +312,10 @@ impl PeercraftApp {
             queue_order: Vec::new(),
             pending_top_hashes: Vec::new(),
             detail_tab: DetailTab::Info,
-            sort_col: SortColumn::Queue,
+            sort_col: TorrentColumn::Queue,
             sort_asc: true,
+            last_table_viewport_width: 0.0,
+            table_reset_nonce: 0,
             trackers_sort_col: TrackerSortColumn::Name,
             trackers_sort_asc: true,
             peers_sort_col: PeerSortColumn::Ip,
@@ -877,21 +867,39 @@ impl PeercraftApp {
 
         rows.sort_by(|a, b| {
             let ord = match self.sort_col {
-                SortColumn::Queue => a
+                TorrentColumn::Queue => a
                     .queue_position
                     .cmp(&b.queue_position)
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortColumn::Size => selected_total_bytes(a).cmp(&selected_total_bytes(b)),
-                SortColumn::Status => status_label(a.status)
+                TorrentColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                TorrentColumn::Size => selected_total_bytes(a).cmp(&selected_total_bytes(b)),
+                TorrentColumn::Status => status_label(a.status)
                     .cmp(status_label(b.status))
                     .then_with(|| a.progress.total_cmp(&b.progress)),
-                SortColumn::Seeds => a.seeds.cmp(&b.seeds),
-                SortColumn::Peers => a.connected_peers.cmp(&b.connected_peers),
-                SortColumn::DownSpeed => a.download_rate_bps.cmp(&b.download_rate_bps),
-                SortColumn::UpSpeed => a.upload_rate_bps.cmp(&b.upload_rate_bps),
-                SortColumn::Eta => eta_secs(a).cmp(&eta_secs(b)),
-                SortColumn::Ratio => ratio_f64(a).total_cmp(&ratio_f64(b)),
+                TorrentColumn::Seeds => a.seeds.cmp(&b.seeds),
+                TorrentColumn::Peers => a.connected_peers.cmp(&b.connected_peers),
+                TorrentColumn::DownSpeed => a.download_rate_bps.cmp(&b.download_rate_bps),
+                TorrentColumn::UpSpeed => a.upload_rate_bps.cmp(&b.upload_rate_bps),
+                TorrentColumn::Eta => eta_secs(a).cmp(&eta_secs(b)),
+                TorrentColumn::Ratio => ratio_f64(a).total_cmp(&ratio_f64(b)),
+                TorrentColumn::Downloaded => a.downloaded_bytes.cmp(&b.downloaded_bytes),
+                TorrentColumn::Uploaded => a.uploaded_bytes.cmp(&b.uploaded_bytes),
+                TorrentColumn::Remaining => {
+                    selected_remaining_bytes(a).cmp(&selected_remaining_bytes(b))
+                }
+                TorrentColumn::Label => a
+                    .label
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .cmp(&b.label.as_deref().unwrap_or("").to_lowercase()),
+                TorrentColumn::Added => a.added_at.cmp(&b.added_at),
+                TorrentColumn::CompletedOn => a.completed_at.cmp(&b.completed_at),
+                TorrentColumn::SavePath => a
+                    .save_path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.save_path.to_string_lossy().to_lowercase()),
             };
             if self.sort_asc {
                 ord
@@ -1514,26 +1522,10 @@ impl PeercraftApp {
         egui::CentralPanel::default()
             .frame(theme::table_surface_frame(dark))
             .show(ctx, |ui| {
-            #[derive(Clone, Copy)]
-            enum ColAlign {
-                Center,
-                Left,
-                Right,
-            }
-            let headers = [
-                (SortColumn::Queue, "#", ColAlign::Center),
-                (SortColumn::Name, "Name", ColAlign::Left),
-                (SortColumn::Size, "Size", ColAlign::Right),
-                (SortColumn::Status, "Status", ColAlign::Left),
-                (SortColumn::Seeds, "Seeds", ColAlign::Right),
-                (SortColumn::Peers, "Peers", ColAlign::Right),
-                (SortColumn::DownSpeed, "Down Speed", ColAlign::Right),
-                (SortColumn::UpSpeed, "Up Speed", ColAlign::Right),
-                (SortColumn::Eta, "ETA", ColAlign::Right),
-                (SortColumn::Ratio, "Ratio", ColAlign::Right),
-            ];
-
-            let mut clicked_sort: Option<SortColumn> = None;
+            let visible_cols = self.settings.visible_columns();
+            let mut clicked_sort: Option<TorrentColumn> = None;
+            let mut toggle_col: Option<TorrentColumn> = None;
+            let mut reset_cols = false;
             let mut action_cmd: Option<EngineCommand> = None;
             let mut open_folder_path: Option<PathBuf> = None;
             let mut set_location_for: Option<(InfoHash, PathBuf)> = None;
@@ -1546,10 +1538,12 @@ impl PeercraftApp {
             let mut new_selection = self.selected_hash;
             let mut row_clicked = false;
             let panel_rect = ui.max_rect();
+            let panel_avail_w = ui.available_width();
 
-            // Horizontal scrolling prevents clipping right-side columns on narrow windows.
+            // Horizontal scrolling prevents clipping right-side columns on narrow windows,
+            // while `Name` stretches dynamically to fill all available horizontal space.
             theme::table_surface_frame(dark).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_min_width(panel_avail_w);
                 egui::ScrollArea::horizontal()
                     .id_salt("torrent_table_hscroll")
                     .auto_shrink([false, false])
@@ -1557,49 +1551,51 @@ impl PeercraftApp {
                         ui.scope(|ui| {
                             theme::configure_table_visuals(ui, dark);
                             let table_clip_right = ui.clip_rect().right();
-                            let (status_col_init, status_col_min) =
-                                theme::status_column_width(self.settings.ui_font_size);
-                            TableBuilder::new(ui)
+                            let cols_salt = table_columns_salt(&visible_cols);
+                            let mut builder = TableBuilder::new(ui)
+                                .id_salt((
+                                    "torrent_table",
+                                    cols_salt,
+                                    self.table_reset_nonce,
+                                ))
+                                .auto_shrink([false, false])
                                 .striped(true)
                                 .resizable(true)
                                 .cell_layout(Layout::left_to_right(Align::Center))
-                                .sense(Sense::click())
-                                .column(
-                                    Column::initial(32.0)
-                                        .at_least(28.0)
-                                        .clip(true)
-                                        .resizable(false),
-                                )
-                                .column(Column::remainder().at_least(160.0).clip(true))
-                                .column(Column::initial(74.0).at_least(58.0).clip(true))
-                                .column(
-                                    Column::initial(status_col_init)
-                                        .at_least(status_col_min)
-                                        .clip(true),
-                                )
-                                .column(Column::initial(64.0).at_least(52.0).clip(true))
-                                .column(Column::initial(64.0).at_least(52.0).clip(true))
-                                .column(Column::initial(84.0).at_least(84.0).clip(true))
-                                .column(Column::initial(78.0).at_least(78.0).clip(true))
-                                .column(Column::initial(58.0).at_least(54.0).clip(true))
-                                .column(Column::initial(52.0).at_least(50.0).clip(true))
+                                .sense(Sense::click());
+                            for &col in &visible_cols {
+                                builder = builder.column(torrent_table_column_spec(
+                                    col,
+                                    self.settings.ui_font_size,
+                                ));
+                            }
+                            if (panel_avail_w - self.last_table_viewport_width).abs() > 1.0 {
+                                builder.reset();
+                                self.last_table_viewport_width = panel_avail_w;
+                            }
+                            builder
                                 .header(
                                     theme::table_header_height(self.settings.ui_font_size),
                                     |mut header| {
-                                    for (idx, (col, title, align)) in headers.iter().enumerate() {
-                                        let col = *col;
-                                        let title = *title;
-                                        let align = *align;
+                                    for (idx, &col) in visible_cols.iter().enumerate() {
+                                        let title = col.header_label();
+                                        let align = torrent_column_align(col);
                                         header.col(|ui| {
                                             ui.spacing_mut().button_padding.x = 2.0;
+                                            let r = ui.max_rect();
+                                            let cell_resp = ui.interact(
+                                                r,
+                                                ui.id().with(("torrent_hdr_ctx", col)),
+                                                Sense::click(),
+                                            );
                                             let is_sorted = self.sort_col == col;
                                             let sort_icon = if self.sort_asc {
                                                 Icon::SortAsc
                                             } else {
                                                 Icon::SortDesc
                                             };
-                                            let clicked = match align {
-                                                ColAlign::Center => {
+                                            let label_resp = match align {
+                                                TorrentColAlign::Center => {
                                                     ui.with_layout(
                                                         Layout::centered_and_justified(
                                                             Direction::LeftToRight,
@@ -1609,12 +1605,11 @@ impl PeercraftApp {
                                                                 false,
                                                                 RichText::new(title).strong(),
                                                             )
-                                                            .clicked()
                                                         },
                                                     )
                                                     .inner
                                                 }
-                                                ColAlign::Left => {
+                                                TorrentColAlign::Left => {
                                                     ui.horizontal(|ui| {
                                                         ui.add_space(theme::CELL_PAD_X - 2.0);
                                                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -1627,11 +1622,11 @@ impl PeercraftApp {
                                                                 ui, sort_icon, 9.0, None,
                                                             );
                                                         }
-                                                        resp.clicked()
+                                                        resp
                                                     })
                                                     .inner
                                                 }
-                                                ColAlign::Right => {
+                                                TorrentColAlign::Right => {
                                                     let left_pad = 2.0;
                                                     let right_pad = theme::CELL_PAD_X - 2.0;
                                                     let inner_w = (ui.available_width()
@@ -1659,7 +1654,7 @@ impl PeercraftApp {
                                                                         ui, sort_icon, 9.0, None,
                                                                     );
                                                                 }
-                                                                resp.clicked()
+                                                                resp
                                                             },
                                                         )
                                                         .inner
@@ -1667,23 +1662,38 @@ impl PeercraftApp {
                                                     .inner
                                                 }
                                             };
-                                            let r = ui.max_rect();
+                                            label_resp.context_menu(|ui| {
+                                                render_column_visibility_menu(
+                                                    ui,
+                                                    &visible_cols,
+                                                    &mut toggle_col,
+                                                    &mut reset_cols,
+                                                );
+                                            });
+                                            cell_resp.context_menu(|ui| {
+                                                render_column_visibility_menu(
+                                                    ui,
+                                                    &visible_cols,
+                                                    &mut toggle_col,
+                                                    &mut reset_cols,
+                                                );
+                                            });
                                             paint_header_cell_bottom_border(
                                                 ui,
                                                 r,
-                                                idx + 1 == headers.len(),
+                                                idx + 1 == visible_cols.len(),
                                                 table_clip_right,
                                                 dark,
                                             );
-                                            if idx + 1 < headers.len() {
+                                            if idx + 1 < visible_cols.len() {
                                                 theme::paint_header_column_divider(
                                                     ui,
                                                     r,
-                                                    idx > 0,
+                                                    col != TorrentColumn::Queue,
                                                     dark,
                                                 );
                                             }
-                                            if clicked {
+                                            if label_resp.clicked() || cell_resp.clicked() {
                                                 clicked_sort = Some(col);
                                             }
                                         });
@@ -1709,89 +1719,171 @@ impl PeercraftApp {
                                             let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
                                             row.set_selected(is_selected);
 
-                                            // All cell labels use `.selectable(false)` so hovering never shows an I-beam cursor.
-                                            row.col(|ui| {
-                                                theme::table_cell_center(
-                                                    ui,
-                                                    &q_num.to_string(),
-                                                    is_selected,
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_left(ui, &t.name, is_selected);
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_right(
-                                                    ui,
-                                                    &format_bytes(selected_size),
-                                                    is_selected,
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                ui.horizontal_centered(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                                    ui.add_space(2.0);
-                                                    paint_status_bar(
-                                                        ui,
-                                                        t.progress,
-                                                        t.status,
-                                                        is_selected,
-                                                        dark,
-                                                    );
+                                            for (col_idx, &col) in visible_cols.iter().enumerate() {
+                                                row.col(|ui| {
+                                                    match col {
+                                                        TorrentColumn::Queue => {
+                                                            theme::table_cell_center(
+                                                                ui,
+                                                                &q_num.to_string(),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Name => {
+                                                            theme::table_cell_left(
+                                                                ui,
+                                                                &t.name,
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Size => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_bytes(selected_size),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Status => {
+                                                            ui.horizontal_centered(|ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    0.0;
+                                                                ui.add_space(2.0);
+                                                                paint_status_bar(
+                                                                    ui,
+                                                                    t.progress,
+                                                                    t.status,
+                                                                    is_selected,
+                                                                    dark,
+                                                                );
+                                                            });
+                                                        }
+                                                        TorrentColumn::Seeds => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_swarm_count(
+                                                                    conn_seeds,
+                                                                    swarm_seeds,
+                                                                ),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Peers => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_swarm_count(
+                                                                    conn_peers,
+                                                                    swarm_peers,
+                                                                ),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::DownSpeed => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_speed_or_empty(
+                                                                    t.download_rate_bps,
+                                                                ),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::UpSpeed => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_speed_or_empty(
+                                                                    t.upload_rate_bps,
+                                                                ),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Eta => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_eta(
+                                                                    remaining,
+                                                                    t.download_rate_bps,
+                                                                ),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Ratio => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_ratio(
+                                                                    t.uploaded_bytes,
+                                                                    t.downloaded_bytes,
+                                                                ),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Downloaded => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_bytes(t.downloaded_bytes),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Uploaded => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_bytes(t.uploaded_bytes),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Remaining => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_bytes(remaining),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Label => {
+                                                            theme::table_cell_left(
+                                                                ui,
+                                                                t.label.as_deref().unwrap_or(""),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::Added => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_timestamp_opt(t.added_at),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::CompletedOn => {
+                                                            theme::table_cell_right(
+                                                                ui,
+                                                                &format_timestamp_opt(
+                                                                    t.completed_at,
+                                                                ),
+                                                                is_selected,
+                                                            );
+                                                        }
+                                                        TorrentColumn::SavePath => {
+                                                            let path_str = t
+                                                                .save_path
+                                                                .to_string_lossy()
+                                                                .into_owned();
+                                                            theme::table_cell_left(
+                                                                ui,
+                                                                &path_str,
+                                                                is_selected,
+                                                            )
+                                                            .on_hover_text(path_str);
+                                                        }
+                                                    }
+                                                    if col_idx + 1 == visible_cols.len() {
+                                                        let row_clip = ui.clip_rect().with_max_x(
+                                                            table_clip_right
+                                                                .max(ui.clip_rect().right()),
+                                                        );
+                                                        tail_ctx = Some((
+                                                            ui.painter().with_clip_rect(row_clip),
+                                                            ui.spacing().item_spacing,
+                                                        ));
+                                                    }
                                                 });
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_right(
-                                                    ui,
-                                                    &format_swarm_count(conn_seeds, swarm_seeds),
-                                                    is_selected,
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_right(
-                                                    ui,
-                                                    &format_swarm_count(conn_peers, swarm_peers),
-                                                    is_selected,
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_right(
-                                                    ui,
-                                                    &format_speed_or_empty(t.download_rate_bps),
-                                                    is_selected,
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_right(
-                                                    ui,
-                                                    &format_speed_or_empty(t.upload_rate_bps),
-                                                    is_selected,
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_right(
-                                                    ui,
-                                                    &format_eta(remaining, t.download_rate_bps),
-                                                    is_selected,
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                theme::table_cell_right(
-                                                    ui,
-                                                    &format_ratio(
-                                                        t.uploaded_bytes,
-                                                        t.downloaded_bytes,
-                                                    ),
-                                                    is_selected,
-                                                );
-                                                let row_clip = ui.clip_rect().with_max_x(
-                                                    table_clip_right.max(ui.clip_rect().right()),
-                                                );
-                                                tail_ctx = Some((
-                                                    ui.painter().with_clip_rect(row_clip),
-                                                    ui.spacing().item_spacing,
-                                                ));
-                                            });
+                                            }
 
                                             let resp = row.response();
                                             if self.scroll_selected_into_view && is_selected {
@@ -2025,6 +2117,21 @@ impl PeercraftApp {
             }
 
             self.selected_hash = new_selection;
+            if let Some(col) = toggle_col {
+                self.settings.toggle_column_visible(col);
+                self.bridge
+                    .send_command(EngineCommand::UpdateSettings(Box::new(
+                        self.settings.clone(),
+                    )));
+            }
+            if reset_cols {
+                self.settings.reset_visible_columns();
+                self.table_reset_nonce = self.table_reset_nonce.wrapping_add(1);
+                self.bridge
+                    .send_command(EngineCommand::UpdateSettings(Box::new(
+                        self.settings.clone(),
+                    )));
+            }
             if let Some(col) = clicked_sort {
                 if self.sort_col == col {
                     self.sort_asc = !self.sort_asc;
@@ -3229,12 +3336,133 @@ fn selected_total_bytes(t: &TorrentSnapshot) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TorrentColAlign {
+    Center,
+    Left,
+    Right,
+}
+
+const fn torrent_column_align(col: TorrentColumn) -> TorrentColAlign {
+    match col {
+        TorrentColumn::Queue => TorrentColAlign::Center,
+        TorrentColumn::Name
+        | TorrentColumn::Status
+        | TorrentColumn::Label
+        | TorrentColumn::SavePath => TorrentColAlign::Left,
+        TorrentColumn::Size
+        | TorrentColumn::Seeds
+        | TorrentColumn::Peers
+        | TorrentColumn::DownSpeed
+        | TorrentColumn::UpSpeed
+        | TorrentColumn::Eta
+        | TorrentColumn::Ratio
+        | TorrentColumn::Downloaded
+        | TorrentColumn::Uploaded
+        | TorrentColumn::Remaining
+        | TorrentColumn::Added
+        | TorrentColumn::CompletedOn => TorrentColAlign::Right,
+    }
+}
+
+fn torrent_table_column_spec(col: TorrentColumn, ui_font_size: u8) -> Column {
+    let (status_init, status_min) = theme::status_column_width(ui_font_size);
+    let extra = f32::from(clamp_ui_font_size(ui_font_size).saturating_sub(12));
+    match col {
+        TorrentColumn::Queue => Column::initial(32.0)
+            .at_least(28.0)
+            .clip(true)
+            .resizable(false),
+        TorrentColumn::Name => Column::remainder()
+            .at_least(180.0)
+            .clip(true)
+            .resizable(true),
+        TorrentColumn::Size => Column::initial(74.0 + extra * 4.0)
+            .at_least(58.0)
+            .clip(true),
+        TorrentColumn::Status => Column::initial(status_init).at_least(status_min).clip(true),
+        TorrentColumn::Seeds => Column::initial(64.0 + extra * 3.0)
+            .at_least(52.0)
+            .clip(true),
+        TorrentColumn::Peers => Column::initial(64.0 + extra * 3.0)
+            .at_least(52.0)
+            .clip(true),
+        TorrentColumn::DownSpeed => Column::initial(84.0 + extra * 5.0)
+            .at_least(78.0)
+            .clip(true),
+        TorrentColumn::UpSpeed => Column::initial(78.0 + extra * 5.0)
+            .at_least(74.0)
+            .clip(true),
+        TorrentColumn::Eta => Column::initial(58.0 + extra * 3.0)
+            .at_least(54.0)
+            .clip(true),
+        TorrentColumn::Ratio => Column::initial(52.0 + extra * 3.0)
+            .at_least(48.0)
+            .clip(true),
+        TorrentColumn::Downloaded => Column::initial(86.0 + extra * 5.0)
+            .at_least(70.0)
+            .clip(true),
+        TorrentColumn::Uploaded => Column::initial(80.0 + extra * 5.0)
+            .at_least(66.0)
+            .clip(true),
+        TorrentColumn::Remaining => Column::initial(82.0 + extra * 5.0)
+            .at_least(68.0)
+            .clip(true),
+        TorrentColumn::Label => Column::initial(88.0 + extra * 4.0)
+            .at_least(60.0)
+            .clip(true),
+        TorrentColumn::Added => Column::initial(126.0 + extra * 7.0)
+            .at_least(112.0)
+            .clip(true),
+        TorrentColumn::CompletedOn => Column::initial(126.0 + extra * 7.0)
+            .at_least(112.0)
+            .clip(true),
+        TorrentColumn::SavePath => Column::initial(180.0 + extra * 6.0)
+            .at_least(110.0)
+            .clip(true),
+    }
+}
+
+fn table_columns_salt(cols: &[TorrentColumn]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &c in cols {
+        h ^= c as u64 + 1;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn render_column_visibility_menu(
+    ui: &mut egui::Ui,
+    visible_cols: &[TorrentColumn],
+    toggle_col: &mut Option<TorrentColumn>,
+    reset_cols: &mut bool,
+) {
+    for &col in TorrentColumn::ALL {
+        let mut checked = visible_cols.contains(&col);
+        ui.add_enabled_ui(!col.is_required(), |ui| {
+            if ui.checkbox(&mut checked, col.header_label()).changed() {
+                *toggle_col = Some(col);
+            }
+        });
+    }
+    ui.separator();
+    if ui.button("Reset Columns").clicked() {
+        *reset_cols = true;
+        ui.close_menu();
+    }
+}
+
 fn selected_remaining_bytes(t: &TorrentSnapshot) -> u64 {
-    let selected_size = selected_total_bytes(t);
-    if t.progress >= 1.0 || selected_size == 0 {
-        0
+    if t.remaining_bytes > 0 || t.progress >= 1.0 - 1e-4 {
+        t.remaining_bytes
     } else {
-        ((selected_size as f64) * (1.0 - f64::from(t.progress.clamp(0.0, 1.0)))).round() as u64
+        let selected_size = selected_total_bytes(t);
+        if selected_size == 0 {
+            0
+        } else {
+            ((selected_size as f64) * (1.0 - f64::from(t.progress.clamp(0.0, 1.0)))).round() as u64
+        }
     }
 }
 
@@ -4472,6 +4700,7 @@ mod tests {
             total_bytes: 1024,
             downloaded_bytes: 256,
             uploaded_bytes: 0,
+            remaining_bytes: 768,
             download_rate_bps: 0,
             upload_rate_bps: 0,
             connected_peers: 6,
@@ -4510,6 +4739,8 @@ mod tests {
             properties: TorrentProperties::default(),
             sequential_download: false,
             queue_position: 1,
+            added_at: None,
+            completed_at: None,
         };
 
         let (cs, ss) = torrent_seed_counts(&snap);
@@ -4524,6 +4755,38 @@ mod tests {
         let (cp2, sp2) = torrent_peer_counts(&snap);
         assert_eq!(format_swarm_count(cs2, ss2), "6");
         assert_eq!(format_swarm_count(cp2, sp2), "0");
+    }
+
+    #[test]
+    fn torrent_columns_visibility_toggle_reset_and_salt_behave_cleanly() {
+        use super::{table_columns_salt, EngineSettings, TorrentColumn};
+        let mut settings = EngineSettings::default();
+        assert_eq!(settings.visible_columns(), TorrentColumn::DEFAULTS);
+        let default_salt = table_columns_salt(&settings.visible_columns());
+
+        // Name cannot be hidden.
+        settings.toggle_column_visible(TorrentColumn::Name);
+        assert!(settings.is_column_visible(TorrentColumn::Name));
+
+        // Enabling optional columns changes the table salt and preserves canonical order.
+        settings.toggle_column_visible(TorrentColumn::Added);
+        settings.toggle_column_visible(TorrentColumn::CompletedOn);
+        settings.toggle_column_visible(TorrentColumn::SavePath);
+        assert!(settings.is_column_visible(TorrentColumn::Added));
+        assert!(settings.is_column_visible(TorrentColumn::CompletedOn));
+        assert!(settings.is_column_visible(TorrentColumn::SavePath));
+        assert_ne!(
+            table_columns_salt(&settings.visible_columns()),
+            default_salt
+        );
+
+        // Reset restores defaults and original salt.
+        settings.reset_visible_columns();
+        assert_eq!(settings.visible_columns(), TorrentColumn::DEFAULTS);
+        assert_eq!(
+            table_columns_salt(&settings.visible_columns()),
+            default_salt
+        );
     }
 
     #[test]
@@ -4791,6 +5054,7 @@ mod tests {
             total_bytes: 1024,
             downloaded_bytes: 0,
             uploaded_bytes: 0,
+            remaining_bytes: 1024,
             download_rate_bps: 0,
             upload_rate_bps: 0,
             connected_peers: 2,
@@ -4809,6 +5073,8 @@ mod tests {
             properties: TorrentProperties::default(),
             sequential_download: false,
             queue_position: 1,
+            added_at: None,
+            completed_at: None,
         };
 
         // Unverified / rejected socket traffic shows up only on overhead, never on payload Download.

@@ -1939,6 +1939,18 @@ impl SharedDownloadState {
             .all(|i| !self.wanted_pieces.has_piece(i) || self.our_bitfield.has_piece(i))
     }
 
+    /// Computes exact remaining unverified bytes across wanted pieces.
+    fn wanted_remaining_bytes(&self) -> u64 {
+        let num_pieces = self.our_bitfield.num_pieces();
+        let mut remaining = 0u64;
+        for i in 0..num_pieces {
+            if self.wanted_pieces.has_piece(i) && !self.our_bitfield.has_piece(i) {
+                remaining = remaining.saturating_add(self.meta.piece_size(i).unwrap_or(0));
+            }
+        }
+        remaining
+    }
+
     /// Computes wanted-only completion progress in `[0.0, 1.0]`.
     fn wanted_progress(&self) -> f32 {
         let num_pieces = self.our_bitfield.num_pieces();
@@ -2379,6 +2391,8 @@ impl TorrentEngine {
                         sequential_download: saved.sequential_download,
                     };
                     let saved_queue_pos = saved.queue_position;
+                    let saved_added_at = saved.added_at;
+                    let saved_completed_at = saved.completed_at;
                     let restored_hash = if let Some(bytes) = saved.torrent_bytes {
                         let fast_resume = Some(FastResumeData {
                             bitfield_bytes: saved.verified_bitfield,
@@ -2429,10 +2443,12 @@ impl TorrentEngine {
                         None
                     };
                     if let Some(ih) = restored_hash {
-                        if saved_queue_pos > 0 {
-                            if let Some(entry) = torrents.get_mut(&ih) {
+                        if let Some(entry) = torrents.get_mut(&ih) {
+                            if saved_queue_pos > 0 {
                                 entry.snapshot.queue_position = saved_queue_pos;
                             }
+                            entry.snapshot.added_at = saved_added_at;
+                            entry.snapshot.completed_at = saved_completed_at;
                         }
                     }
                 }
@@ -3584,6 +3600,8 @@ impl TorrentEngine {
                                     entry.snapshot.upload_rate_bps = 0;
                                     entry.snapshot.connected_peers = 0;
                                     entry.snapshot.progress = 0.0;
+                                    entry.snapshot.remaining_bytes =
+                                        lock_state(shared).wanted_remaining_bytes();
                                     entry.snapshot.completed_pieces = 0;
                                     entry.snapshot.pieces = Bitfield::new(num_pieces);
                                     entry.snapshot.peers.clear();
@@ -3727,6 +3745,8 @@ impl TorrentEngine {
                                         entry.snapshot.upload_rate_bps = 0;
                                         entry.snapshot.connected_peers = 0;
                                         entry.snapshot.progress = 0.0;
+                                        entry.snapshot.remaining_bytes =
+                                            lock_state(shared).wanted_remaining_bytes();
                                         entry.snapshot.completed_pieces = 0;
                                         entry.snapshot.pieces = Bitfield::new(num_pieces);
                                         entry.snapshot.peers.clear();
@@ -4654,6 +4674,8 @@ impl TorrentEngine {
                                     entry.torrent_bytes = Some(build_torrent_bytes(&info_bytes, &meta.tracker_tiers()));
                                     entry.snapshot.name = meta.info.name.clone();
                                     entry.snapshot.total_bytes = meta.total_length();
+                                    entry.snapshot.remaining_bytes =
+                                        lock_state(&shared).wanted_remaining_bytes();
                                     entry.snapshot.piece_length = meta.info.piece_length;
                                     entry.snapshot.num_pieces = num_pieces;
                                     entry.snapshot.pieces = Bitfield::new(num_pieces);
@@ -4785,12 +4807,14 @@ impl TorrentEngine {
                             ) {
                                 continue;
                             }
-                            let status_changed = entry.snapshot.status != update.status;
+                            let prev_status = entry.snapshot.status;
+                            let status_changed = prev_status != update.status;
                             let pieces_changed =
                                 entry.snapshot.completed_pieces != update.pieces.count_ones()
                                     && update.status != TorrentStatus::Checking;
                             entry.snapshot.downloaded_bytes = update.downloaded_bytes;
                             entry.snapshot.uploaded_bytes = update.uploaded_bytes;
+                            entry.snapshot.remaining_bytes = update.remaining_bytes;
                             entry.snapshot.download_rate_bps = update.download_rate_bps;
                             entry.snapshot.upload_rate_bps = update.upload_rate_bps;
                             entry.snapshot.connected_peers = update.connected_peers;
@@ -4802,6 +4826,15 @@ impl TorrentEngine {
                             entry.snapshot.trackers = update.trackers;
                             entry.snapshot.peers = update.peers;
                             entry.snapshot.progress = update.progress;
+                            let finished_now = update.status == TorrentStatus::Seeding
+                                || (prev_status == TorrentStatus::Checking
+                                    && update.status != TorrentStatus::Checking
+                                    && update.remaining_bytes == 0
+                                    && update.progress >= 1.0 - 1e-4
+                                    && entry.snapshot.num_pieces > 0);
+                            if entry.snapshot.completed_at.is_none() && finished_now {
+                                entry.snapshot.completed_at = Some(now_unix_secs());
+                            }
                             publish_snapshot(&torrents, &snapshot_tx);
                             if status_changed {
                                 evaluate_queue(
@@ -5186,6 +5219,8 @@ fn prepare_persist_job(
                 sequential_download: m.snapshot.sequential_download,
                 queue_position: m.snapshot.queue_position,
                 enable_dht,
+                added_at: m.snapshot.added_at,
+                completed_at: m.snapshot.completed_at,
             }
         })
         .collect();
@@ -5503,7 +5538,7 @@ fn apply_file_priorities_update(
         return false;
     };
 
-    let (is_wanted_complete, has_any_wanted, new_progress) = {
+    let (is_wanted_complete, has_any_wanted, new_progress, new_remaining) = {
         let mut st = lock_state(shared);
         st.store.set_file_priorities(entry.file_priorities.clone());
         st.piece_priorities = compute_piece_priorities(&st.meta.info, &entry.file_priorities);
@@ -5514,9 +5549,11 @@ fn apply_file_priorities_update(
             st.is_wanted_complete(),
             st.wanted_pieces.count_ones() > 0,
             st.wanted_progress(),
+            st.wanted_remaining_bytes(),
         )
     };
     entry.snapshot.progress = new_progress;
+    entry.snapshot.remaining_bytes = new_remaining;
 
     let mut should_eval_queue = false;
     if entry.snapshot.status == TorrentStatus::Downloading && is_wanted_complete && has_any_wanted {
@@ -5529,6 +5566,9 @@ fn apply_file_priorities_update(
         entry.desired_status = TorrentStatus::Seeding;
         entry.snapshot.status = TorrentStatus::Seeding;
         entry.snapshot.download_rate_bps = 0;
+        if entry.snapshot.completed_at.is_none() {
+            entry.snapshot.completed_at = Some(now_unix_secs());
+        }
         let _ = event_tx.send(EngineEvent::StatusChanged {
             info_hash,
             status: TorrentStatus::Seeding,
@@ -5555,6 +5595,7 @@ fn apply_file_priorities_update(
         }
         entry.desired_status = TorrentStatus::Downloading;
         entry.snapshot.status = TorrentStatus::Downloading;
+        entry.snapshot.completed_at = None;
         if entry.task.is_none() {
             entry.task = Some(spawn_torrent_worker(
                 Arc::clone(shared),
@@ -5681,6 +5722,7 @@ fn handle_add_magnet(
                 total_bytes: magnet.exact_length.unwrap_or(0),
                 downloaded_bytes: 0,
                 uploaded_bytes: 0,
+                remaining_bytes: magnet.exact_length.unwrap_or(0),
                 download_rate_bps: 0,
                 upload_rate_bps: 0,
                 connected_peers: 0,
@@ -5703,6 +5745,8 @@ fn handle_add_magnet(
                 },
                 sequential_download: options.sequential_download,
                 queue_position,
+                added_at: Some(now_unix_secs()),
+                completed_at: None,
             };
             let task = if options.start_torrent {
                 log_event(
@@ -5971,7 +6015,16 @@ fn add_torrent_bytes_with_desired(
             };
             lock_registry(registry).insert(info_hash, Arc::clone(&shared));
 
-            let progress = lock_state(&shared).wanted_progress();
+            let (progress, remaining_bytes) = {
+                let st = lock_state(&shared);
+                (st.wanted_progress(), st.wanted_remaining_bytes())
+            };
+            let now_ts = now_unix_secs();
+            let initial_completed_at = if initial_status == TorrentStatus::Seeding {
+                Some(now_ts)
+            } else {
+                None
+            };
             let queue_position = assign_queue_position(torrents, options.add_to_top);
             let snapshot = TorrentSnapshot {
                 info_hash,
@@ -5982,6 +6035,7 @@ fn add_torrent_bytes_with_desired(
                 total_bytes,
                 downloaded_bytes: initial_downloaded,
                 uploaded_bytes: 0,
+                remaining_bytes,
                 download_rate_bps: 0,
                 upload_rate_bps: 0,
                 connected_peers: 0,
@@ -6000,6 +6054,8 @@ fn add_torrent_bytes_with_desired(
                 properties,
                 sequential_download: options.sequential_download,
                 queue_position,
+                added_at: Some(now_ts),
+                completed_at: initial_completed_at,
             };
             // Always run worker if checking is needed (even when desired_after_check is Paused/Stopped)
             // so on-disk verified percentage is calculated smoothly before resting in Paused/Stopped.
@@ -6146,6 +6202,7 @@ struct InternalUpdate {
     run_generation: u64,
     downloaded_bytes: u64,
     uploaded_bytes: u64,
+    remaining_bytes: u64,
     download_rate_bps: u64,
     upload_rate_bps: u64,
     connected_peers: usize,
@@ -6223,6 +6280,7 @@ fn build_internal_update_guarded(
         run_generation: st.run_generation,
         downloaded_bytes: st.downloaded_bytes,
         uploaded_bytes: st.uploaded_bytes,
+        remaining_bytes: st.wanted_remaining_bytes(),
         download_rate_bps,
         upload_rate_bps,
         connected_peers: peers.len(),
@@ -8177,6 +8235,7 @@ fn spawn_torrent_worker(
                         run_generation: run_gen,
                         downloaded_bytes: verified_bytes,
                         uploaded_bytes: uploaded_snap,
+                        remaining_bytes: total_len.saturating_sub(verified_bytes),
                         download_rate_bps: 0,
                         upload_rate_bps: 0,
                         connected_peers: 0,

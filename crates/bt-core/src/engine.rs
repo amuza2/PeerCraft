@@ -298,6 +298,7 @@ pub struct TorrentSnapshot {
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
+    pub remaining_bytes: u64,
     pub download_rate_bps: u64,
     pub upload_rate_bps: u64,
     pub connected_peers: usize,
@@ -316,6 +317,10 @@ pub struct TorrentSnapshot {
     pub properties: TorrentProperties,
     pub sequential_download: bool,
     pub queue_position: usize,
+    /// Unix timestamp (UTC seconds) when the torrent was added (`None` for legacy sessions).
+    pub added_at: Option<u64>,
+    /// Unix timestamp (UTC seconds) when the torrent finished downloading/verifying 100%.
+    pub completed_at: Option<u64>,
 }
 
 impl TorrentSnapshot {

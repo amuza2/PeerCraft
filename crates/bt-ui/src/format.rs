@@ -88,6 +88,29 @@ pub fn format_swarm_count(connected: usize, swarm: usize) -> String {
     }
 }
 
+/// Formats an optional Unix timestamp (UTC seconds) as `YYYY-MM-DD HH:MM`, or `"—"` when unset.
+pub fn format_timestamp_opt(unix_secs: Option<u64>) -> String {
+    let Some(secs) = unix_secs else {
+        return "—".to_owned();
+    };
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    // Howard Hinnant's Gregorian civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +134,12 @@ mod tests {
         assert_eq!(format_swarm_count(0, 112), "0 (112)");
         assert_eq!(format_swarm_count(4, 0), "4");
         assert_eq!(format_swarm_count(0, 0), "0");
+        assert_eq!(format_timestamp_opt(None), "—");
+        assert_eq!(format_timestamp_opt(Some(0)), "1970-01-01 00:00");
+        // 2024-02-29 12:34:00 UTC (leap day)
+        assert_eq!(
+            format_timestamp_opt(Some(1_709_210_040)),
+            "2024-02-29 12:34"
+        );
     }
 }
