@@ -69,11 +69,21 @@ pub struct SavedTorrent {
     pub completed_at: Option<u64>,
 }
 
-/// Default config path for Peercraft's session state file.
+/// Default config path for PeerCraft's session state file.
 pub fn default_session_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             return PathBuf::from(xdg).join("peercraft").join("session.bencode");
+        }
+    }
+    #[cfg(windows)]
+    {
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Ok(dir) = std::env::var(var) {
+                if !dir.trim().is_empty() {
+                    return PathBuf::from(dir).join("PeerCraft").join("session.bencode");
+                }
+            }
         }
     }
     if let Ok(home) = std::env::var("HOME") {

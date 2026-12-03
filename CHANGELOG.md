@@ -5,6 +5,25 @@ All notable changes to **PeerCraft** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-03
+
+### Added
+- **Cross-Platform System Tray (`bt-ui`)**
+  - Added native Windows and macOS system tray support using `tray-icon` and `muda` behind the unified `TrayController` API, while preserving the existing Linux `ksni` StatusNotifierItem implementation.
+  - Reuses the embedded 128×128 RGBA application icon with live transfer-speed tooltips, **Show/Hide PeerCraft**, **Resume All**, **Pause All**, and **Quit** menu actions that wake the `egui` event loop immediately.
+- **Cross-Platform Desktop Notifications (`bt-ui`)**
+  - Enabled `notify-rust` download completion notifications across Linux, Windows, and macOS with off-thread dispatch, clean application/bundle identifiers (`com.dzdevelopers.peercraft` / `PeerCraft`), and graceful fallback on unbundled dev builds or unregistered Windows AUMIDs.
+- **Windows & macOS Platform Support (`bt-ui`, `bt-engine`)**
+  - Added `#[cfg(windows)]` single-instance IPC over loopback `127.0.0.1` TCP using a per-user port file in `%LOCALAPPDATA%\PeerCraft` to forward `.torrent` paths and `magnet:` URIs into the running instance.
+  - Configured `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` for console-free Windows release binaries and embedded `assets/icons/peercraft.ico` + file metadata via `winres`.
+  - Added Windows `%APPDATA%\PeerCraft` config path support in `default_session_path()` and macOS per-user `TMPDIR` socket path handling for Unix domain socket IPC.
+- **Cross-Platform Release Pipeline (`.github/workflows/release.yml`)**
+  - Expanded tag-triggered GitHub Releases (`v*`) to build and upload native artifacts for Linux (`x86_64` tarball + AppImage), Windows (`x86_64-pc-windows-msvc` `.zip`), and macOS (`aarch64-apple-darwin` & `x86_64-apple-darwin` `PeerCraft.app` bundles with `Info.plist` `.torrent`/`magnet:` associations and `.icns` icons).
+
+### Fixed
+- **Cross-Platform Close-to-Tray (`bt-ui`)**
+  - Scoped the pure-Wayland `DISPLAY`-unset minimize fallback strictly to Linux so Windows and macOS cleanly hide to (`ViewportCommand::Visible(false)`) and restore from the system tray.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

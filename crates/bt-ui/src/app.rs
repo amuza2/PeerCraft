@@ -359,7 +359,21 @@ impl PeercraftApp {
         self
     }
 
-    /// Spawns the native Linux StatusNotifierItem tray icon if supported by the desktop session.
+    /// Returns `true` only on pure Linux Wayland sessions (no X11 `DISPLAY`), where
+    /// `ViewportCommand::Visible(false)` cannot reliably un-hide windows on all compositors.
+    /// On Windows, macOS, and Linux X11/XWayland, hiding to tray uses `Visible(false)`.
+    fn uses_minimize_for_tray_hide() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var_os("DISPLAY").is_none()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Spawns the native system tray icon if supported by the desktop environment.
     pub fn with_tray(
         mut self,
         ctx: &egui::Context,
@@ -377,10 +391,10 @@ impl PeercraftApp {
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.window_hidden = true;
         self.hidden_since = Some(Instant::now());
-        if std::env::var_os("DISPLAY").is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        } else {
+        if Self::uses_minimize_for_tray_hide() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         if let Some(ref mut tray) = self.tray {
             tray.set_window_hidden(true);
@@ -393,7 +407,7 @@ impl PeercraftApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        if std::env::var_os("DISPLAY").is_none() {
+        if Self::uses_minimize_for_tray_hide() {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
             ));
@@ -3111,7 +3125,7 @@ impl eframe::App for PeercraftApp {
         // On pure Wayland (no DISPLAY) where hide_to_tray uses Minimized(true), sync `window_hidden`
         // if the user unminimizes directly from the taskbar.
         if self.window_hidden
-            && std::env::var_os("DISPLAY").is_none()
+            && Self::uses_minimize_for_tray_hide()
             && self
                 .hidden_since
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
