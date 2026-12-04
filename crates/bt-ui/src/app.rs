@@ -4,9 +4,10 @@
 //! Communicates with the engine and OS file utilities exclusively through [`EngineBridge`].
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -277,7 +278,7 @@ pub struct PeercraftApp {
     // Navigation & selection
     category: SidebarCategory,
     selected_label: Option<String>,
-    selected_hash: Option<InfoHash>,
+    selection: TorrentSelection,
     scroll_selected_into_view: bool,
     selected_peer_addr: Option<String>,
     selected_tracker_url: Option<String>,
@@ -307,6 +308,7 @@ pub struct PeercraftApp {
     label_modal: Option<LabelModal>,
     confirm_remove: Option<RemoveConfirmDialog>,
     show_magnet_prompt: bool,
+    focus_magnet_input: bool,
     show_preferences_modal: bool,
     show_about_modal: bool,
     download_dir_input: String,
@@ -393,7 +395,7 @@ impl PeercraftApp {
             applied_font_family: initial_applied_family,
             category: SidebarCategory::All,
             selected_label: None,
-            selected_hash: None,
+            selection: TorrentSelection::default(),
             scroll_selected_into_view: false,
             selected_peer_addr: None,
             selected_tracker_url: None,
@@ -419,6 +421,7 @@ impl PeercraftApp {
             label_modal: None,
             confirm_remove: None,
             show_magnet_prompt: false,
+            focus_magnet_input: false,
             show_preferences_modal: false,
             show_about_modal: false,
             download_dir_input: dir_str,
@@ -1117,11 +1120,9 @@ impl PeercraftApp {
         }
         self.queue_order
             .retain(|h| snapshot.torrents.iter().any(|t| &t.info_hash == h));
-        if let Some(sel) = self.selected_hash {
-            if !snapshot.torrents.iter().any(|t| t.info_hash == sel) {
-                self.selected_hash = None;
-            }
-        }
+        let live_hashes: HashSet<[u8; 20]> =
+            snapshot.torrents.iter().map(|t| t.info_hash.0).collect();
+        self.selection.prune(&live_hashes);
         self.ui.apply_snapshot(snapshot);
 
         for ev in self.bridge.drain_events() {
@@ -1220,14 +1221,49 @@ impl PeercraftApp {
             .map_or(0, |i| i + 1)
     }
 
-    fn move_selected(&mut self, delta: isize) {
-        let Some(sel) = self.selected_hash else {
+    fn open_magnet_prompt(&mut self) {
+        self.show_magnet_prompt = true;
+        self.focus_magnet_input = true;
+    }
+
+    fn selected_info_hashes(&self) -> Vec<InfoHash> {
+        self.selection
+            .ordered_selected_info_hashes(&self.ui.snapshot.torrents)
+    }
+
+    fn move_hashes_in_queue(&mut self, mut hashes: Vec<InfoHash>, delta: isize) {
+        if hashes.is_empty() {
             return;
-        };
-        self.bridge.send_command(EngineCommand::MoveQueue {
-            info_hash: sel,
-            delta: delta as i32,
+        }
+        hashes.sort_by_key(|&h| {
+            self.ui
+                .snapshot
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == h)
+                .map(|t| {
+                    if t.queue_position > 0 {
+                        t.queue_position
+                    } else {
+                        self.queue_index(h)
+                    }
+                })
+                .unwrap_or_else(|| self.queue_index(h))
         });
+        if delta > 0 {
+            hashes.reverse();
+        }
+        for info_hash in hashes {
+            self.bridge.send_command(EngineCommand::MoveQueue {
+                info_hash,
+                delta: delta as i32,
+            });
+        }
+    }
+
+    fn move_selected(&mut self, delta: isize) {
+        let hashes = self.selected_info_hashes();
+        self.move_hashes_in_queue(hashes, delta);
     }
 
     fn category_count(&self, cat: SidebarCategory) -> usize {
@@ -1362,7 +1398,7 @@ impl PeercraftApp {
                             .on_hover_text("Add a magnet link or URL (Ctrl+M)")
                             .clicked()
                         {
-                            self.show_magnet_prompt = true;
+                            self.open_magnet_prompt();
                             ui.close_menu();
                         }
                         if ui.button("Create Torrent...").clicked() {
@@ -1373,7 +1409,8 @@ impl PeercraftApp {
                         }
                         ui.separator();
                         let selected_snap = self
-                            .selected_hash
+                            .selection
+                            .primary_info_hash()
                             .and_then(|h| {
                                 self.ui.snapshot.torrents.iter().find(|t| t.info_hash == h)
                             })
@@ -1481,7 +1518,7 @@ impl PeercraftApp {
                 theme::paint_bottom_hairline(ui, dark);
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let has_sel = self.selected_hash.is_some();
+                    let has_sel = !self.selection.is_empty();
 
                     // Group 1: Add / Create / Remove
                     if icons::toolbar_button(ui, Icon::AddTorrent, "Add .torrent (Ctrl+O)", true)
@@ -1492,7 +1529,7 @@ impl PeercraftApp {
                     if icons::toolbar_button(ui, Icon::AddUrl, "Add URL / Magnet (Ctrl+M)", true)
                         .clicked()
                     {
-                        self.show_magnet_prompt = true;
+                        self.open_magnet_prompt();
                     }
                     if icons::toolbar_button(ui, Icon::CreateTorrent, "Create Torrent...", true)
                         .clicked()
@@ -1511,19 +1548,22 @@ impl PeercraftApp {
                     if icons::toolbar_button(ui, Icon::Start, "Start / Resume (Space)", has_sel)
                         .clicked()
                     {
-                        if let Some(h) = self.selected_hash {
+                        for h in self.selected_info_hashes() {
                             self.ui.resume_torrent(h);
                         }
                     }
                     if icons::toolbar_button(ui, Icon::Pause, "Pause / Resume (Space)", has_sel)
                         .clicked()
                     {
-                        if let Some(h) = self.selected_hash {
+                        for h in self.selected_info_hashes() {
+                            self.stop_player_if_for(h);
                             self.ui.pause_torrent(h);
                         }
                     }
                     if icons::toolbar_button(ui, Icon::Stop, "Stop", has_sel).clicked() {
-                        if let Some(h) = self.selected_hash {
+                        for h in self.selected_info_hashes() {
+                            self.pending_stream_torrents.remove(&h);
+                            self.stop_player_if_for(h);
                             self.ui.stop_torrent(h);
                         }
                     }
@@ -1834,8 +1874,8 @@ impl PeercraftApp {
         if !self.show_details {
             return;
         }
-        let selected = self
-            .selected_hash
+        let primary_hash = self.selection.primary_info_hash();
+        let selected = primary_hash
             .and_then(|h| self.ui.snapshot.torrents.iter().find(|t| t.info_hash == h))
             .cloned();
 
@@ -1998,7 +2038,7 @@ impl PeercraftApp {
                                 DetailTab::Logger => render_logger_tab(
                                     ui,
                                     &self.logs,
-                                    self.selected_hash,
+                                    primary_hash,
                                     &mut self.filter_logs_selected,
                                 ),
                             });
@@ -2042,7 +2082,7 @@ impl PeercraftApp {
                 PlayerTabAction::CopyStreamUrl(url) => {
                     ctx.copy_text(url.clone());
                     self.push_log(
-                        self.selected_hash,
+                        primary_hash,
                         format!("[stream] copied stream URL to clipboard: {url}"),
                     );
                 }
@@ -2057,12 +2097,12 @@ impl PeercraftApp {
         }
         if let Some(path) = open_file_req {
             if let Err(err) = self.bridge.open_file(&path) {
-                self.push_log(self.selected_hash, format!("[files] {err}"));
+                self.push_log(primary_hash, format!("[files] {err}"));
             }
         }
         if let Some(path) = open_folder_req {
             if let Err(err) = self.bridge.open_in_folder(&path) {
-                self.push_log(self.selected_hash, format!("[files] {err}"));
+                self.push_log(primary_hash, format!("[files] {err}"));
             }
         }
     }
@@ -2078,19 +2118,21 @@ impl PeercraftApp {
             let mut clicked_sort: Option<TorrentColumn> = None;
             let mut toggle_col: Option<TorrentColumn> = None;
             let mut reset_cols = false;
-            let mut action_cmd: Option<EngineCommand> = None;
+            let mut action_cmds: Vec<EngineCommand> = Vec::new();
+            let mut queue_move_req: Option<(Vec<InfoHash>, isize)> = None;
             let mut open_folder_path: Option<PathBuf> = None;
             let mut set_location_for: Option<(InfoHash, PathBuf)> = None;
             let mut open_details_for: Option<InfoHash> = None;
             let mut open_properties_for: Option<TorrentSnapshot> = None;
-            let mut request_remove: Option<(InfoHash, String)> = None;
+            let mut request_remove: Option<Vec<(InfoHash, String)>> = None;
             let mut copy_hash: Option<String> = None;
             let mut copy_magnet_for: Option<InfoHash> = None;
             let mut save_torrent_for: Option<(InfoHash, String)> = None;
             let mut stream_req: Option<(InfoHash, usize, StreamLaunchMode)> = None;
             let mut queue_stream_req: Option<(TorrentSnapshot, StreamLaunchMode)> = None;
             let mut stop_stream_req: Option<InfoHash> = None;
-            let mut new_selection = self.selected_hash;
+            let visible_hashes: Vec<[u8; 20]> = rows.iter().map(|t| t.info_hash.0).collect();
+            let mut new_selection = self.selection.clone();
             let mut row_clicked = false;
             let panel_rect = ui.max_rect();
             let panel_avail_w = ui.available_width();
@@ -2256,7 +2298,9 @@ impl PeercraftApp {
                                 })
                                 .body(|mut body| {
                                     for t in &rows {
-                                        let is_selected = new_selection == Some(t.info_hash);
+                                        let is_selected = new_selection.contains(t.info_hash);
+                                        let is_primary =
+                                            new_selection.primary_info_hash() == Some(t.info_hash);
                                         let q_num = if t.queue_position > 0 {
                                             t.queue_position
                                         } else {
@@ -2466,7 +2510,7 @@ impl PeercraftApp {
                                             }
 
                                             let resp = row.response();
-                                            if self.scroll_selected_into_view && is_selected {
+                                            if self.scroll_selected_into_view && is_primary {
                                                 resp.scroll_to_me(Some(egui::Align::Center));
                                             }
                                             if let Some((tail_painter, item_spacing)) = tail_ctx {
@@ -2484,38 +2528,76 @@ impl PeercraftApp {
                                                 );
                                             }
                                             if resp.double_clicked() {
-                                                new_selection = Some(t.info_hash);
+                                                new_selection.select_plain(t.info_hash.0);
                                                 row_clicked = true;
                                                 open_folder_path =
                                                     Some(t.destination_folder_candidate());
-                                            } else if resp.clicked() || resp.secondary_clicked() {
-                                                new_selection = Some(t.info_hash);
+                                            } else if resp.clicked() {
+                                                let modifiers = ctx.input(|i| i.modifiers);
+                                                if modifiers.shift {
+                                                    new_selection.select_range_shift(
+                                                        t.info_hash.0,
+                                                        &visible_hashes,
+                                                    );
+                                                } else if modifiers.command || modifiers.ctrl {
+                                                    new_selection.toggle_ctrl(t.info_hash.0);
+                                                } else {
+                                                    new_selection.select_plain(t.info_hash.0);
+                                                }
+                                                row_clicked = true;
+                                            } else if resp.secondary_clicked() {
+                                                new_selection.handle_secondary_click(t.info_hash.0);
                                                 row_clicked = true;
                                             }
                                             resp.context_menu(|ui| {
-                                                // Keep torrent selected while interacting with its context menu.
+                                                // Keep selection intact while interacting with the context menu.
                                                 row_clicked = true;
+                                                let target_hashes: Vec<InfoHash> =
+                                                    if new_selection.contains(t.info_hash)
+                                                        && new_selection.len() > 1
+                                                    {
+                                                        new_selection.ordered_selected_info_hashes(
+                                                            &self.ui.snapshot.torrents,
+                                                        )
+                                                    } else {
+                                                        vec![t.info_hash]
+                                                    };
+                                                let batch_count = target_hashes.len();
+                                                let batch_label = |base: &str| {
+                                                    if batch_count > 1 {
+                                                        format!("{base} ({batch_count})")
+                                                    } else {
+                                                        base.to_owned()
+                                                    }
+                                                };
                                                 if ui
-                                                    .button("Start")
-                                                    .on_hover_text("Resume torrent (Space toggles Pause / Resume)")
+                                                    .button(batch_label("Start"))
+                                                    .on_hover_text(
+                                                        "Resume selected torrent(s) (Space toggles Pause / Resume)",
+                                                    )
                                                     .clicked()
                                                 {
-                                                    action_cmd =
-                                                        Some(EngineCommand::Resume(t.info_hash));
+                                                    for &h in &target_hashes {
+                                                        action_cmds.push(EngineCommand::Resume(h));
+                                                    }
                                                     ui.close_menu();
                                                 }
                                                 if ui
-                                                    .button("Pause")
-                                                    .on_hover_text("Pause torrent (Space toggles Pause / Resume)")
+                                                    .button(batch_label("Pause"))
+                                                    .on_hover_text(
+                                                        "Pause selected torrent(s) (Space toggles Pause / Resume)",
+                                                    )
                                                     .clicked()
                                                 {
-                                                    action_cmd =
-                                                        Some(EngineCommand::Pause(t.info_hash));
+                                                    for &h in &target_hashes {
+                                                        action_cmds.push(EngineCommand::Pause(h));
+                                                    }
                                                     ui.close_menu();
                                                 }
-                                                if ui.button("Stop").clicked() {
-                                                    action_cmd =
-                                                        Some(EngineCommand::Stop(t.info_hash));
+                                                if ui.button(batch_label("Stop")).clicked() {
+                                                    for &h in &target_hashes {
+                                                        action_cmds.push(EngineCommand::Stop(h));
+                                                    }
                                                     ui.close_menu();
                                                 }
                                                 ui.separator();
@@ -2596,23 +2678,54 @@ impl PeercraftApp {
                                                 {
                                                     ui.separator();
                                                 }
-                                                if ui.button("Update Tracker").clicked() {
-                                                    action_cmd =
-                                                        Some(EngineCommand::AnnounceAllTrackers(
-                                                            t.info_hash,
-                                                        ));
+                                                if ui.button(batch_label("Update Tracker")).clicked()
+                                                {
+                                                    for &h in &target_hashes {
+                                                        action_cmds.push(
+                                                            EngineCommand::AnnounceAllTrackers(h),
+                                                        );
+                                                    }
                                                     ui.close_menu();
                                                 }
+                                                let any_has_metadata = target_hashes.iter().any(|&h| {
+                                                    self.ui
+                                                        .snapshot
+                                                        .torrents
+                                                        .iter()
+                                                        .find(|s| s.info_hash == h)
+                                                        .is_some_and(|s| {
+                                                            s.status
+                                                                != TorrentStatus::FetchingMetadata
+                                                                && s.num_pieces > 0
+                                                        })
+                                                });
                                                 if ui
                                                     .add_enabled(
-                                                        has_metadata,
-                                                        egui::Button::new("Force Recheck"),
+                                                        any_has_metadata,
+                                                        egui::Button::new(batch_label(
+                                                            "Force Recheck",
+                                                        )),
                                                     )
                                                     .clicked()
                                                 {
-                                                    action_cmd = Some(EngineCommand::ForceRecheck(
-                                                        t.info_hash,
-                                                    ));
+                                                    for &h in &target_hashes {
+                                                        let ready = self
+                                                            .ui
+                                                            .snapshot
+                                                            .torrents
+                                                            .iter()
+                                                            .find(|s| s.info_hash == h)
+                                                            .is_some_and(|s| {
+                                                                s.status
+                                                                    != TorrentStatus::FetchingMetadata
+                                                                    && s.num_pieces > 0
+                                                            });
+                                                        if ready {
+                                                            action_cmds.push(
+                                                                EngineCommand::ForceRecheck(h),
+                                                            );
+                                                        }
+                                                    }
                                                     ui.close_menu();
                                                 }
                                                 if ui.button("Move Location...").clicked() {
@@ -2625,29 +2738,25 @@ impl PeercraftApp {
                                                     .checkbox(&mut seq, "Sequential download")
                                                     .changed()
                                                 {
-                                                    action_cmd = Some(
-                                                        EngineCommand::SetSequentialDownload {
-                                                            info_hash: t.info_hash,
-                                                            enabled: seq,
-                                                        },
-                                                    );
+                                                    for &h in &target_hashes {
+                                                        action_cmds.push(
+                                                            EngineCommand::SetSequentialDownload {
+                                                                info_hash: h,
+                                                                enabled: seq,
+                                                            },
+                                                        );
+                                                    }
                                                     ui.close_menu();
                                                 }
-                                                ui.menu_button("Queue", |ui| {
+                                                ui.menu_button(batch_label("Queue"), |ui| {
                                                     if ui.button("Move Up").clicked() {
-                                                        action_cmd =
-                                                            Some(EngineCommand::MoveQueue {
-                                                                info_hash: t.info_hash,
-                                                                delta: -1,
-                                                            });
+                                                        queue_move_req =
+                                                            Some((target_hashes.clone(), -1));
                                                         ui.close_menu();
                                                     }
                                                     if ui.button("Move Down").clicked() {
-                                                        action_cmd =
-                                                            Some(EngineCommand::MoveQueue {
-                                                                info_hash: t.info_hash,
-                                                                delta: 1,
-                                                            });
+                                                        queue_move_req =
+                                                            Some((target_hashes.clone(), 1));
                                                         ui.close_menu();
                                                     }
                                                 });
@@ -2661,7 +2770,7 @@ impl PeercraftApp {
                                                     open_details_for = Some(t.info_hash);
                                                     ui.close_menu();
                                                 }
-                                                ui.menu_button("Priority", |ui| {
+                                                ui.menu_button(batch_label("Priority"), |ui| {
                                                     for prio in [
                                                         TorrentPriority::High,
                                                         TorrentPriority::Normal,
@@ -2675,26 +2784,32 @@ impl PeercraftApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            action_cmd =
-                                                                Some(EngineCommand::SetPriority {
-                                                                    info_hash: t.info_hash,
-                                                                    priority: prio,
-                                                                });
+                                                            for &h in &target_hashes {
+                                                                action_cmds.push(
+                                                                    EngineCommand::SetPriority {
+                                                                        info_hash: h,
+                                                                        priority: prio,
+                                                                    },
+                                                                );
+                                                            }
                                                             ui.close_menu();
                                                         }
                                                     }
                                                 });
-                                                ui.menu_button("Labels", |ui| {
+                                                ui.menu_button(batch_label("Labels"), |ui| {
                                                     let is_none = t.label.is_none();
                                                     if ui
                                                         .selectable_label(is_none, "(None)")
                                                         .clicked()
                                                     {
-                                                        action_cmd =
-                                                            Some(EngineCommand::SetLabel {
-                                                                info_hash: t.info_hash,
-                                                                label: None,
-                                                            });
+                                                        for &h in &target_hashes {
+                                                            action_cmds.push(
+                                                                EngineCommand::SetLabel {
+                                                                    info_hash: h,
+                                                                    label: None,
+                                                                },
+                                                            );
+                                                        }
                                                         ui.close_menu();
                                                     }
                                                     for lbl in &self.settings.labels {
@@ -2704,23 +2819,46 @@ impl PeercraftApp {
                                                             .selectable_label(selected, lbl)
                                                             .clicked()
                                                         {
-                                                            action_cmd =
-                                                                Some(EngineCommand::SetLabel {
-                                                                    info_hash: t.info_hash,
-                                                                    label: Some(lbl.clone()),
-                                                                });
+                                                            for &h in &target_hashes {
+                                                                action_cmds.push(
+                                                                    EngineCommand::SetLabel {
+                                                                        info_hash: h,
+                                                                        label: Some(lbl.clone()),
+                                                                    },
+                                                                );
+                                                            }
                                                             ui.close_menu();
                                                         }
                                                     }
                                                 });
                                                 ui.separator();
+                                                let remove_label = if batch_count > 1 {
+                                                    format!("Remove... ({batch_count}) (Delete)")
+                                                } else {
+                                                    "Remove... (Delete)".to_owned()
+                                                };
                                                 if ui
-                                                    .button("Remove... (Delete)")
-                                                    .on_hover_text("Remove selected torrent (Delete)")
+                                                    .button(remove_label)
+                                                    .on_hover_text(
+                                                        "Remove selected torrent(s) (Delete)",
+                                                    )
                                                     .clicked()
                                                 {
-                                                    request_remove =
-                                                        Some((t.info_hash, t.name.clone()));
+                                                    let items = target_hashes
+                                                        .iter()
+                                                        .map(|&h| {
+                                                            let name = self
+                                                                .ui
+                                                                .snapshot
+                                                                .torrents
+                                                                .iter()
+                                                                .find(|s| s.info_hash == h)
+                                                                .map(|s| s.name.clone())
+                                                                .unwrap_or_else(|| h.to_hex());
+                                                            (h, name)
+                                                        })
+                                                        .collect();
+                                                    request_remove = Some(items);
                                                     ui.close_menu();
                                                 }
                                                 ui.separator();
@@ -2766,11 +2904,11 @@ impl PeercraftApp {
                             .is_some_and(|p| panel_rect.contains(p))
                 });
                 if clicked_empty {
-                    new_selection = None;
+                    new_selection.clear();
                 }
             }
 
-            self.selected_hash = new_selection;
+            self.selection = new_selection;
             if let Some(col) = toggle_col {
                 self.settings.toggle_column_visible(col);
                 self.bridge
@@ -2794,7 +2932,7 @@ impl PeercraftApp {
                     self.sort_asc = true;
                 }
             }
-            if let Some(cmd) = action_cmd {
+            for cmd in action_cmds {
                 match &cmd {
                     EngineCommand::Pause(h) => self.stop_player_if_for(*h),
                     EngineCommand::Stop(h) => {
@@ -2804,6 +2942,9 @@ impl PeercraftApp {
                     _ => {}
                 }
                 self.bridge.send_command(cmd);
+            }
+            if let Some((hashes, delta)) = queue_move_req {
+                self.move_hashes_in_queue(hashes, delta);
             }
             if let Some((hash, file_index, mode)) = stream_req {
                 if mode == StreamLaunchMode::OpenPlayer {
@@ -2818,8 +2959,8 @@ impl PeercraftApp {
             if let Some(hash) = stop_stream_req {
                 self.stop_stream_for(hash);
             }
-            if let Some(rem) = request_remove {
-                self.confirm_remove = Some(RemoveConfirmDialog::new(vec![rem]));
+            if let Some(rem_items) = request_remove {
+                self.confirm_remove = Some(RemoveConfirmDialog::new(rem_items));
             }
             if let Some(snap) = open_properties_for {
                 self.properties_dialog = Some(PropertiesDialog::from_snapshot(&snap, false));
@@ -2827,7 +2968,7 @@ impl PeercraftApp {
             if let Some(path) = open_folder_path {
                 if let Err(err) = self.bridge.open_in_folder(&path) {
                     self.push_log(
-                        self.selected_hash,
+                        self.selection.primary_info_hash(),
                         format!("[error] failed to open folder: {err}"),
                     );
                 }
@@ -2845,7 +2986,7 @@ impl PeercraftApp {
                 }
             }
             if let Some(hash) = open_details_for {
-                self.selected_hash = Some(hash);
+                self.selection.handle_secondary_click(hash.0);
                 self.detail_tab = DetailTab::Info;
                 self.show_details = true;
             }
@@ -2944,7 +3085,7 @@ impl PeercraftApp {
         let font_size = clamp_ui_font_size(self.settings.ui_font_size);
         let scale = theme::font_scale(font_size);
         let vp_id = egui::ViewportId::from_hash_of("peercraft_add_torrent_viewport");
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_app_id(crate::APP_ID)
             .with_title("Add New Torrent")
             .with_inner_size(theme::scaled_modal_size(
@@ -2957,6 +3098,9 @@ impl PeercraftApp {
                 font_size,
                 [680.0, 520.0],
             ));
+        if let Some(icon) = crate::shared_window_icon() {
+            builder = builder.with_icon(icon);
+        }
 
         let dark = self.dark_mode;
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
@@ -3121,7 +3265,7 @@ impl PeercraftApp {
                                             dialog.total_size.map(format_bytes).unwrap_or_else(
                                                 || "Unknown (fetching metadata...)".to_owned(),
                                             );
-                                        ui.monospace(size_text);
+                                        ui.label(size_text);
                                         ui.end_row();
 
                                         ui.label("Date:");
@@ -3129,7 +3273,7 @@ impl PeercraftApp {
                                             .creation_date
                                             .map(|ts| format!("Unix {ts}"))
                                             .unwrap_or_else(|| "-".to_owned());
-                                        ui.monospace(date_text);
+                                        ui.label(date_text);
                                         ui.end_row();
                                     });
 
@@ -3157,41 +3301,95 @@ impl PeercraftApp {
                                             }
                                         }
                                     });
-                                    ui.add_space(4.0);
-                                    egui::ScrollArea::both()
-                                        .id_salt("add_torrent_files_scroll")
-                                        .max_height((200.0 * scale).round())
-                                        .auto_shrink([false, true])
+                                    ui.add_space(6.0);
+                                    egui::Frame::group(ui.style())
+                                        .fill(theme::surface_bg(dark))
+                                        .stroke(theme::hairline_stroke(dark))
+                                        .inner_margin(Margin::symmetric(8, 6))
                                         .show(ui, |ui| {
-                                            egui::Grid::new("add_torrent_files_grid")
-                                                .striped(true)
-                                                .num_columns(4)
-                                                .spacing([10.0, 3.0])
+                                            let avail_w = ui.available_width();
+                                            let row_h = theme::table_row_height(font_size);
+                                            let check_w = 24.0;
+                                            let size_w = (82.0 * scale).round();
+                                            let spacing_x = 10.0;
+                                            let fixed_w = check_w + size_w + spacing_x * 3.0 + 14.0;
+                                            let flex_w = (avail_w - fixed_w).max(220.0);
+                                            let name_w = (flex_w * 0.44).round().max(110.0);
+                                            let path_w = (flex_w - name_w).round().max(110.0);
+
+                                            egui::ScrollArea::both()
+                                                .id_salt("add_torrent_files_scroll")
+                                                .min_scrolled_height((150.0 * scale).round())
+                                                .max_height((220.0 * scale).round())
+                                                .auto_shrink([false, false])
                                                 .show(ui, |ui| {
-                                                    ui.strong("");
-                                                    ui.strong("Name");
-                                                    ui.strong("Path");
-                                                    ui.strong("Size");
-                                                    ui.end_row();
-                                                    for f in &mut dialog.files {
-                                                        ui.checkbox(&mut f.selected, "");
-                                                        ui.add(
-                                                            egui::Label::new(&f.name)
-                                                                .selectable(false),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(&f.path)
-                                                                .selectable(false),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format_bytes(f.size))
-                                                                    .monospace(),
-                                                            )
-                                                            .selectable(false),
-                                                        );
-                                                        ui.end_row();
-                                                    }
+                                                    egui::Grid::new("add_torrent_files_grid")
+                                                        .striped(true)
+                                                        .num_columns(4)
+                                                        .min_col_width(0.0)
+                                                        .spacing([spacing_x, 4.0])
+                                                        .show(ui, |ui| {
+                                                            ui.add_sized(
+                                                                [check_w, row_h],
+                                                                egui::Label::new("")
+                                                                    .selectable(false),
+                                                            );
+                                                            ui.add_sized(
+                                                                [name_w, row_h],
+                                                                egui::Label::new(
+                                                                    RichText::new("Name").strong(),
+                                                                )
+                                                                .selectable(false)
+                                                                .halign(Align::LEFT),
+                                                            );
+                                                            ui.add_sized(
+                                                                [path_w, row_h],
+                                                                egui::Label::new(
+                                                                    RichText::new("Path").strong(),
+                                                                )
+                                                                .selectable(false)
+                                                                .halign(Align::LEFT),
+                                                            );
+                                                            ui.add_sized(
+                                                                [size_w, row_h],
+                                                                egui::Label::new(
+                                                                    RichText::new("Size").strong(),
+                                                                )
+                                                                .selectable(false)
+                                                                .halign(Align::RIGHT),
+                                                            );
+                                                            ui.end_row();
+                                                            for f in &mut dialog.files {
+                                                                ui.checkbox(&mut f.selected, "");
+                                                                ui.add_sized(
+                                                                    [name_w, row_h],
+                                                                    egui::Label::new(&f.name)
+                                                                        .selectable(false)
+                                                                        .truncate()
+                                                                        .halign(Align::LEFT),
+                                                                )
+                                                                .on_hover_text(&f.name);
+                                                                ui.add_sized(
+                                                                    [path_w, row_h],
+                                                                    egui::Label::new(&f.path)
+                                                                        .selectable(false)
+                                                                        .truncate()
+                                                                        .halign(Align::LEFT),
+                                                                )
+                                                                .on_hover_text(&f.path);
+                                                                ui.add_sized(
+                                                                    [size_w, row_h],
+                                                                    egui::Label::new(format_bytes(
+                                                                        f.size,
+                                                                    ))
+                                                                    .selectable(false)
+                                                                    .halign(Align::RIGHT),
+                                                                );
+                                                                ui.end_row();
+                                                            }
+                                                        });
+                                                    // Bottom padding ensures a horizontal scrollbar never overlaps the last row.
+                                                    ui.add_space(16.0);
                                                 });
                                         });
                                 }
@@ -3539,6 +3737,7 @@ impl PeercraftApp {
 
         if self.show_magnet_prompt {
             let mut open = true;
+            let mut submit_magnet = false;
             let magnet_w = (480.0 * modal_scale).round().min(680.0).min(max_modal_w);
             egui::Window::new("Add Torrent from URL / Magnet")
                 .title_bar(false)
@@ -3550,17 +3749,114 @@ impl PeercraftApp {
                 .show(ctx, |ui| {
                     theme::modal_header_banner(ui, "Add Torrent from URL / Magnet", None);
                     ui.add_space(8.0);
+                    let input_id = egui::Id::new("add_magnet_uri_input");
                     egui::Grid::new("add_magnet_grid")
                         .num_columns(2)
                         .min_col_width(82.0)
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Magnet URI:");
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.ui.magnet_input)
+                                    .id(input_id)
                                     .hint_text("magnet:?xt=urn:btih:...")
                                     .desired_width(f32::INFINITY),
                             );
+                            if self.focus_magnet_input {
+                                resp.request_focus();
+                                self.focus_magnet_input = false;
+                            }
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.ui.magnet_input.trim().is_empty()
+                            {
+                                submit_magnet = true;
+                            }
+                            let text_edit_id = resp.id;
+                            resp.context_menu(|ui| {
+                                let mut state = egui::TextEdit::load_state(ui.ctx(), text_edit_id)
+                                    .unwrap_or_default();
+                                let mut state_dirty = false;
+                                let (sel_start, sel_end) = selected_char_bounds(
+                                    &self.ui.magnet_input,
+                                    state.cursor.char_range(),
+                                );
+                                let has_selection = sel_end > sel_start;
+
+                                if ui
+                                    .add_enabled(has_selection, egui::Button::new("Cut"))
+                                    .clicked()
+                                {
+                                    let selected =
+                                        slice_char_range(&self.ui.magnet_input, sel_start, sel_end);
+                                    ui.ctx().copy_text(selected);
+                                    let new_pos = splice_char_range(
+                                        &mut self.ui.magnet_input,
+                                        sel_start,
+                                        sel_end,
+                                        "",
+                                    );
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(egui::text::CCursor::new(
+                                            new_pos,
+                                        )),
+                                    ));
+                                    state_dirty = true;
+                                    resp.request_focus();
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add_enabled(has_selection, egui::Button::new("Copy"))
+                                    .clicked()
+                                {
+                                    let selected =
+                                        slice_char_range(&self.ui.magnet_input, sel_start, sel_end);
+                                    ui.ctx().copy_text(selected);
+                                    resp.request_focus();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Paste").clicked() {
+                                    if let Some(clip) = read_system_clipboard_text() {
+                                        let sanitized = clip.replace(['\r', '\n'], "");
+                                        let new_pos = splice_char_range(
+                                            &mut self.ui.magnet_input,
+                                            sel_start,
+                                            sel_end,
+                                            &sanitized,
+                                        );
+                                        state.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::one(
+                                                egui::text::CCursor::new(new_pos),
+                                            ),
+                                        ));
+                                        state_dirty = true;
+                                    }
+                                    resp.request_focus();
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        !self.ui.magnet_input.is_empty(),
+                                        egui::Button::new("Select All"),
+                                    )
+                                    .clicked()
+                                {
+                                    let char_len = self.ui.magnet_input.chars().count();
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(char_len),
+                                        ),
+                                    ));
+                                    state_dirty = true;
+                                    resp.request_focus();
+                                    ui.close_menu();
+                                }
+                                if state_dirty {
+                                    state.store(ui.ctx(), text_edit_id);
+                                }
+                            });
                             ui.end_row();
                         });
                     ui.add_space(10.0);
@@ -3570,23 +3866,29 @@ impl PeercraftApp {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui.add(theme::secondary_button("Cancel")).clicked() {
                             self.show_magnet_prompt = false;
+                            self.focus_magnet_input = false;
                         }
                         let can_submit = !self.ui.magnet_input.trim().is_empty();
                         if ui
                             .add_enabled(can_submit, theme::primary_button("Add"))
                             .clicked()
                         {
-                            let uri = self.ui.magnet_input.trim().to_owned();
-                            if !uri.is_empty() {
-                                self.ui.magnet_input.clear();
-                                self.show_magnet_prompt = false;
-                                self.open_add_dialog_for_magnet(uri);
-                            }
+                            submit_magnet = true;
                         }
                     });
                 });
+            if submit_magnet {
+                let uri = self.ui.magnet_input.trim().to_owned();
+                if !uri.is_empty() {
+                    self.ui.magnet_input.clear();
+                    self.show_magnet_prompt = false;
+                    self.focus_magnet_input = false;
+                    self.open_add_dialog_for_magnet(uri);
+                }
+            }
             if !open {
                 self.show_magnet_prompt = false;
+                self.focus_magnet_input = false;
             }
         }
 
@@ -3728,6 +4030,7 @@ impl PeercraftApp {
         }
         if self.show_magnet_prompt {
             self.show_magnet_prompt = false;
+            self.focus_magnet_input = false;
             return true;
         }
         if self.show_about_modal {
@@ -3754,37 +4057,46 @@ impl PeercraftApp {
     }
 
     fn request_remove_selected(&mut self) {
-        if let Some(h) = self.selected_hash {
-            let name = self
-                .ui
-                .snapshot
-                .torrents
-                .iter()
-                .find(|t| t.info_hash == h)
-                .map(|t| t.name.clone())
-                .unwrap_or_else(|| h.to_hex());
-            self.confirm_remove = Some(RemoveConfirmDialog::new(vec![(h, name)]));
+        let items: Vec<(InfoHash, String)> = self
+            .selected_info_hashes()
+            .into_iter()
+            .map(|h| {
+                let name = self
+                    .ui
+                    .snapshot
+                    .torrents
+                    .iter()
+                    .find(|t| t.info_hash == h)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| h.to_hex());
+                (h, name)
+            })
+            .collect();
+        if !items.is_empty() {
+            self.confirm_remove = Some(RemoveConfirmDialog::new(items));
         }
     }
 
     fn toggle_pause_resume_selected(&mut self) {
-        let Some(h) = self.selected_hash else {
+        let hashes = self.selected_info_hashes();
+        if hashes.is_empty() {
             return;
-        };
-        let Some(status) = self
-            .ui
-            .snapshot
-            .torrents
-            .iter()
-            .find(|t| t.info_hash == h)
-            .map(|t| t.status)
-        else {
-            return;
-        };
-        if should_pause_on_toggle(status) {
-            self.ui.pause_torrent(h);
-        } else {
-            self.ui.resume_torrent(h);
+        }
+        let any_active = hashes.iter().any(|&h| {
+            self.ui
+                .snapshot
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == h)
+                .is_some_and(|t| should_pause_on_toggle(t.status))
+        });
+        for h in hashes {
+            if any_active {
+                self.stop_player_if_for(h);
+                self.ui.pause_torrent(h);
+            } else {
+                self.ui.resume_torrent(h);
+            }
         }
     }
 
@@ -3820,7 +4132,7 @@ impl PeercraftApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::M)) {
-            self.show_magnet_prompt = true;
+            self.open_magnet_prompt();
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
@@ -3828,8 +4140,18 @@ impl PeercraftApp {
             return;
         }
 
-        // Bare-key shortcuts are strictly gated when any widget wants keyboard input.
+        // List selection & bare-key shortcuts are strictly gated when any widget wants keyboard input.
         if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            let visible_hashes: Vec<[u8; 20]> = self
+                .filtered_sorted_torrents()
+                .iter()
+                .map(|t| t.info_hash.0)
+                .collect();
+            self.selection.select_all(&visible_hashes);
             return;
         }
 
@@ -3863,10 +4185,14 @@ impl PeercraftApp {
                 .iter()
                 .map(|t| t.info_hash)
                 .collect();
-            let next = apply_selection_nav(self.selected_hash, &visible_hashes, nav);
-            if next != self.selected_hash {
-                self.selected_hash = next;
-                self.scroll_selected_into_view = next.is_some();
+            let current_primary = self.selection.primary_info_hash();
+            let next = apply_selection_nav(current_primary, &visible_hashes, nav);
+            match next {
+                Some(h) => {
+                    self.selection.select_plain(h.0);
+                    self.scroll_selected_into_view = true;
+                }
+                None => self.selection.clear(),
             }
             return;
         }
@@ -3876,7 +4202,7 @@ impl PeercraftApp {
             return;
         }
 
-        if self.selected_hash.is_some()
+        if !self.selection.is_empty()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
         {
             self.request_remove_selected();
@@ -3980,6 +4306,238 @@ impl eframe::App for PeercraftApp {
             }
             self.bridge.send_command(EngineCommand::Shutdown);
         }
+    }
+}
+
+/// Multi-selection state for the main torrent list (`Click`, `Ctrl+Click`, `Shift+Click`, `Ctrl+A`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TorrentSelection {
+    selected_hashes: HashSet<[u8; 20]>,
+    primary_selected: Option<[u8; 20]>,
+    selection_anchor: Option<[u8; 20]>,
+}
+
+impl TorrentSelection {
+    fn clear(&mut self) {
+        self.selected_hashes.clear();
+        self.primary_selected = None;
+        self.selection_anchor = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.selected_hashes.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.selected_hashes.len()
+    }
+
+    fn contains(&self, hash: InfoHash) -> bool {
+        self.selected_hashes.contains(&hash.0)
+    }
+
+    fn primary_info_hash(&self) -> Option<InfoHash> {
+        self.primary_selected.map(InfoHash::new)
+    }
+
+    /// Plain click: clear existing selection and select only `hash`.
+    fn select_plain(&mut self, hash: [u8; 20]) {
+        self.selected_hashes.clear();
+        self.selected_hashes.insert(hash);
+        self.primary_selected = Some(hash);
+        self.selection_anchor = Some(hash);
+    }
+
+    /// `Ctrl+Click` / `Cmd+Click`: toggle `hash` in `selected_hashes` and update primary/anchor.
+    fn toggle_ctrl(&mut self, hash: [u8; 20]) {
+        if self.selected_hashes.remove(&hash) {
+            if self.primary_selected == Some(hash) {
+                self.primary_selected = self.selected_hashes.iter().copied().next();
+            }
+            if self.selection_anchor == Some(hash) {
+                self.selection_anchor = self.primary_selected;
+            }
+        } else {
+            self.selected_hashes.insert(hash);
+            self.primary_selected = Some(hash);
+            self.selection_anchor = Some(hash);
+        }
+    }
+
+    /// `Shift+Click`: select the contiguous range between `selection_anchor` and `clicked`
+    /// in the currently filtered and sorted `visible_order`.
+    fn select_range_shift(&mut self, clicked: [u8; 20], visible_order: &[[u8; 20]]) {
+        let clicked_idx = visible_order.iter().position(|&h| h == clicked);
+        let anchor_idx = self
+            .selection_anchor
+            .and_then(|anchor| visible_order.iter().position(|&h| h == anchor));
+        if let (Some(a), Some(b)) = (anchor_idx, clicked_idx) {
+            let (start, end) = if a <= b { (a, b) } else { (b, a) };
+            self.selected_hashes.clear();
+            for &h in &visible_order[start..=end] {
+                self.selected_hashes.insert(h);
+            }
+            self.primary_selected = Some(clicked);
+        } else {
+            self.select_plain(clicked);
+        }
+    }
+
+    /// `Ctrl+A`: select all torrents in `visible_order`.
+    fn select_all(&mut self, visible_order: &[[u8; 20]]) {
+        self.selected_hashes.clear();
+        for &h in visible_order {
+            self.selected_hashes.insert(h);
+        }
+        if visible_order.is_empty() {
+            self.primary_selected = None;
+            self.selection_anchor = None;
+        } else {
+            if self
+                .primary_selected
+                .is_none_or(|h| !self.selected_hashes.contains(&h))
+            {
+                self.primary_selected = visible_order.first().copied();
+            }
+            if self
+                .selection_anchor
+                .is_none_or(|h| !self.selected_hashes.contains(&h))
+            {
+                self.selection_anchor = visible_order.first().copied();
+            }
+        }
+    }
+
+    /// Right-click: preserve multi-selection if `clicked` is already selected (updating primary);
+    /// otherwise switch selection to only `clicked`.
+    fn handle_secondary_click(&mut self, clicked: [u8; 20]) {
+        if self.selected_hashes.contains(&clicked) {
+            self.primary_selected = Some(clicked);
+        } else {
+            self.select_plain(clicked);
+        }
+    }
+
+    /// Drops hashes that no longer exist in the engine snapshot and repairs primary/anchor.
+    fn prune(&mut self, live: &HashSet<[u8; 20]>) {
+        self.selected_hashes.retain(|h| live.contains(h));
+        if self
+            .primary_selected
+            .is_some_and(|h| !self.selected_hashes.contains(&h))
+        {
+            self.primary_selected = self.selected_hashes.iter().copied().next();
+        }
+        if self
+            .selection_anchor
+            .is_some_and(|h| !self.selected_hashes.contains(&h))
+        {
+            self.selection_anchor = self.primary_selected;
+        }
+    }
+
+    /// Returns all selected hashes ordered consistently with `torrents`.
+    fn ordered_selected_info_hashes(&self, torrents: &[TorrentSnapshot]) -> Vec<InfoHash> {
+        if self.selected_hashes.is_empty() {
+            return Vec::new();
+        }
+        torrents
+            .iter()
+            .filter(|t| self.selected_hashes.contains(&t.info_hash.0))
+            .map(|t| t.info_hash)
+            .collect()
+    }
+}
+
+fn char_idx_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+fn selected_char_bounds(text: &str, range: Option<egui::text::CCursorRange>) -> (usize, usize) {
+    let char_len = text.chars().count();
+    match range {
+        Some(r) => {
+            let start = r.primary.index.min(r.secondary.index).min(char_len);
+            let end = r.primary.index.max(r.secondary.index).min(char_len);
+            (start, end)
+        }
+        None => (char_len, char_len),
+    }
+}
+
+fn slice_char_range(text: &str, start_char: usize, end_char: usize) -> String {
+    let char_len = text.chars().count();
+    let start = start_char.min(char_len);
+    let end = end_char.clamp(start, char_len);
+    let start_byte = char_idx_to_byte_idx(text, start);
+    let end_byte = char_idx_to_byte_idx(text, end);
+    text[start_byte..end_byte].to_owned()
+}
+
+fn splice_char_range(
+    text: &mut String,
+    start_char: usize,
+    end_char: usize,
+    replacement: &str,
+) -> usize {
+    let char_len = text.chars().count();
+    let start = start_char.min(char_len);
+    let end = end_char.clamp(start, char_len);
+    let start_byte = char_idx_to_byte_idx(text, start);
+    let end_byte = char_idx_to_byte_idx(text, end);
+    text.replace_range(start_byte..end_byte, replacement);
+    start + replacement.chars().count()
+}
+
+fn run_clipboard_reader(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Reads plain text from the OS clipboard using native platform utilities (no extra dependencies).
+fn read_system_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            &[
+                ("wl-paste", &["--no-newline"]),
+                ("xclip", &["-o", "-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--output"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-o", "-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--output"]),
+                ("wl-paste", &["--no-newline"]),
+            ]
+        };
+        for &(prog, args) in candidates {
+            if let Some(text) = run_clipboard_reader(prog, args) {
+                return Some(text);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_clipboard_reader("pbpaste", &[])
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_clipboard_reader("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
     }
 }
 
@@ -4201,8 +4759,8 @@ fn torrent_table_column_spec(col: TorrentColumn, ui_font_size: u8) -> Column {
         TorrentColumn::Eta => Column::initial(58.0 + extra * 3.0)
             .at_least(54.0)
             .clip(true),
-        TorrentColumn::Ratio => Column::initial(52.0 + extra * 3.0)
-            .at_least(48.0)
+        TorrentColumn::Ratio => Column::initial(56.0 + extra * 3.0)
+            .at_least(50.0)
             .clip(true),
         TorrentColumn::Downloaded => Column::initial(86.0 + extra * 5.0)
             .at_least(70.0)
@@ -4473,7 +5031,7 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: 
     ui.horizontal(|ui| {
         ui.label(RichText::new("Downloaded:").color(ui.visuals().weak_text_color()));
         paint_pieces_bar(ui, t, dark);
-        ui.monospace(format!("{:5.1}%", t.progress.clamp(0.0, 1.0) * 100.0));
+        ui.label(format!("{:5.1}%", t.progress.clamp(0.0, 1.0) * 100.0));
     });
     ui.add_space(8.0);
 
@@ -4490,35 +5048,35 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: 
         .spacing([14.0, 4.0])
         .show(ui, |ui| {
             ui.label(RichText::new("Time Elapsed:").color(label_color));
-            ui.monospace(format_duration(t.elapsed_secs));
+            ui.label(format_duration(t.elapsed_secs));
             ui.label(RichText::new("Remaining:").color(label_color));
-            ui.monospace(format_eta(remaining, t.download_rate_bps));
+            ui.label(format_eta(remaining, t.download_rate_bps));
             ui.label(RichText::new("Wasted:").color(label_color));
-            ui.monospace(format_bytes(0));
+            ui.label(format_bytes(0));
             ui.end_row();
 
             ui.label(RichText::new("Downloaded:").color(label_color));
-            ui.monospace(format_bytes(t.downloaded_bytes));
+            ui.label(format_bytes(t.downloaded_bytes));
             ui.label(RichText::new("Uploaded:").color(label_color));
-            ui.monospace(format_bytes(t.uploaded_bytes));
+            ui.label(format_bytes(t.uploaded_bytes));
             ui.label(RichText::new("Seeds:").color(label_color));
-            ui.monospace(format_swarm_count(conn_seeds, swarm_seeds));
+            ui.label(format_swarm_count(conn_seeds, swarm_seeds));
             ui.end_row();
 
             ui.label(RichText::new("Download Speed:").color(label_color));
-            ui.monospace(format_speed(t.download_rate_bps));
+            ui.label(format_speed(t.download_rate_bps));
             ui.label(RichText::new("Upload Speed:").color(label_color));
-            ui.monospace(format_speed(t.upload_rate_bps));
+            ui.label(format_speed(t.upload_rate_bps));
             ui.label(RichText::new("Peers:").color(label_color));
-            ui.monospace(format_swarm_count(conn_peers, swarm_peers));
+            ui.label(format_swarm_count(conn_peers, swarm_peers));
             ui.end_row();
 
             ui.label(RichText::new("Down Limit:").color(label_color));
-            ui.monospace(format_rate_limit(t.properties.max_download_kbps));
+            ui.label(format_rate_limit(t.properties.max_download_kbps));
             ui.label(RichText::new("Up Limit:").color(label_color));
-            ui.monospace(format_rate_limit(t.properties.max_upload_kbps));
+            ui.label(format_rate_limit(t.properties.max_upload_kbps));
             ui.label(RichText::new("Share Ratio:").color(label_color));
-            ui.monospace(format_ratio(t.uploaded_bytes, t.downloaded_bytes));
+            ui.label(format_ratio(t.uploaded_bytes, t.downloaded_bytes));
             ui.end_row();
 
             ui.label(RichText::new("Status:").color(label_color));
@@ -4549,11 +5107,11 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: 
             ui.end_row();
 
             ui.label(RichText::new("Total Size:").color(label_color));
-            ui.monospace(format_bytes(t.total_bytes));
+            ui.label(format_bytes(t.total_bytes));
             ui.end_row();
 
             ui.label(RichText::new("Pieces:").color(label_color));
-            ui.monospace(format!(
+            ui.label(format!(
                 "{} x {} (have {})",
                 t.num_pieces,
                 format_bytes(t.piece_length),
@@ -6022,7 +6580,7 @@ fn format_event(ev: &EngineEvent) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
 
     use bt_core::{
         Bitfield, EngineSnapshot, InfoHash, PeerSnapshot, TorrentPriority, TorrentProperties,
@@ -6035,10 +6593,11 @@ mod tests {
 
     use super::{
         apply_selection_nav, downloading_pill_colors, format_rate_limit, format_status_bar_text,
-        format_swarm_count, matches_search_query, should_pause_on_toggle, sort_peers,
-        sort_trackers, speed_graph_palette, speed_plot_y_ceiling, speed_sample_from_snapshot,
-        step_selection, table_row_tail_fill, toggle_sort, torrent_peer_counts, torrent_seed_counts,
-        PeerSortColumn, SelectionNav, SpeedSample, TrackerSortColumn, MIN_SPEED_Y_CEILING_BPS,
+        format_swarm_count, matches_search_query, should_pause_on_toggle, slice_char_range,
+        sort_peers, sort_trackers, speed_graph_palette, speed_plot_y_ceiling,
+        speed_sample_from_snapshot, splice_char_range, step_selection, table_row_tail_fill,
+        toggle_sort, torrent_peer_counts, torrent_seed_counts, PeerSortColumn, SelectionNav,
+        SpeedSample, TorrentSelection, TrackerSortColumn, MIN_SPEED_Y_CEILING_BPS,
     };
 
     #[test]
@@ -6787,5 +7346,130 @@ mod tests {
         assert_eq!(format_playback_time(75.4), "01:15");
         assert_eq!(format_playback_time(3661.9), "1:01:01");
         assert_eq!(format_playback_time(-5.0), "00:00");
+    }
+
+    #[test]
+    fn multi_selection_plain_click_ctrl_toggle_shift_range_and_select_all() {
+        let h0 = [0x01; 20];
+        let h1 = [0x02; 20];
+        let h2 = [0x03; 20];
+        let h3 = [0x04; 20];
+        let h4 = [0x05; 20];
+        let visible = [h0, h1, h2, h3, h4];
+
+        let mut sel = TorrentSelection::default();
+        assert!(sel.is_empty());
+
+        // Plain click selects only the clicked row and sets both primary and anchor.
+        sel.select_plain(h1);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(InfoHash::new(h1)));
+        assert_eq!(sel.primary_selected, Some(h1));
+        assert_eq!(sel.selection_anchor, Some(h1));
+
+        // Plain click on another row replaces selection.
+        sel.select_plain(h2);
+        assert_eq!(sel.len(), 1);
+        assert!(!sel.contains(InfoHash::new(h1)));
+        assert!(sel.contains(InfoHash::new(h2)));
+        assert_eq!(sel.primary_selected, Some(h2));
+        assert_eq!(sel.selection_anchor, Some(h2));
+
+        // Ctrl+Click adds another row while preserving the existing one.
+        sel.toggle_ctrl(h4);
+        assert_eq!(sel.len(), 2);
+        assert!(sel.contains(InfoHash::new(h2)));
+        assert!(sel.contains(InfoHash::new(h4)));
+        assert_eq!(sel.primary_selected, Some(h4));
+        assert_eq!(sel.selection_anchor, Some(h4));
+
+        // Ctrl+Click on an already selected row toggles it off and updates primary/anchor.
+        sel.toggle_ctrl(h4);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(InfoHash::new(h2)));
+        assert!(!sel.contains(InfoHash::new(h4)));
+        assert_eq!(sel.primary_selected, Some(h2));
+        assert_eq!(sel.selection_anchor, Some(h2));
+
+        // Shift+Click top-to-bottom from anchor h1 to h3 selects h1..=h3.
+        sel.select_plain(h1);
+        sel.select_range_shift(h3, &visible);
+        assert_eq!(sel.len(), 3);
+        assert!(!sel.contains(InfoHash::new(h0)));
+        assert!(sel.contains(InfoHash::new(h1)));
+        assert!(sel.contains(InfoHash::new(h2)));
+        assert!(sel.contains(InfoHash::new(h3)));
+        assert!(!sel.contains(InfoHash::new(h4)));
+        assert_eq!(sel.primary_selected, Some(h3));
+        assert_eq!(sel.selection_anchor, Some(h1));
+
+        // Shift+Click bottom-to-top from anchor h3 to h0 selects h0..=h3.
+        sel.select_plain(h3);
+        sel.select_range_shift(h0, &visible);
+        assert_eq!(sel.len(), 4);
+        assert!(sel.contains(InfoHash::new(h0)));
+        assert!(sel.contains(InfoHash::new(h1)));
+        assert!(sel.contains(InfoHash::new(h2)));
+        assert!(sel.contains(InfoHash::new(h3)));
+        assert!(!sel.contains(InfoHash::new(h4)));
+        assert_eq!(sel.primary_selected, Some(h0));
+        assert_eq!(sel.selection_anchor, Some(h3));
+
+        // Right-clicking an already selected row preserves multi-selection and updates primary.
+        sel.handle_secondary_click(h2);
+        assert_eq!(sel.len(), 4);
+        assert_eq!(sel.primary_selected, Some(h2));
+
+        // Right-clicking an unselected row switches selection to only that row.
+        sel.handle_secondary_click(h4);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains(InfoHash::new(h4)));
+        assert_eq!(sel.primary_selected, Some(h4));
+
+        // Ctrl+A selects all currently visible rows.
+        let filtered = [h1, h3, h4];
+        sel.select_all(&filtered);
+        assert_eq!(sel.len(), 3);
+        assert!(sel.contains(InfoHash::new(h1)));
+        assert!(sel.contains(InfoHash::new(h3)));
+        assert!(sel.contains(InfoHash::new(h4)));
+        assert!(!sel.contains(InfoHash::new(h0)));
+
+        // Ctrl+A on an empty visible list clears selection cleanly.
+        sel.select_all(&[]);
+        assert!(sel.is_empty());
+        assert_eq!(sel.primary_selected, None);
+        assert_eq!(sel.selection_anchor, None);
+
+        // Pruning removes deleted torrents and repairs primary/anchor.
+        sel.select_all(&visible);
+        let live: HashSet<[u8; 20]> = [h2, h4].into_iter().collect();
+        sel.prune(&live);
+        assert_eq!(sel.len(), 2);
+        assert!(sel.primary_selected.is_some_and(|h| live.contains(&h)));
+        assert!(sel.selection_anchor.is_some_and(|h| live.contains(&h)));
+    }
+
+    #[test]
+    fn text_edit_char_range_splice_handles_unicode_and_selection_replacement() {
+        let mut s = "magnet:?dn=café&xt=abc".to_owned();
+        // Select "café" (char indices 11..15)
+        let selected = slice_char_range(&s, 11, 15);
+        assert_eq!(selected, "café");
+
+        // Replace selection with pasted text
+        let cursor = splice_char_range(&mut s, 11, 15, "ubuntu");
+        assert_eq!(s, "magnet:?dn=ubuntu&xt=abc");
+        assert_eq!(cursor, 17);
+
+        // Insert at cursor when selection is empty (collapsed range)
+        let cursor2 = splice_char_range(&mut s, cursor, cursor, "-24");
+        assert_eq!(s, "magnet:?dn=ubuntu-24&xt=abc");
+        assert_eq!(cursor2, 20);
+
+        // Cut removes selected range and returns start index
+        let cursor3 = splice_char_range(&mut s, 11, 20, "");
+        assert_eq!(s, "magnet:?dn=&xt=abc");
+        assert_eq!(cursor3, 11);
     }
 }

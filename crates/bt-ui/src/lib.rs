@@ -15,6 +15,7 @@ pub mod theme;
 pub mod tray;
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use bt_core::{
     AddTorrentOptions, EngineCommand, EngineSnapshot, InfoHash, Metainfo, TorrentPriority,
@@ -24,8 +25,53 @@ use bt_core::{
 /// in `assets/peercraft.desktop`.
 pub const APP_ID: &str = "peercraft";
 
-/// Embedded 128×128 RGBA PNG icon shared by the main window, secondary viewports, and system tray.
+/// Embedded 256×256 RGBA PNG icon for crisp HiDPI / Retina window title-bars and taskbars.
+pub const ICON_256_PNG: &[u8] = include_bytes!("../../../assets/icons/peercraft-256.png");
+
+/// Embedded 128×128 RGBA PNG icon used as window icon fallback and HiDPI system tray pixmap.
 pub const ICON_128_PNG: &[u8] = include_bytes!("../../../assets/icons/peercraft-128.png");
+
+/// Embedded 64×64 RGBA PNG icon used for HiDPI / Retina system tray icons.
+pub const ICON_64_PNG: &[u8] = include_bytes!("../../../assets/icons/peercraft-64.png");
+
+/// Embedded 32×32 RGBA PNG icon used for standard-DPI system tray icons.
+pub const ICON_32_PNG: &[u8] = include_bytes!("../../../assets/icons/peercraft-32.png");
+
+/// Decodes the first valid PNG icon from `candidates` without panicking.
+pub fn decode_png_icon(candidates: &[&[u8]]) -> Option<egui::IconData> {
+    candidates
+        .iter()
+        .find_map(|bytes| eframe::icon_data::from_png_bytes(bytes).ok())
+}
+
+/// Returns the cached high-resolution application window icon (`256×256`, falling back to
+/// `128×128`) as a cheaply cloneable [`Arc`] for the main window and secondary OS viewports.
+pub fn shared_window_icon() -> Option<Arc<egui::IconData>> {
+    static WINDOW_ICON: OnceLock<Option<Arc<egui::IconData>>> = OnceLock::new();
+    WINDOW_ICON
+        .get_or_init(|| decode_png_icon(&[ICON_256_PNG, ICON_128_PNG, ICON_64_PNG]).map(Arc::new))
+        .clone()
+}
+
+/// Returns RGBA pixel data for the native system tray icon (`64×64` for crisp HiDPI scaling,
+/// falling back to `128×128` then `32×32`).
+pub fn tray_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    decode_png_icon(&[ICON_64_PNG, ICON_128_PNG, ICON_32_PNG])
+        .map(|icon| (icon.width, icon.height, icon.rgba))
+}
+
+/// Returns multi-resolution `(width, height, rgba)` tray pixmaps (`32`, `64`, `128`) so
+/// StatusNotifierItem trays on Linux can pick the sharpest native size for any panel scale.
+pub fn tray_icon_pixmaps() -> Vec<(u32, u32, Vec<u8>)> {
+    [ICON_32_PNG, ICON_64_PNG, ICON_128_PNG]
+        .iter()
+        .filter_map(|bytes| {
+            eframe::icon_data::from_png_bytes(bytes)
+                .ok()
+                .map(|icon| (icon.width, icon.height, icon.rgba))
+        })
+        .collect()
+}
 
 /// Thin UI controller that queues [`EngineCommand`]s and holds the latest [`EngineSnapshot`].
 #[derive(Debug, Default)]
@@ -161,10 +207,36 @@ mod tests {
     #[test]
     fn embedded_icon_decodes_as_128x128_rgba_and_app_id_matches_desktop_entry() {
         assert_eq!(APP_ID, "peercraft");
-        let icon = eframe::icon_data::from_png_bytes(ICON_128_PNG)
-            .expect("assets/icons/peercraft-128.png must decode as valid PNG");
-        assert_eq!(icon.width, 128);
-        assert_eq!(icon.height, 128);
-        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        for (bytes, expected_dim) in [
+            (ICON_32_PNG, 32),
+            (ICON_64_PNG, 64),
+            (ICON_128_PNG, 128),
+            (ICON_256_PNG, 256),
+        ] {
+            let icon = eframe::icon_data::from_png_bytes(bytes)
+                .expect("embedded PeerCraft PNG icon must decode cleanly");
+            assert_eq!(icon.width, expected_dim);
+            assert_eq!(icon.height, expected_dim);
+            assert_eq!(icon.rgba.len(), (expected_dim * expected_dim * 4) as usize);
+        }
+
+        // High-res cached window icon prefers 256×256.
+        let win_icon = shared_window_icon().expect("window icon must load");
+        assert_eq!(win_icon.width, 256);
+        assert_eq!(win_icon.height, 256);
+
+        // Tray icon helpers load crisp multi-resolution pixmaps.
+        let (tw, th, trgba) = tray_icon_rgba().expect("tray icon must load");
+        assert_eq!((tw, th), (64, 64));
+        assert_eq!(trgba.len(), 64 * 64 * 4);
+
+        let pixmaps = tray_icon_pixmaps();
+        let dims: Vec<(u32, u32)> = pixmaps.iter().map(|(w, h, _)| (*w, *h)).collect();
+        assert_eq!(dims, vec![(32, 32), (64, 64), (128, 128)]);
+
+        // Fallback skips corrupt bytes without panicking and returns None when all fail.
+        let fallback = decode_png_icon(&[b"not-a-png", ICON_128_PNG]).expect("should fall back");
+        assert_eq!((fallback.width, fallback.height), (128, 128));
+        assert!(decode_png_icon(&[b"corrupt", b""]).is_none());
     }
 }

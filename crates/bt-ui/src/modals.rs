@@ -34,6 +34,7 @@ pub enum PrefsTab {
     TransferHistory,
     BitTorrent,
     Queueing,
+    Shortcuts,
 }
 
 impl PrefsTab {
@@ -45,6 +46,7 @@ impl PrefsTab {
             Self::TransferHistory => "Transfer History",
             Self::BitTorrent => "BitTorrent",
             Self::Queueing => "Queueing",
+            Self::Shortcuts => "Shortcuts",
         }
     }
 }
@@ -81,7 +83,7 @@ pub fn render_preferences_modal(
     let font_size = clamp_ui_font_size(settings.ui_font_size);
     let scale = theme::font_scale(font_size);
     let vp_id = ViewportId::from_hash_of("peercraft_preferences_viewport");
-    let builder = ViewportBuilder::default()
+    let mut builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title("Preferences")
         .with_inner_size(theme::scaled_modal_size(
@@ -94,6 +96,9 @@ pub fn render_preferences_modal(
             font_size,
             [760.0, 560.0],
         ));
+    if let Some(icon) = crate::shared_window_icon() {
+        builder = builder.with_icon(icon);
+    }
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         // Trigger non-blocking background font scan if not already cached, waking this viewport on completion.
@@ -170,6 +175,7 @@ pub fn render_preferences_modal(
                                     PrefsTab::TransferHistory,
                                     PrefsTab::BitTorrent,
                                     PrefsTab::Queueing,
+                                    PrefsTab::Shortcuts,
                                 ] {
                                     let selected = *active_tab == tab;
                                     let width = ui.available_width().max(100.0);
@@ -264,6 +270,7 @@ pub fn render_preferences_modal(
                         ),
                         PrefsTab::BitTorrent => render_bittorrent_page(ui, settings, dark),
                         PrefsTab::Queueing => render_queueing_page(ui, settings, dark),
+                        PrefsTab::Shortcuts => render_shortcuts_page(ui, dark),
                     });
             });
     });
@@ -1035,19 +1042,19 @@ fn render_transfer_history_page(
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 wrapped_label_cell(ui, label_w, true, "Uploaded:");
-                ui.label(RichText::new(format_bytes(uploaded)).monospace().strong());
+                ui.label(RichText::new(format_bytes(uploaded)).strong());
                 ui.end_row();
 
                 wrapped_label_cell(ui, label_w, true, "Downloaded:");
-                ui.label(RichText::new(format_bytes(downloaded)).monospace().strong());
+                ui.label(RichText::new(format_bytes(downloaded)).strong());
                 ui.end_row();
 
                 wrapped_label_cell(ui, label_w, true, "Uploaded + Downloaded:");
-                ui.label(RichText::new(format_bytes(combined)).monospace().strong());
+                ui.label(RichText::new(format_bytes(combined)).strong());
                 ui.end_row();
 
                 wrapped_label_cell(ui, label_w, true, "Time period:");
-                ui.label(RichText::new(format_history_period_label(active_days)).monospace());
+                ui.label(format_history_period_label(active_days));
                 ui.end_row();
             });
 
@@ -1069,6 +1076,122 @@ fn render_transfer_history_page(
             }
         });
     });
+}
+
+struct ShortcutSection {
+    title: &'static str,
+    grid_id: &'static str,
+    entries: &'static [(&'static str, &'static [&'static str])],
+}
+
+const KEYBOARD_SHORTCUT_SECTIONS: &[ShortcutSection] = &[
+    ShortcutSection {
+        title: "Torrents & Windows",
+        grid_id: "prefs_shortcuts_torrents_grid",
+        entries: &[
+            ("Add .torrent file", &["Ctrl+O"]),
+            ("Add Torrent from URL / Magnet", &["Ctrl+M"]),
+            ("Open Preferences", &["Ctrl+,"]),
+            ("Quit PeerCraft", &["Ctrl+Q"]),
+        ],
+    },
+    ShortcutSection {
+        title: "Search, Selection & Navigation",
+        grid_id: "prefs_shortcuts_nav_grid",
+        entries: &[
+            ("Focus Search / Filter box", &["Ctrl+F", "/"]),
+            ("Select all visible torrents", &["Ctrl+A"]),
+            ("Toggle torrent in multi-selection", &["Ctrl+Click"]),
+            ("Select contiguous range of torrents", &["Shift+Click"]),
+            ("Select previous / next torrent", &["Up", "Down"]),
+            ("Select first / last torrent", &["Home", "End"]),
+            (
+                "Close active modal, or clear / unfocus Search filter",
+                &["Esc"],
+            ),
+        ],
+    },
+    ShortcutSection {
+        title: "Torrent Actions",
+        grid_id: "prefs_shortcuts_actions_grid",
+        entries: &[
+            ("Toggle Pause / Resume on selected torrent(s)", &["Space"]),
+            ("Remove selected torrent(s)", &["Delete"]),
+        ],
+    },
+];
+
+fn render_keycap_badge(ui: &mut egui::Ui, key: &str, dark: bool) {
+    let fill = if dark {
+        Color32::from_rgb(52, 56, 66)
+    } else {
+        Color32::from_rgb(240, 243, 248)
+    };
+    Frame::NONE
+        .fill(fill)
+        .stroke(theme::hairline_stroke(dark))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(key).monospace().strong().small()).selectable(false),
+            );
+        });
+}
+
+fn render_shortcuts_page(ui: &mut egui::Ui, dark: bool) {
+    let scale = ui_font_scale(ui);
+    for (idx, section) in KEYBOARD_SHORTCUT_SECTIONS.iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(8.0);
+        }
+        theme::modal_group_frame(dark).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::modal_section_title(ui, section.title, dark);
+            let avail = ui.available_width();
+            let shortcut_col_w = (150.0 * scale)
+                .round()
+                .clamp(130.0, (avail * 0.42).max(130.0));
+            let action_col_w = responsive_label_width(avail, shortcut_col_w, 12.0);
+            egui::Grid::new(section.grid_id)
+                .striped(true)
+                .num_columns(2)
+                .min_col_width(0.0)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(action_col_w, 0.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.strong("Action");
+                        },
+                    );
+                    ui.strong("Shortcut");
+                    ui.end_row();
+
+                    for &(action, keys) in section.entries {
+                        wrapped_label_cell(ui, action_col_w, false, action);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            for (k_idx, key) in keys.iter().enumerate() {
+                                if k_idx > 0 {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("/")
+                                                .small()
+                                                .color(ui.visuals().weak_text_color()),
+                                        )
+                                        .selectable(false),
+                                    );
+                                }
+                                render_keycap_badge(ui, key, dark);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1121,7 +1244,7 @@ pub fn render_properties_modal(
 
     let font_size = theme::font_size_from_ctx(ctx);
     let vp_id = ViewportId::from_hash_of(("peercraft_properties_viewport", dialog.info_hash));
-    let builder = ViewportBuilder::default()
+    let mut builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title(format!("{} - Properties", dialog.torrent_name))
         .with_inner_size(theme::scaled_modal_size(
@@ -1134,6 +1257,9 @@ pub fn render_properties_modal(
             font_size,
             [660.0, 580.0],
         ));
+    if let Some(icon) = crate::shared_window_icon() {
+        builder = builder.with_icon(icon);
+    }
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         if vp_ctx.input(|i| i.viewport().close_requested())
@@ -1380,11 +1506,11 @@ fn render_props_advanced_tab(ui: &mut egui::Ui, dialog: &PropertiesDialog, dark:
                 ui.end_row();
 
                 ui.label("Piece Length:");
-                ui.monospace(format_bytes(dialog.piece_length));
+                ui.label(format_bytes(dialog.piece_length));
                 ui.end_row();
 
                 ui.label("Pieces:");
-                ui.monospace(dialog.num_pieces.to_string());
+                ui.label(dialog.num_pieces.to_string());
                 ui.end_row();
 
                 ui.label("Save Path:");
@@ -2574,7 +2700,7 @@ pub fn render_create_torrent_modal(
     let font_size = theme::font_size_from_ctx(ctx);
     let scale = theme::font_scale(font_size);
     let vp_id = ViewportId::from_hash_of("peercraft_create_torrent_viewport");
-    let builder = ViewportBuilder::default()
+    let mut builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title("Create New Torrent")
         .with_inner_size(theme::scaled_modal_size(
@@ -2587,6 +2713,9 @@ pub fn render_create_torrent_modal(
             font_size,
             [680.0, 580.0],
         ));
+    if let Some(icon) = crate::shared_window_icon() {
+        builder = builder.with_icon(icon);
+    }
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         if vp_ctx.input(|i| i.viewport().close_requested())

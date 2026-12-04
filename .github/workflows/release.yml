@@ -265,21 +265,16 @@ jobs:
             install -m755 "target/${TARGET}/release/peercraft-cli" "$STAGE_DIR/peercraft-cli"
           fi
 
-          # Generate PeerCraft.icns from assets/icons/peercraft-128.png (and 512px asset for HiDPI sizes).
-          ICON_128="assets/icons/peercraft-128.png"
-          ICON_HI="assets/icons/peercraft-512.png"
-          if [[ ! -f "$ICON_HI" ]]; then
-            ICON_HI="$ICON_128"
-          fi
-          sips -z 16 16   "$ICON_128" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
-          sips -z 32 32   "$ICON_128" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
-          sips -z 32 32   "$ICON_128" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
-          sips -z 64 64   "$ICON_128" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
-          sips -z 128 128 "$ICON_128" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
-          sips -z 256 256 "$ICON_HI"  --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
-          sips -z 256 256 "$ICON_HI"  --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
-          sips -z 512 512 "$ICON_HI"  --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
-          sips -z 512 512 "$ICON_HI"  --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+          # Generate PeerCraft.icns from our pre-generated high-res assets/icons/peercraft-*.png files.
+          cp "assets/icons/peercraft-16.png"  "$ICONSET_DIR/icon_16x16.png"
+          cp "assets/icons/peercraft-32.png"  "$ICONSET_DIR/icon_16x16@2x.png"
+          cp "assets/icons/peercraft-32.png"  "$ICONSET_DIR/icon_32x32.png"
+          cp "assets/icons/peercraft-64.png"  "$ICONSET_DIR/icon_32x32@2x.png"
+          cp "assets/icons/peercraft-128.png" "$ICONSET_DIR/icon_128x128.png"
+          cp "assets/icons/peercraft-256.png" "$ICONSET_DIR/icon_128x128@2x.png"
+          cp "assets/icons/peercraft-256.png" "$ICONSET_DIR/icon_256x256.png"
+          cp "assets/icons/peercraft-512.png" "$ICONSET_DIR/icon_256x256@2x.png"
+          cp "assets/icons/peercraft-512.png" "$ICONSET_DIR/icon_512x512.png"
           iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/PeerCraft.icns"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF

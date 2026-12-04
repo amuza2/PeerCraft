@@ -264,11 +264,10 @@ fn main() -> eframe::Result {
         .with_title("PeerCraft")
         .with_inner_size([1120.0, 700.0])
         .with_min_inner_size([760.0, 480.0]);
-    let mut tray_icon_rgba: Option<(u32, u32, Vec<u8>)> = None;
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(bt_ui::ICON_128_PNG) {
-        tray_icon_rgba = Some((icon.width, icon.height, icon.rgba.clone()));
+    if let Some(icon) = bt_ui::shared_window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let tray_icon_rgba = bt_ui::tray_icon_rgba();
 
     let mut options = eframe::NativeOptions {
         viewport,

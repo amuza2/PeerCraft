@@ -136,7 +136,7 @@ mod platform {
     struct PeercraftTray {
         cmd_tx: mpsc::Sender<TrayCommand>,
         repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
-        icon: Option<Icon>,
+        icons: Vec<Icon>,
         tooltip: String,
         window_hidden: bool,
     }
@@ -161,8 +161,16 @@ mod platform {
             "PeerCraft".to_owned()
         }
 
+        fn icon_name(&self) -> String {
+            if self.icons.is_empty() {
+                crate::APP_ID.to_owned()
+            } else {
+                String::new()
+            }
+        }
+
         fn icon_pixmap(&self) -> Vec<Icon> {
-            self.icon.iter().cloned().collect()
+            self.icons.clone()
         }
 
         fn tool_tip(&self) -> ToolTip {
@@ -232,16 +240,28 @@ mod platform {
             let running = Arc::new(AtomicBool::new(false));
             let running_bg = Arc::clone(&running);
 
-            let icon = icon_rgba.map(|(w, h, rgba)| Icon {
-                width: w as i32,
-                height: h as i32,
-                data: rgba_to_argb32(&rgba),
-            });
+            let mut icons: Vec<Icon> = crate::tray_icon_pixmaps()
+                .into_iter()
+                .map(|(w, h, rgba)| Icon {
+                    width: w as i32,
+                    height: h as i32,
+                    data: rgba_to_argb32(&rgba),
+                })
+                .collect();
+            if icons.is_empty() {
+                if let Some((w, h, rgba)) = icon_rgba {
+                    icons.push(Icon {
+                        width: w as i32,
+                        height: h as i32,
+                        data: rgba_to_argb32(&rgba),
+                    });
+                }
+            }
 
             let tray = PeercraftTray {
                 cmd_tx,
                 repaint_ctx,
-                icon,
+                icons,
                 tooltip: "PeerCraft — ↓ 0 B/s / ↑ 0 B/s".to_owned(),
                 window_hidden: false,
             };
@@ -407,10 +427,14 @@ mod platform {
                 builder = builder.with_menu_on_left_click(true);
             }
 
-            if let Some((w, h, rgba)) = icon_rgba {
-                if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
-                    builder = builder.with_icon(icon);
-                }
+            let resolved_icon = icon_rgba
+                .and_then(|(w, h, rgba)| Icon::from_rgba(rgba, w, h).ok())
+                .or_else(|| {
+                    crate::tray_icon_rgba()
+                        .and_then(|(w, h, rgba)| Icon::from_rgba(rgba, w, h).ok())
+                });
+            if let Some(icon) = resolved_icon {
+                builder = builder.with_icon(icon);
             }
 
             let Ok(tray) = builder.build() else {

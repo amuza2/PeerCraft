@@ -71,8 +71,7 @@ pub const SYSTEM_DEFAULT_FONT_LABEL: &str = "System Default";
 /// Stepped UI font size choices shown in `Preferences -> General -> Appearance`.
 pub const UI_FONT_SIZE_CHOICES: &[u8] = &[10, 11, 12, 13, 14, 15, 16, 18];
 
-/// Preferred system regular-weight sans-serif TrueType font candidates used for `"System Default"`
-/// (avoiding `egui`'s thin default `Ubuntu-Light` rendering when a crisp system font is available).
+/// Optional system regular-weight sans-serif TrueType font path candidates.
 pub const SYSTEM_SANS_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/inter/Inter-Regular.ttf",
     "/usr/share/fonts/TTF/Inter-Regular.ttf",
@@ -91,7 +90,7 @@ pub const SYSTEM_SANS_CANDIDATES: &[&str] = &[
     "C:\\Windows\\Fonts\\segoeui.ttf",
 ];
 
-/// Preferred system regular-weight monospace TrueType font candidates for crisp tabular metrics.
+/// Optional system regular-weight monospace TrueType font path candidates.
 pub const SYSTEM_MONO_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
@@ -622,12 +621,6 @@ fn load_valid_font_bytes(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-fn load_first_valid_candidate(candidates: &[&str]) -> Option<Vec<u8>> {
-    candidates
-        .iter()
-        .find_map(|p| load_valid_font_bytes(Path::new(p)))
-}
-
 /// Builds PeerCraft's [`FontDefinitions`] from optional proportional and monospace font bytes,
 /// installing them ahead of `egui`'s bundled fallback fonts for missing glyphs.
 fn build_font_definitions_from_bytes(
@@ -666,16 +659,13 @@ fn build_font_definitions_from_bytes(
 }
 
 /// Builds PeerCraft's [`FontDefinitions`]:
-/// - `None`: `"System Default"` (loads the first valid font from [`SYSTEM_SANS_CANDIDATES`], or
-///   falls back cleanly to `egui`'s bundled fonts at native `1.0` scale).
-/// - `Some(path)`: loads `path` safely as the primary `Proportional` UI font, falling back cleanly
-///   to `"System Default"` if `path` is missing or invalid.
+/// - `None`: `"System Default"` — uses `egui`'s clean, lightweight proportional sans-serif
+///   (`Ubuntu-Light`) and `Hack` monospace at native `1.0` scale.
+/// - `Some(path)`: prepends `path` safely as the primary `Proportional` UI font, falling back
+///   cleanly to `FontDefinitions::default()` if `path` is missing or invalid.
 pub fn build_font_definitions(selected_font_path: Option<&Path>) -> FontDefinitions {
     let custom_proportional = selected_font_path.and_then(load_valid_font_bytes);
-    let proportional =
-        custom_proportional.or_else(|| load_first_valid_candidate(SYSTEM_SANS_CANDIDATES));
-    let monospace = load_first_valid_candidate(SYSTEM_MONO_CANDIDATES);
-    build_font_definitions_from_bytes(proportional, monospace)
+    build_font_definitions_from_bytes(custom_proportional, None)
 }
 
 /// Installs PeerCraft's font definitions onto an [`egui::Context`].
@@ -747,12 +737,12 @@ pub fn build_visuals(dark: bool) -> egui::Visuals {
     let text_fg = if dark {
         Color32::from_rgb(230, 237, 243) // #E6EDF3
     } else {
-        Color32::from_rgb(17, 20, 24) // #111418
+        Color32::from_gray(72) // #484848 — softer dark gray matching classic light theme
     };
     let strong_fg = if dark {
         Color32::WHITE
     } else {
-        Color32::from_rgb(15, 20, 25) // #0F1419
+        Color32::from_gray(42) // #2A2A2A — crisp dark charcoal without harsh pure black
     };
     let widget_radius = CornerRadius::same(3);
 
@@ -1211,11 +1201,11 @@ pub fn table_cell_left_with_badge(
     response
 }
 
-/// Renders a right-aligned tabular/monospaced numeric table cell with `8px` horizontal padding
+/// Renders a right-aligned proportional numeric table cell with `8px` horizontal padding
 /// and whole-pixel `(x, y)` galley snapping.
 pub fn table_cell_right(ui: &mut Ui, text: &str, is_selected: bool) {
     let color = cell_text_color(ui, is_selected);
-    let font = FontId::monospace(body_font_size(ui));
+    let font = FontId::proportional(body_font_size(ui));
     let avail = Vec2::new(
         ui.available_width().max(0.0),
         ui.available_height().max(0.0),
@@ -1241,11 +1231,11 @@ pub fn table_cell_right(ui: &mut Ui, text: &str, is_selected: bool) {
     }
 }
 
-/// Renders a horizontally centered tabular/monospaced table cell (e.g. `#` queue index)
+/// Renders a horizontally centered proportional table cell (e.g. `#` queue index)
 /// with whole-pixel `(x, y)` galley snapping.
 pub fn table_cell_center(ui: &mut Ui, text: &str, is_selected: bool) {
     let color = cell_text_color(ui, is_selected);
-    let font = FontId::monospace(body_font_size(ui));
+    let font = FontId::proportional(body_font_size(ui));
     let avail = Vec2::new(
         ui.available_width().max(0.0),
         ui.available_height().max(0.0),
@@ -1264,10 +1254,10 @@ pub fn table_cell_center(ui: &mut Ui, text: &str, is_selected: bool) {
     }
 }
 
-/// Renders a crisp, pixel-snapped monospace status bar label with no half-pixel vertical drift.
+/// Renders a crisp, pixel-snapped proportional status bar label with no half-pixel vertical drift.
 pub fn status_bar_label(ui: &mut Ui, text: &str, font_size: f32) -> Response {
     let color = ui.visuals().text_color();
-    let font = FontId::monospace(font_size);
+    let font = FontId::proportional(font_size);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
     let width = galley.size().x.ceil();
     let height = ui.available_height().max(galley.size().y.ceil());
@@ -1327,9 +1317,9 @@ pub fn sidebar_filter_item(
     };
     icons::paint_icon(painter, icon_rect, icon, icon_color);
 
-    // Compact tabular count badge on the right edge
+    // Compact proportional count badge on the right edge
     let count_text = count.to_string();
-    let count_font = FontId::monospace(small_sz);
+    let count_font = FontId::proportional(small_sz);
     let count_color = if selected {
         Color32::WHITE
     } else {
@@ -1773,8 +1763,8 @@ mod tests {
         assert_eq!(table_hover_bg(false), TABLE_HOVER_LIGHT);
         assert_eq!(light.window_stroke, hairline_stroke(false));
         assert_eq!(light.widgets.inactive.corner_radius, CornerRadius::same(3));
-        assert_eq!(light.text_color(), Color32::from_rgb(17, 20, 24));
-        assert_eq!(light.strong_text_color(), Color32::from_rgb(15, 20, 25));
+        assert_eq!(light.text_color(), Color32::from_gray(72));
+        assert_eq!(light.strong_text_color(), Color32::from_gray(42));
 
         let dark = build_visuals(true);
         assert_eq!(dark.selection.bg_fill, Color32::from_rgb(0, 120, 215));
@@ -1891,9 +1881,21 @@ mod tests {
         assert!((ubuntu_tweak.0 - 1.0).abs() < f32::EPSILON);
         assert!(ubuntu_tweak.1.abs() < f32::EPSILON);
 
+        // System Default uses egui's clean built-in proportional sans-serif (Ubuntu-Light) and Hack mono.
+        let default_defs = build_font_definitions(None);
+        assert!(!default_defs.font_data.contains_key(CUSTOM_SANS_KEY));
+        assert!(!default_defs.font_data.contains_key(CUSTOM_MONO_KEY));
+        assert_eq!(
+            default_defs
+                .families
+                .get(&FontFamily::Proportional)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("Ubuntu-Light")
+        );
+
         // Missing or invalid custom font path falls back cleanly to System Default without panicking.
         let missing = Path::new("/nonexistent/peercraft_missing_font_file.ttf");
-        let default_defs = build_font_definitions(None);
         let fallback_defs = build_font_definitions(Some(missing));
         assert_eq!(
             fallback_defs.families.get(&FontFamily::Proportional),
