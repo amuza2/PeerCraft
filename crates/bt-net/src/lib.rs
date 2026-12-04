@@ -35,7 +35,7 @@ pub use lsd::{
 };
 pub use metadata::{
     fetch_metadata, fetch_metadata_counted, fetch_metadata_counted_with_encryption,
-    fetch_metadata_counted_with_proxy, MetadataFetchError,
+    fetch_metadata_counted_with_proxy, fetch_metadata_over_connection, MetadataFetchError,
 };
 pub use mse::{
     accept_mse, initiate_mse, MseCrypto, MseError, MseHandshakeResult, MseStream,

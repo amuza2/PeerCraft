@@ -78,14 +78,27 @@ pub fn render_preferences_modal(
     let mut close_now = false;
     let dark = *dark_mode;
 
+    let font_size = clamp_ui_font_size(settings.ui_font_size);
+    let scale = theme::font_scale(font_size);
     let vp_id = ViewportId::from_hash_of("peercraft_preferences_viewport");
     let builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title("Preferences")
-        .with_inner_size([680.0, 500.0])
-        .with_min_inner_size([580.0, 420.0]);
+        .with_inner_size(theme::scaled_modal_size(
+            [680.0, 500.0],
+            font_size,
+            [980.0, 720.0],
+        ))
+        .with_min_inner_size(theme::scaled_modal_size(
+            [560.0, 400.0],
+            font_size,
+            [760.0, 560.0],
+        ));
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+        // Trigger non-blocking background font scan if not already cached, waking this viewport on completion.
+        theme::prefetch_system_fonts(Some(vp_ctx.clone()));
+
         if vp_ctx.input(|i| i.viewport().close_requested())
             || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -94,7 +107,7 @@ pub fn render_preferences_modal(
 
         // Pinned 1px-bordered footer bar with OK / Cancel / Apply
         egui::TopBottomPanel::bottom("prefs_footer")
-            .exact_height((theme::table_row_height(settings.ui_font_size) + 16.0).max(40.0))
+            .exact_height((theme::table_row_height(font_size) + 16.0).max(40.0))
             .frame(theme::modal_footer_frame(dark))
             .show(vp_ctx, |ui| {
                 theme::paint_top_hairline(ui, dark);
@@ -119,9 +132,10 @@ pub fn render_preferences_modal(
                 });
             });
 
-        // Left fixed-width 1px-bordered white/dark category list with solid blue active highlight
+        // Left scaled 1px-bordered white/dark category list with solid blue active highlight
+        let sidebar_w = (164.0 * scale).round().clamp(164.0, 224.0);
         egui::SidePanel::left("prefs_categories")
-            .exact_width(164.0)
+            .exact_width(sidebar_w)
             .resizable(false)
             .frame(
                 Frame::NONE
@@ -134,7 +148,8 @@ pub fn render_preferences_modal(
                     }),
             )
             .show(vp_ctx, |ui| {
-                let list_h = (ui.available_height() - 32.0).max(150.0);
+                let dark_row_h = theme::table_row_height(font_size) + 10.0;
+                let list_h = (ui.available_height() - dark_row_h).max(120.0);
                 Frame::NONE
                     .fill(theme::surface_bg(dark))
                     .stroke(theme::hairline_stroke(dark))
@@ -142,50 +157,67 @@ pub fn render_preferences_modal(
                     .inner_margin(Margin::same(3))
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(ui.available_width(), list_h));
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for tab in [
-                            PrefsTab::General,
-                            PrefsTab::Connection,
-                            PrefsTab::Bandwidth,
-                            PrefsTab::TransferHistory,
-                            PrefsTab::BitTorrent,
-                            PrefsTab::Queueing,
-                        ] {
-                            let selected = *active_tab == tab;
-                            let width = ui.available_width().max(100.0);
-                            let cat_row_h = theme::table_header_height_for_ui(ui);
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(width, cat_row_h), Sense::click());
-                            if selected {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(2), ACCENT_BLUE);
-                            } else if resp.hovered() {
-                                let hover = if dark {
-                                    theme::SIDEBAR_HOVER_DARK
-                                } else {
-                                    theme::SIDEBAR_HOVER_LIGHT
-                                };
-                                ui.painter().rect_filled(rect, CornerRadius::same(2), hover);
-                            }
-                            let text_color = if selected {
-                                Color32::WHITE
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            let text = if selected {
-                                RichText::new(tab.title()).color(text_color).strong()
-                            } else {
-                                RichText::new(tab.title()).color(text_color)
-                            };
-                            let text_rect = rect.shrink2(Vec2::new(8.0, 0.0));
-                            ui.put(
-                                text_rect,
-                                egui::Label::new(text).selectable(false).halign(Align::LEFT),
-                            );
-                            if resp.clicked() {
-                                *active_tab = tab;
-                            }
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("prefs_categories_scroll")
+                            .max_height(list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for tab in [
+                                    PrefsTab::General,
+                                    PrefsTab::Connection,
+                                    PrefsTab::Bandwidth,
+                                    PrefsTab::TransferHistory,
+                                    PrefsTab::BitTorrent,
+                                    PrefsTab::Queueing,
+                                ] {
+                                    let selected = *active_tab == tab;
+                                    let width = ui.available_width().max(100.0);
+                                    let cat_row_h = theme::table_header_height_for_ui(ui);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(width, cat_row_h),
+                                        Sense::click(),
+                                    );
+                                    if selected {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(2),
+                                            ACCENT_BLUE,
+                                        );
+                                    } else if resp.hovered() {
+                                        let hover = if dark {
+                                            theme::SIDEBAR_HOVER_DARK
+                                        } else {
+                                            theme::SIDEBAR_HOVER_LIGHT
+                                        };
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(2),
+                                            hover,
+                                        );
+                                    }
+                                    let text_color = if selected {
+                                        Color32::WHITE
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    let text = if selected {
+                                        RichText::new(tab.title()).color(text_color).strong()
+                                    } else {
+                                        RichText::new(tab.title()).color(text_color)
+                                    };
+                                    let text_rect = rect.shrink2(Vec2::new(8.0, 0.0));
+                                    ui.put(
+                                        text_rect,
+                                        egui::Label::new(text)
+                                            .selectable(false)
+                                            .halign(Align::LEFT),
+                                    );
+                                    if resp.clicked() {
+                                        *active_tab = tab;
+                                    }
+                                }
+                            });
                     });
                 ui.add_space(6.0);
                 if ui.checkbox(dark_mode, "Dark Theme").changed() {
@@ -213,7 +245,12 @@ pub fn render_preferences_modal(
                     .id_salt(("prefs_page_scroll", *active_tab as u8))
                     .auto_shrink([false, false])
                     .show(ui, |ui| match *active_tab {
-                        PrefsTab::General => render_general_page(ui, settings, dark),
+                        PrefsTab::General => render_general_page(
+                            ui,
+                            settings,
+                            theme::try_discovered_system_fonts(),
+                            dark,
+                        ),
                         PrefsTab::Connection => {
                             render_connection_page(ui, settings, download_dir, dark)
                         }
@@ -244,9 +281,55 @@ pub fn render_preferences_modal(
     }
 }
 
-fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+fn ui_font_scale(ui: &egui::Ui) -> f32 {
+    (theme::body_font_size(ui) / 12.0).max(1.0)
+}
+
+fn responsive_input_width(ui: &egui::Ui) -> f32 {
+    (84.0 * ui_font_scale(ui)).round().clamp(84.0, 112.0)
+}
+
+fn responsive_input_height(ui: &egui::Ui) -> f32 {
+    (theme::body_font_size(ui) + 8.0).round().max(22.0)
+}
+
+fn responsive_label_width(avail_width: f32, right_col_width: f32, col_spacing: f32) -> f32 {
+    (avail_width - right_col_width - col_spacing).max(120.0)
+}
+
+fn wrapped_label_cell(ui: &mut egui::Ui, max_width: f32, enabled: bool, text: &str) {
+    ui.scope(|ui| {
+        ui.set_max_width(max_width);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        ui.add_enabled(enabled, egui::Label::new(text).wrap());
+    });
+}
+
+fn wrapped_checkbox_cell(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    checked: &mut bool,
+    text: &str,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.set_max_width(max_width);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        ui.checkbox(checked, text)
+    })
+    .inner
+}
+
+fn render_general_page(
+    ui: &mut egui::Ui,
+    settings: &mut EngineSettings,
+    discovered_fonts: Option<&[(String, PathBuf)]>,
+    dark: bool,
+) {
+    let scale = ui_font_scale(ui);
+
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         theme::modal_section_title(ui, "Behavior", dark);
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.checkbox(
@@ -264,7 +347,9 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Appearance", dark);
-        let discovered = theme::discover_system_fonts();
+        let avail = ui.available_width();
+        let label_w = (128.0 * scale).round().min((avail * 0.34).max(96.0));
+        let control_w = (avail - label_w - 16.0).max(140.0);
         let selected_font_label = settings
             .ui_font_family
             .clone()
@@ -272,12 +357,12 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
 
         egui::Grid::new("prefs_appearance_grid")
             .num_columns(2)
-            .min_col_width(140.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("UI Font:");
+                wrapped_label_cell(ui, label_w, true, "UI Font:");
                 egui::ComboBox::from_id_salt("prefs_ui_font_combo")
-                    .width(240.0)
+                    .width((240.0 * scale).min(control_w))
                     .height(260.0)
                     .selected_text(&selected_font_label)
                     .show_ui(ui, |ui| {
@@ -290,22 +375,34 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
                         {
                             settings.ui_font_family = None;
                         }
-                        for (family, _) in discovered {
-                            let is_selected =
-                                settings.ui_font_family.as_deref() == Some(family.as_str());
-                            if ui.selectable_label(is_selected, family).clicked() {
-                                settings.ui_font_family = Some(family.clone());
+                        match discovered_fonts {
+                            Some(discovered) => {
+                                for (family, _) in discovered {
+                                    let is_selected =
+                                        settings.ui_font_family.as_deref() == Some(family.as_str());
+                                    if ui.selectable_label(is_selected, family).clicked() {
+                                        settings.ui_font_family = Some(family.clone());
+                                    }
+                                }
+                            }
+                            None => {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Label::new(
+                                        RichText::new("Scanning system fonts...").weak(),
+                                    ),
+                                );
                             }
                         }
                     });
                 ui.end_row();
 
-                ui.label("Font Size:");
+                wrapped_label_cell(ui, label_w, true, "Font Size:");
                 let current_size = clamp_ui_font_size(settings.ui_font_size);
                 settings.ui_font_size = current_size;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("prefs_ui_font_size_combo")
-                        .width(96.0)
+                        .width((96.0 * scale).min(control_w))
                         .selected_text(format!("{current_size} px"))
                         .show_ui(ui, |ui| {
                             for &sz in theme::UI_FONT_SIZE_CHOICES {
@@ -335,15 +432,19 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
 
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         theme::modal_section_title(ui, "Media Player (Streaming)", dark);
+        let avail = ui.available_width();
+        let label_w = (140.0 * scale).round().min((avail * 0.36).max(100.0));
+        let control_w = (avail - label_w - 16.0).max(140.0);
         egui::Grid::new("prefs_stream_player_grid")
             .num_columns(2)
-            .min_col_width(140.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Player:");
+                wrapped_label_cell(ui, label_w, true, "Player:");
                 egui::ComboBox::from_id_salt("prefs_stream_player_combo")
-                    .width(200.0)
+                    .width((200.0 * scale).min(control_w))
                     .selected_text(settings.stream_player.display_name())
                     .show_ui(ui, |ui| {
                         for &opt in StreamPlayerPreference::ALL {
@@ -357,10 +458,10 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
                 ui.end_row();
 
                 if settings.stream_player == StreamPlayerPreference::Custom {
-                    ui.label("Custom command:");
+                    wrapped_label_cell(ui, label_w, true, "Custom command:");
                     ui.add(
                         egui::TextEdit::singleline(&mut settings.stream_player_custom_cmd)
-                            .desired_width(260.0)
+                            .desired_width((260.0 * scale).min(control_w))
                             .hint_text("mpv --fs {url}"),
                     );
                     ui.end_row();
@@ -372,11 +473,7 @@ fn render_general_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: b
         } else {
             "Probes native media players directly (never opens stream URLs in a web browser). Using mpv enables live playback controls in the Player tab."
         };
-        ui.label(
-            RichText::new(hint)
-                .small()
-                .weak(),
-        );
+        ui.add(egui::Label::new(RichText::new(hint).small().weak()).wrap());
     });
 }
 
@@ -386,18 +483,26 @@ fn render_connection_page(
     download_dir: &mut String,
     dark: bool,
 ) {
+    let scale = ui_font_scale(ui);
+    let input_w = responsive_input_width(ui);
+    let input_h = responsive_input_height(ui);
+
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         theme::modal_section_title(ui, "Listening Port", dark);
+        let avail = ui.available_width();
+        let right_reserve = (input_w + 116.0 * scale).min(avail * 0.56);
+        let label_w = responsive_label_width(avail, right_reserve, 12.0);
         egui::Grid::new("prefs_listen_port_grid")
             .num_columns(2)
-            .min_col_width(220.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Port used for incoming connections:");
-                ui.horizontal(|ui| {
+                wrapped_label_cell(ui, label_w, true, "Port used for incoming connections:");
+                ui.horizontal_wrapped(|ui| {
                     ui.add_sized(
-                        [84.0, 22.0],
+                        [input_w, input_h],
                         egui::DragValue::new(&mut settings.listen_port).range(1024..=65535),
                     );
                     if ui.button("Random port").clicked() {
@@ -421,16 +526,18 @@ fn render_connection_page(
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Default Download Folder", dark);
+        let avail = ui.available_width();
+        let label_w = (110.0 * scale).round().min((avail * 0.30).max(84.0));
+        let browse_reserve = (90.0 * scale).round();
         egui::Grid::new("prefs_download_dir_grid")
             .num_columns(2)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Save location:");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(download_dir)
-                            .desired_width((ui.available_width() - 88.0).max(140.0)),
-                    );
+                wrapped_label_cell(ui, label_w, true, "Save location:");
+                ui.horizontal_wrapped(|ui| {
+                    let edit_w = (avail - label_w - browse_reserve - 24.0).max(120.0);
+                    ui.add(egui::TextEdit::singleline(download_dir).desired_width(edit_w));
                     if ui.button("Browse...").clicked() {
                         if let Some(folder) = rfd::FileDialog::new()
                             .set_title("Choose Default Download Folder")
@@ -447,15 +554,19 @@ fn render_connection_page(
     ui.add_space(8.0);
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         theme::modal_section_title(ui, "Proxy Server", dark);
+        let avail = ui.available_width();
+        let label_w = (96.0 * scale).round().min((avail * 0.32).max(80.0));
+        let control_w = (avail - label_w - 16.0).max(140.0);
         egui::Grid::new("proxy_grid")
             .num_columns(2)
-            .min_col_width(92.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Type:");
+                wrapped_label_cell(ui, label_w, true, "Type:");
                 egui::ComboBox::from_id_salt("proxy_type_combo")
-                    .width(140.0)
+                    .width((140.0 * scale).min(control_w))
                     .selected_text(settings.proxy_type.as_str())
                     .show_ui(ui, |ui| {
                         for pt in [
@@ -470,18 +581,21 @@ fn render_connection_page(
                 ui.end_row();
 
                 let enabled = settings.proxy_type != ProxyType::None;
-                ui.add_enabled(enabled, egui::Label::new("Proxy:"));
+                wrapped_label_cell(ui, label_w, enabled, "Proxy:");
                 ui.add_enabled(
                     enabled,
-                    egui::TextEdit::singleline(&mut settings.proxy_host).desired_width(220.0),
+                    egui::TextEdit::singleline(&mut settings.proxy_host)
+                        .desired_width((220.0 * scale).min(control_w)),
                 );
                 ui.end_row();
 
-                ui.add_enabled(enabled, egui::Label::new("Port:"));
-                ui.add_enabled(
-                    enabled,
-                    egui::DragValue::new(&mut settings.proxy_port).range(1..=65535),
-                );
+                wrapped_label_cell(ui, label_w, enabled, "Port:");
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.add_sized(
+                        [input_w, input_h],
+                        egui::DragValue::new(&mut settings.proxy_port).range(1..=65535),
+                    );
+                });
                 ui.end_row();
 
                 ui.label("");
@@ -492,53 +606,79 @@ fn render_connection_page(
                 ui.end_row();
 
                 let auth_on = enabled && settings.proxy_auth;
-                ui.add_enabled(auth_on, egui::Label::new("Username:"));
+                wrapped_label_cell(ui, label_w, auth_on, "Username:");
                 ui.add_enabled(
                     auth_on,
-                    egui::TextEdit::singleline(&mut settings.proxy_username).desired_width(220.0),
+                    egui::TextEdit::singleline(&mut settings.proxy_username)
+                        .desired_width((220.0 * scale).min(control_w)),
                 );
                 ui.end_row();
 
-                ui.add_enabled(auth_on, egui::Label::new("Password:"));
+                wrapped_label_cell(ui, label_w, auth_on, "Password:");
                 ui.add_enabled(
                     auth_on,
                     egui::TextEdit::singleline(&mut settings.proxy_password)
                         .password(true)
-                        .desired_width(220.0),
+                        .desired_width((220.0 * scale).min(control_w)),
                 );
                 ui.end_row();
             });
     });
 }
 
-fn grid_u64_row(ui: &mut egui::Ui, label: &str, value: &mut u64, enabled: bool) {
-    ui.add_enabled(enabled, egui::Label::new(label));
+fn grid_u64_row(
+    ui: &mut egui::Ui,
+    label_width: f32,
+    input_width: f32,
+    label: &str,
+    value: &mut u64,
+    enabled: bool,
+) {
+    let input_h = responsive_input_height(ui);
+    wrapped_label_cell(ui, label_width, enabled, label);
     ui.add_enabled_ui(enabled, |ui| {
         ui.add_sized(
-            [84.0, 20.0],
+            [input_width, input_h],
             egui::DragValue::new(value).range(0..=1_000_000),
         );
     });
     ui.end_row();
 }
 
-fn grid_usize_row(ui: &mut egui::Ui, label: &str, value: &mut usize, min: usize, max: usize) {
-    ui.label(label);
-    ui.add_sized([84.0, 20.0], egui::DragValue::new(value).range(min..=max));
+#[allow(clippy::too_many_arguments)]
+fn grid_usize_row(
+    ui: &mut egui::Ui,
+    label_width: f32,
+    input_width: f32,
+    label: &str,
+    value: &mut usize,
+    min: usize,
+    max: usize,
+) {
+    let input_h = responsive_input_height(ui);
+    wrapped_label_cell(ui, label_width, true, label);
+    ui.add_sized(
+        [input_width, input_h],
+        egui::DragValue::new(value).range(min..=max),
+    );
     ui.end_row();
 }
 
 fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+    let input_w = responsive_input_width(ui);
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Queue Settings", dark);
+        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("prefs_queueing_grid")
             .num_columns(2)
-            .min_col_width(340.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 grid_usize_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum number of active torrents (upload or download): [0: unlimited]",
                     &mut settings.max_active_torrents,
                     0,
@@ -546,6 +686,8 @@ fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: 
                 );
                 grid_usize_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum number of active downloads: [0: unlimited]",
                     &mut settings.max_active_downloads,
                     0,
@@ -553,6 +695,8 @@ fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: 
                 );
                 grid_usize_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum number of active seeds: [0: unlimited]",
                     &mut settings.max_active_seeds,
                     0,
@@ -563,27 +707,35 @@ fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: 
 }
 
 fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+    let input_w = responsive_input_width(ui);
+    let input_h = responsive_input_height(ui);
+
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Global Upload Rate Limiting", dark);
+        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("prefs_bw_up_grid")
             .num_columns(2)
-            .min_col_width(330.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 grid_u64_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum upload rate (kB/s): [0: unlimited]",
                     &mut settings.max_upload_kbps,
                     true,
                 );
-                ui.checkbox(
+                wrapped_checkbox_cell(
+                    ui,
+                    label_w,
                     &mut settings.alt_upload_when_not_downloading,
                     "Alternate upload rate when not downloading (kB/s):",
                 );
                 ui.add_enabled_ui(settings.alt_upload_when_not_downloading, |ui| {
                     ui.add_sized(
-                        [84.0, 20.0],
+                        [input_w, input_h],
                         egui::DragValue::new(&mut settings.alt_upload_kbps).range(0..=1_000_000),
                     )
                     .on_hover_text("0 = unlimited");
@@ -596,13 +748,16 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Global Download Rate Limiting", dark);
+        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("prefs_bw_down_grid")
             .num_columns(2)
-            .min_col_width(330.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 grid_u64_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum download rate (kB/s): [0: unlimited]",
                     &mut settings.max_download_kbps,
                     true,
@@ -614,13 +769,16 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Number of Connections", dark);
+        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("prefs_bw_conn_grid")
             .num_columns(2)
-            .min_col_width(330.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 grid_usize_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Global maximum number of connections:",
                     &mut settings.max_global_connections,
                     1,
@@ -628,6 +786,8 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
                 );
                 grid_usize_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum number of connected peers per torrent:",
                     &mut settings.max_peers_per_torrent,
                     1,
@@ -635,6 +795,8 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
                 );
                 grid_usize_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Number of upload slots per torrent:",
                     &mut settings.upload_slots_per_torrent,
                     1,
@@ -645,32 +807,45 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
 }
 
 fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
+    let scale = ui_font_scale(ui);
+
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Basic BitTorrent Features", dark);
+        let col_spacing = 12.0;
+        let col_w = ((ui.available_width() - col_spacing) / 2.0).max(110.0);
         egui::Grid::new("bt_features_grid")
             .num_columns(2)
-            .min_col_width(210.0)
-            .spacing([16.0, 6.0])
+            .min_col_width(col_w)
+            .max_col_width(col_w)
+            .spacing([col_spacing, 6.0])
             .show(ui, |ui| {
-                ui.checkbox(&mut settings.enable_dht, "Enable DHT Network");
-                ui.checkbox(
+                wrapped_checkbox_cell(ui, col_w, &mut settings.enable_dht, "Enable DHT Network");
+                wrapped_checkbox_cell(
+                    ui,
+                    col_w,
                     &mut settings.enable_dht_new_torrents,
                     "Enable DHT for new torrents",
                 );
                 ui.end_row();
 
-                ui.checkbox(&mut settings.enable_lpd, "Enable Local Peer Discovery");
-                if ui
-                    .checkbox(
-                        &mut settings.enable_utp,
-                        "Enable bandwidth management [uTP]",
-                    )
-                    .changed()
+                wrapped_checkbox_cell(
+                    ui,
+                    col_w,
+                    &mut settings.enable_lpd,
+                    "Enable Local Peer Discovery",
+                );
+                if wrapped_checkbox_cell(
+                    ui,
+                    col_w,
+                    &mut settings.enable_utp,
+                    "Enable bandwidth management [uTP]",
+                )
+                .changed()
                 {
                     if settings.enable_utp {
                         if settings.transport_mode == TransportMode::TcpOnly {
-                            settings.transport_mode = TransportMode::PreferUtp;
+                            settings.transport_mode = TransportMode::PreferTcp;
                         }
                     } else {
                         settings.transport_mode = TransportMode::TcpOnly;
@@ -678,18 +853,24 @@ fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark
                 }
                 ui.end_row();
 
-                ui.checkbox(
+                wrapped_checkbox_cell(
+                    ui,
+                    col_w,
                     &mut settings.enable_udp_trackers,
                     "Enable UDP tracker support",
                 );
-                ui.checkbox(
+                wrapped_checkbox_cell(
+                    ui,
+                    col_w,
                     &mut settings.enable_scrape,
                     "Ask tracker for scrape information",
                 );
                 ui.end_row();
 
-                ui.checkbox(&mut settings.enable_pex, "Enable Peer Exchange");
-                ui.checkbox(
+                wrapped_checkbox_cell(ui, col_w, &mut settings.enable_pex, "Enable Peer Exchange");
+                wrapped_checkbox_cell(
+                    ui,
+                    col_w,
                     &mut settings.limit_local_peer_bandwidth,
                     "Limit local peer bandwidth",
                 );
@@ -701,19 +882,22 @@ fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Peer Transport", dark);
+        let avail = ui.available_width();
+        let label_w = (120.0 * scale).round().min((avail * 0.36).max(96.0));
+        let control_w = (avail - label_w - 16.0).max(140.0);
         egui::Grid::new("prefs_transport_grid")
             .num_columns(2)
-            .min_col_width(110.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Transport mode:");
+                wrapped_label_cell(ui, label_w, true, "Transport mode:");
                 egui::ComboBox::from_id_salt("peer_transport_mode_combo")
-                    .width(200.0)
+                    .width((200.0 * scale).min(control_w))
                     .selected_text(settings.transport_mode.display_label())
                     .show_ui(ui, |ui| {
                         for mode in [
-                            TransportMode::PreferUtp,
                             TransportMode::PreferTcp,
+                            TransportMode::PreferUtp,
                             TransportMode::TcpOnly,
                             TransportMode::UtpOnly,
                         ] {
@@ -737,34 +921,41 @@ fn render_bittorrent_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Protocol Encryption", dark);
+        let avail = ui.available_width();
+        let label_w = (96.0 * scale).round().min((avail * 0.30).max(80.0));
+        let right_w = (avail - label_w - 16.0).max(140.0);
         egui::Grid::new("prefs_encryption_grid")
             .num_columns(2)
-            .min_col_width(110.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Outgoing:");
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("enc_mode_combo")
-                        .width(110.0)
-                        .selected_text(settings.encryption_mode.as_str())
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                EncryptionMode::Disabled,
-                                EncryptionMode::Enabled,
-                                EncryptionMode::Forced,
-                            ] {
-                                ui.selectable_value(
-                                    &mut settings.encryption_mode,
-                                    mode,
-                                    mode.as_str(),
-                                );
-                            }
-                        });
-                    ui.add_space(8.0);
-                    ui.checkbox(
-                        &mut settings.allow_incoming_legacy,
-                        "Allow incoming legacy connections",
-                    );
+                wrapped_label_cell(ui, label_w, true, "Outgoing:");
+                ui.scope(|ui| {
+                    ui.set_max_width(right_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("enc_mode_combo")
+                            .width((110.0 * scale).min(right_w))
+                            .selected_text(settings.encryption_mode.as_str())
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    EncryptionMode::Disabled,
+                                    EncryptionMode::Enabled,
+                                    EncryptionMode::Forced,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut settings.encryption_mode,
+                                        mode,
+                                        mode.as_str(),
+                                    );
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut settings.allow_incoming_legacy,
+                            "Allow incoming legacy connections",
+                        );
+                    });
                 });
                 ui.end_row();
             });
@@ -797,17 +988,21 @@ fn render_transfer_history_page(
     let selected_days = clamp_transfer_history_days(settings.transfer_history_days);
     settings.transfer_history_days = selected_days;
 
+    let scale = ui_font_scale(ui);
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Transfer Cap & History Period", dark);
+        let avail = ui.available_width();
+        let combo_w = (140.0 * scale).round().min((avail * 0.45).max(110.0));
+        let label_w = responsive_label_width(avail, combo_w, 12.0);
         egui::Grid::new("prefs_transfer_history_period_grid")
             .num_columns(2)
-            .min_col_width(220.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Time Period (days):");
+                wrapped_label_cell(ui, label_w, true, "Time Period (days):");
                 egui::ComboBox::from_id_salt("prefs_transfer_history_days_combo")
-                    .width(140.0)
+                    .width(combo_w)
                     .selected_text(format_period_choice(selected_days))
                     .show_ui(ui, |ui| {
                         for &days in TRANSFER_HISTORY_PERIOD_CHOICES {
@@ -831,24 +1026,27 @@ fn render_transfer_history_page(
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Usage history for selected period", dark);
+        let avail = ui.available_width();
+        let val_w = (140.0 * scale).round().min((avail * 0.45).max(110.0));
+        let label_w = responsive_label_width(avail, val_w, 12.0);
         egui::Grid::new("prefs_transfer_history_usage_grid")
             .num_columns(2)
-            .min_col_width(220.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Uploaded:");
+                wrapped_label_cell(ui, label_w, true, "Uploaded:");
                 ui.label(RichText::new(format_bytes(uploaded)).monospace().strong());
                 ui.end_row();
 
-                ui.label("Downloaded:");
+                wrapped_label_cell(ui, label_w, true, "Downloaded:");
                 ui.label(RichText::new(format_bytes(downloaded)).monospace().strong());
                 ui.end_row();
 
-                ui.label("Uploaded + Downloaded:");
+                wrapped_label_cell(ui, label_w, true, "Uploaded + Downloaded:");
                 ui.label(RichText::new(format_bytes(combined)).monospace().strong());
                 ui.end_row();
 
-                ui.label("Time period:");
+                wrapped_label_cell(ui, label_w, true, "Time period:");
                 ui.label(RichText::new(format_history_period_label(active_days)).monospace());
                 ui.end_row();
             });
@@ -921,12 +1119,21 @@ pub fn render_properties_modal(
     let mut cancelled = false;
     let dark = ctx.style().visuals.dark_mode;
 
+    let font_size = theme::font_size_from_ctx(ctx);
     let vp_id = ViewportId::from_hash_of(("peercraft_properties_viewport", dialog.info_hash));
     let builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title(format!("{} - Properties", dialog.torrent_name))
-        .with_inner_size([540.0, 560.0])
-        .with_min_inner_size([460.0, 450.0]);
+        .with_inner_size(theme::scaled_modal_size(
+            [540.0, 560.0],
+            font_size,
+            [820.0, 740.0],
+        ))
+        .with_min_inner_size(theme::scaled_modal_size(
+            [460.0, 440.0],
+            font_size,
+            [660.0, 580.0],
+        ));
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         if vp_ctx.input(|i| i.viewport().close_requested())
@@ -937,7 +1144,7 @@ pub fn render_properties_modal(
 
         // Pinned 1px-bordered footer with OK / Cancel
         egui::TopBottomPanel::bottom("props_footer")
-            .exact_height(40.0)
+            .exact_height((theme::table_row_height(font_size) + 16.0).max(40.0))
             .frame(theme::modal_footer_frame(dark))
             .show(vp_ctx, |ui| {
                 theme::paint_top_hairline(ui, dark);
@@ -1035,29 +1242,39 @@ fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog, da
 
     ui.add_space(8.0);
 
+    let input_w = responsive_input_width(ui);
+    let input_h = responsive_input_height(ui);
+
     // 2. Bandwidth Settings group
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Bandwidth Settings", dark);
+        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("props_bw_grid")
             .num_columns(2)
-            .min_col_width(300.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 grid_u64_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum upload rate (kB/s): [0: default]",
                     &mut dialog.props.max_upload_kbps,
                     true,
                 );
                 grid_u64_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Maximum download rate (kB/s): [0: default]",
                     &mut dialog.props.max_download_kbps,
                     true,
                 );
                 grid_usize_row(
                     ui,
+                    label_w,
+                    input_w,
                     "Number of upload slots: [0: default]",
                     &mut dialog.props.upload_slots,
                     0,
@@ -1071,6 +1288,7 @@ fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog, da
     // 3. Seeding Goal group
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         theme::modal_section_title(ui, "Seeding Goal", dark);
         ui.checkbox(
             &mut dialog.props.override_seeding_goal,
@@ -1078,33 +1296,34 @@ fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog, da
         );
         ui.add_space(4.0);
         let ov = dialog.props.override_seeding_goal;
+        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("props_seed_goal_grid")
             .num_columns(2)
-            .min_col_width(300.0)
+            .min_col_width(0.0)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.add_enabled(ov, egui::Label::new("Minimum ratio (%):"));
+                wrapped_label_cell(ui, label_w, ov, "Minimum ratio (%):");
                 ui.add_enabled_ui(ov, |ui| {
                     ui.add_sized(
-                        [84.0, 20.0],
+                        [input_w, input_h],
                         egui::DragValue::new(&mut dialog.props.min_ratio_pct).range(0..=10_000),
                     );
                 });
                 ui.end_row();
 
-                ui.add_enabled(ov, egui::Label::new("Minimum seeding time (minutes):"));
+                wrapped_label_cell(ui, label_w, ov, "Minimum seeding time (minutes):");
                 ui.add_enabled_ui(ov, |ui| {
                     ui.add_sized(
-                        [84.0, 20.0],
+                        [input_w, input_h],
                         egui::DragValue::new(&mut dialog.props.min_seeding_mins).range(0..=100_000),
                     );
                 });
                 ui.end_row();
 
-                ui.add_enabled(ov, egui::Label::new("Minimum number of available seeds:"));
+                wrapped_label_cell(ui, label_w, ov, "Minimum number of available seeds:");
                 ui.add_enabled_ui(ov, |ui| {
                     ui.add_sized(
-                        [84.0, 20.0],
+                        [input_w, input_h],
                         egui::DragValue::new(&mut dialog.props.min_available_seeds).range(0..=1000),
                     );
                 });
@@ -1114,21 +1333,34 @@ fn render_props_general_tab(ui: &mut egui::Ui, dialog: &mut PropertiesDialog, da
 
     ui.add_space(8.0);
 
-    // 4. Other Settings group (2-column checkbox grid)
+    // 4. Other Settings group (responsive 2-column checkbox grid)
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Other Settings", dark);
+        let col_spacing = 12.0;
+        let col_w = ((ui.available_width() - col_spacing) / 2.0).max(110.0);
         egui::Grid::new("props_other_grid")
             .num_columns(2)
-            .min_col_width(190.0)
-            .spacing([24.0, 6.0])
+            .min_col_width(col_w)
+            .max_col_width(col_w)
+            .spacing([col_spacing, 6.0])
             .show(ui, |ui| {
-                ui.checkbox(&mut dialog.props.initial_seeding, "Initial Seeding");
-                ui.checkbox(&mut dialog.props.enable_pex, "Peer Exchange");
+                wrapped_checkbox_cell(
+                    ui,
+                    col_w,
+                    &mut dialog.props.initial_seeding,
+                    "Initial Seeding",
+                );
+                wrapped_checkbox_cell(ui, col_w, &mut dialog.props.enable_pex, "Peer Exchange");
                 ui.end_row();
 
-                ui.checkbox(&mut dialog.props.enable_dht, "Enable DHT");
-                ui.checkbox(&mut dialog.props.enable_lpd, "Local Peer Discovery");
+                wrapped_checkbox_cell(ui, col_w, &mut dialog.props.enable_dht, "Enable DHT");
+                wrapped_checkbox_cell(
+                    ui,
+                    col_w,
+                    &mut dialog.props.enable_lpd,
+                    "Local Peer Discovery",
+                );
                 ui.end_row();
             });
     });
@@ -2339,12 +2571,22 @@ pub fn render_create_torrent_modal(
     let is_running = dialog.active_job.is_some();
     let dark = ctx.style().visuals.dark_mode;
 
+    let font_size = theme::font_size_from_ctx(ctx);
+    let scale = theme::font_scale(font_size);
     let vp_id = ViewportId::from_hash_of("peercraft_create_torrent_viewport");
     let builder = ViewportBuilder::default()
         .with_app_id(crate::APP_ID)
         .with_title("Create New Torrent")
-        .with_inner_size([580.0, 540.0])
-        .with_min_inner_size([480.0, 460.0]);
+        .with_inner_size(theme::scaled_modal_size(
+            [580.0, 540.0],
+            font_size,
+            [860.0, 740.0],
+        ))
+        .with_min_inner_size(theme::scaled_modal_size(
+            [480.0, 440.0],
+            font_size,
+            [680.0, 580.0],
+        ));
 
     ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
         if vp_ctx.input(|i| i.viewport().close_requested())
@@ -2358,7 +2600,7 @@ pub fn render_create_torrent_modal(
         }
 
         egui::TopBottomPanel::bottom("create_torrent_footer")
-            .exact_height(44.0)
+            .exact_height((theme::table_row_height(font_size) + 20.0).max(44.0))
             .frame(theme::modal_footer_frame(dark))
             .show(vp_ctx, |ui| {
                 theme::paint_top_hairline(ui, dark);
@@ -2479,12 +2721,13 @@ pub fn render_create_torrent_modal(
                                     .spacing([10.0, 6.0])
                                     .show(ui, |ui| {
                                         ui.label("Source path:");
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut dialog.source_path)
                                                     .hint_text("Choose a file or directory...")
                                                     .desired_width(
-                                                        (ui.available_width() - 186.0).max(140.0),
+                                                        (ui.available_width() - 196.0 * scale)
+                                                            .max(140.0),
                                                     ),
                                             );
                                             if ui.button("Add File").clicked() {
@@ -2584,6 +2827,7 @@ pub fn render_create_torrent_modal(
                             // Options
                             theme::modal_group_frame(dark).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                 theme::modal_section_title(ui, "Options", dark);
                                 ui.checkbox(
                                     &mut dialog.is_private,

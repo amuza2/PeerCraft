@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bt_core::{clamp_ui_font_size, DEFAULT_UI_FONT_SIZE};
 use egui::{
@@ -506,11 +507,72 @@ fn discover_fonts_in_dirs(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     list
 }
 
+static SYSTEM_FONTS: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
+static SYSTEM_FONTS_SCAN_STARTED: AtomicBool = AtomicBool::new(false);
+static SYSTEM_FONTS_WAITERS: OnceLock<Mutex<Vec<egui::Context>>> = OnceLock::new();
+
+/// Starts a one-time background thread to scan standard OS font directories into the process-wide
+/// `OnceLock` cache without ever blocking the UI thread.
+///
+/// Any `egui::Context` passed in `repaint_ctx` will receive `request_repaint()` as soon as the
+/// scan completes so open Preferences windows update immediately.
+pub fn prefetch_system_fonts(repaint_ctx: Option<egui::Context>) {
+    if SYSTEM_FONTS.get().is_some() {
+        return;
+    }
+    if let Some(ctx) = repaint_ctx {
+        let waiters = SYSTEM_FONTS_WAITERS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = waiters.lock() {
+            if guard.len() < 8 {
+                guard.push(ctx);
+            }
+        }
+    }
+    if SYSTEM_FONTS_SCAN_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("peercraft-font-scan".to_owned())
+        .spawn(|| {
+            let discovered = discover_fonts_in_dirs(&default_system_font_dirs());
+            let _ = SYSTEM_FONTS.set(discovered);
+            if let Some(waiters) = SYSTEM_FONTS_WAITERS.get() {
+                if let Ok(mut guard) = waiters.lock() {
+                    for ctx in guard.drain(..) {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        SYSTEM_FONTS_SCAN_STARTED.store(false, Ordering::Release);
+    }
+}
+
+/// Returns the cached system font list if the background scan has completed, or `None` without
+/// blocking the caller.
+pub fn try_discovered_system_fonts() -> Option<&'static [(String, PathBuf)]> {
+    SYSTEM_FONTS.get().map(Vec::as_slice)
+}
+
+/// Non-blocking lookup of a persisted UI font family name against already-discovered system fonts.
+pub fn try_resolve_font_path_by_family(family: &str) -> Option<&'static Path> {
+    try_discovered_system_fonts()?
+        .iter()
+        .find(|(name, _)| name == family)
+        .map(|(_, path)| path.as_path())
+}
+
 /// Scans standard OS font directories once (cached for the process lifetime) and returns a
 /// deduplicated, alphabetically sorted list of `(family_name, font_path)` entries for valid
 /// `.ttf`/`.otf` outline fonts.
+///
+/// Prefer [`prefetch_system_fonts`] + [`try_discovered_system_fonts`] on the UI thread to avoid
+/// blocking rendering while scanning font directories.
 pub fn discover_system_fonts() -> &'static [(String, PathBuf)] {
-    static SYSTEM_FONTS: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
     SYSTEM_FONTS
         .get_or_init(|| discover_fonts_in_dirs(&default_system_font_dirs()))
         .as_slice()
@@ -522,6 +584,33 @@ pub fn resolve_font_path_by_family(family: &str) -> Option<&'static Path> {
         .iter()
         .find(|(name, _)| name == family)
         .map(|(_, path)| path.as_path())
+}
+
+/// Proportional scale factor (`>= 1.0`) for sizing modal viewports and form widths relative to
+/// PeerCraft's `12px` baseline UI font size.
+pub fn font_scale(ui_font_size: u8) -> f32 {
+    (clamp_ui_font_size(ui_font_size) as f32 / 12.0).max(1.0)
+}
+
+/// Reads the active UI body font size (clamped to valid UI font bounds) from an [`egui::Context`].
+pub fn font_size_from_ctx(ctx: &egui::Context) -> u8 {
+    let px = ctx
+        .style()
+        .text_styles
+        .get(&TextStyle::Body)
+        .map(|f| f.size.round() as u8)
+        .unwrap_or(DEFAULT_UI_FONT_SIZE);
+    clamp_ui_font_size(px)
+}
+
+/// Scales a `[width, height]` modal size proportionally by [`font_scale`] and clamps each axis to
+/// a screen-safe maximum.
+pub fn scaled_modal_size(base: [f32; 2], ui_font_size: u8, max_size: [f32; 2]) -> [f32; 2] {
+    let scale = font_scale(ui_font_size);
+    [
+        (base[0] * scale).round().min(max_size[0]),
+        (base[1] * scale).round().min(max_size[1]),
+    ]
 }
 
 fn load_valid_font_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -1899,5 +1988,27 @@ mod tests {
         assert_eq!(roundtripped.ui_font_family.as_deref(), Some("DejaVu Sans"));
         assert_eq!(roundtripped.ui_font_size, 14);
         assert!(roundtripped.dark_mode);
+    }
+
+    #[test]
+    fn font_scale_and_scaled_modal_size_scale_proportionally_and_clamp() {
+        assert!((font_scale(10) - 1.0).abs() < f32::EPSILON);
+        assert!((font_scale(12) - 1.0).abs() < f32::EPSILON);
+        assert!((font_scale(15) - 1.25).abs() < f32::EPSILON);
+        assert!((font_scale(18) - 1.5).abs() < f32::EPSILON);
+
+        assert_eq!(
+            scaled_modal_size([680.0, 500.0], 12, [980.0, 720.0]),
+            [680.0, 500.0]
+        );
+        assert_eq!(
+            scaled_modal_size([680.0, 500.0], 14, [980.0, 720.0]),
+            [793.0, 583.0]
+        );
+        // At 18px (1.5x), 680*1.5 = 1020 and 500*1.5 = 750 both clamp cleanly to screen-safe max.
+        assert_eq!(
+            scaled_modal_size([680.0, 500.0], 18, [980.0, 720.0]),
+            [980.0, 720.0]
+        );
     }
 }

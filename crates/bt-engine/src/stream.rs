@@ -5,6 +5,7 @@
 //! piece is not yet downloaded while seeking the torrent's [`StreamCursor`] and waking peer workers.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bt_core::{EngineSnapshot, InfoHash, StreamCursor, TorrentStatus};
@@ -14,11 +15,42 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-use crate::{lock_registry, lock_state, SharedRegistry};
+use crate::{lock_registry, lock_state, SharedDownloadState, SharedRegistry};
 
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// RAII guard marking `piece_idx` as actively blocking an HTTP stream reader so peer workers
+/// can race it immediately via mini-endgame, cleaning up automatically on verify or disconnect.
+struct BlockedPieceGuard {
+    shared: Arc<Mutex<SharedDownloadState>>,
+    piece_idx: u32,
+}
+
+impl BlockedPieceGuard {
+    fn new(shared: Arc<Mutex<SharedDownloadState>>, piece_idx: u32) -> Self {
+        {
+            let mut st = lock_state(&shared);
+            *st.stream_blocked_pieces.entry(piece_idx).or_insert(0) += 1;
+            let next_rev = st.priority_tx.borrow().wrapping_add(1);
+            let _ = st.priority_tx.send(next_rev);
+        }
+        Self { shared, piece_idx }
+    }
+}
+
+impl Drop for BlockedPieceGuard {
+    fn drop(&mut self) {
+        let mut st = lock_state(&self.shared);
+        if let Some(count) = st.stream_blocked_pieces.get_mut(&self.piece_idx) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                st.stream_blocked_pieces.remove(&self.piece_idx);
+            }
+        }
+    }
+}
 
 /// Builds the local loopback HTTP streaming URL for `(info_hash, file_index)`.
 pub(crate) fn stream_url_for(addr: SocketAddr, info_hash: InfoHash, file_index: usize) -> String {
@@ -428,6 +460,7 @@ async fn handle_connection(
         let chunk_len = remaining.min(STREAM_CHUNK_BYTES).min(bytes_in_piece.max(1));
 
         // Wait until `piece_idx` is verified (updating the streaming cursor & waking peers if needed).
+        let mut blocked_guard: Option<BlockedPieceGuard> = None;
         let store = loop {
             if *shutdown_rx.borrow() {
                 return;
@@ -436,21 +469,35 @@ async fn handle_connection(
                 return;
             }
             let (ready_store, mut verified_rx) = {
-                let mut st = lock_state(&shared);
+                let mut st_guard = lock_state(&shared);
+                let st = &mut *st_guard;
                 let mut rx = st.piece_verified_tx.subscribe();
                 let _ = rx.borrow_and_update();
 
-                // Keep the streaming cursor aligned with the reader's current piece.
+                let piece_verified = st.our_bitfield.has_piece(piece_idx);
+                let piece_u32 = piece_idx as u32;
+
+                // Keep the streaming cursor aligned with playback and advance smoothly past
+                // contiguous verified prefixes so peers never stall waiting for a cache miss.
+                // Avoid yanking the cursor to EOF on already-verified container tail probes.
                 let cursor_changed = match st.stream_cursor {
                     Some(ref mut cursor) if cursor.file_index == file_index => {
-                        cursor.seek_to_piece(piece_idx as u32)
+                        let orig_start = cursor.start_piece;
+                        let is_verified_tail_probe =
+                            piece_verified && cursor.tail_pieces.contains(&piece_u32);
+                        if !is_verified_tail_probe {
+                            cursor.seek_to_piece(piece_u32);
+                        }
+                        cursor.advance_past_verified(&st.our_bitfield);
+                        cursor.start_piece != orig_start
                     }
                     None => {
                         let win = StreamCursor::default_window_pieces(piece_length);
                         if let Some(mut cursor) =
                             StreamCursor::for_file(&st.meta.info, file_index, win)
                         {
-                            cursor.seek_to_piece(piece_idx as u32);
+                            cursor.seek_to_piece(piece_u32);
+                            cursor.advance_past_verified(&st.our_bitfield);
                             st.stream_cursor = Some(cursor);
                             true
                         } else {
@@ -464,7 +511,7 @@ async fn handle_connection(
                     let _ = st.priority_tx.send(next_rev);
                 }
 
-                if st.our_bitfield.has_piece(piece_idx) {
+                if piece_verified {
                     (Some(st.store.clone()), rx)
                 } else if st.is_stopped_or_paused() || st.status == TorrentStatus::Error {
                     return;
@@ -476,6 +523,10 @@ async fn handle_connection(
             if let Some(store) = ready_store {
                 break store;
             }
+
+            blocked_guard.get_or_insert_with(|| {
+                BlockedPieceGuard::new(Arc::clone(&shared), piece_idx as u32)
+            });
 
             tokio::select! {
                 biased;
@@ -491,6 +542,7 @@ async fn handle_connection(
                 }
             }
         };
+        drop(blocked_guard);
 
         let read_res = tokio::task::spawn_blocking(move || {
             store.read_file_range(file_index, offset, chunk_len)

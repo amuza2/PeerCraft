@@ -2287,3 +2287,527 @@ async fn limit_local_peer_bandwidth_bypasses_or_enforces_200kbps_cap_on_loopback
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[tokio::test]
+async fn inbound_transport_mode_strictly_rejects_disallowed_protocol() {
+    let piece_len = 65_536usize;
+    let payload: Vec<u8> = (0..(piece_len * 2))
+        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .collect();
+    let file_name = "inbound_transport_gate.bin";
+    let (torrent_bytes, meta) = build_single_file_torrent(
+        file_name,
+        &payload,
+        piece_len,
+        "http://127.0.0.1:1/announce",
+    );
+    let info_hash = meta.info_hash;
+
+    let tmp_dir = unique_temp_dir("inbound-transport-gate");
+    fs::write(tmp_dir.join(file_name), &payload).unwrap();
+
+    let engine = TorrentEngine::spawn(0);
+    let mut events = engine.subscribe_events();
+    apply_settings(
+        &engine,
+        &mut events,
+        test_settings(TransportMode::TcpOnly, 0, 0),
+    )
+    .await;
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: torrent_bytes,
+            download_dir: tmp_dir.clone(),
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = events.recv().await {
+            if let EngineEvent::StatusChanged {
+                info_hash: ih,
+                status: TorrentStatus::Seeding,
+            } = ev
+            {
+                if ih == info_hash {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("seeder should enter Seeding");
+
+    let tcp_addr = SocketAddr::from((
+        [127, 0, 0, 1],
+        engine.listen_addr().expect("TCP listen addr").port(),
+    ));
+    let utp_addr = SocketAddr::from((
+        [127, 0, 0, 1],
+        engine.utp_listen_addr().expect("uTP listen addr").port(),
+    ));
+    let (client_mux, _client_rx) = UtpMux::bind("127.0.0.1:0").await.unwrap();
+
+    // 1. Under TcpOnly, inbound uTP must be rejected while inbound TCP succeeds.
+    let utp_attempt = PeerConnection::connect_utp(
+        &client_mux,
+        utp_addr,
+        info_hash,
+        *b"-PC0001-INUTPBLK0001",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(
+        utp_attempt.is_err(),
+        "inbound uTP connection must be rejected under TransportMode::TcpOnly"
+    );
+
+    let tcp_conn = PeerConnection::connect(tcp_addr, info_hash, *b"-PC0001-INTCPOK00001")
+        .await
+        .expect("inbound TCP connection must succeed under TransportMode::TcpOnly");
+
+    let mut snap_rx = engine.snapshots();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = snap_rx.borrow().clone();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.peers.len() == 1 && t.peers[0].transport == "TCP" {
+                    break;
+                }
+            }
+            snap_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("inbound TCP peer should appear in snapshot under TcpOnly");
+
+    drop(tcp_conn);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = snap_rx.borrow().clone();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.peers.is_empty() {
+                    break;
+                }
+            }
+            snap_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("dropped TCP peer should clear from snapshot");
+
+    // 2. Under UtpOnly, inbound TCP must be rejected while inbound uTP succeeds.
+    apply_settings(
+        &engine,
+        &mut events,
+        test_settings(TransportMode::UtpOnly, 0, 0),
+    )
+    .await;
+
+    let tcp_attempt = timeout(
+        Duration::from_secs(2),
+        PeerConnection::connect(tcp_addr, info_hash, *b"-PC0001-INTCPBLK0001"),
+    )
+    .await;
+    assert!(
+        !matches!(tcp_attempt, Ok(Ok(_))),
+        "inbound TCP connection must be rejected under TransportMode::UtpOnly"
+    );
+
+    let utp_conn = PeerConnection::connect_utp(
+        &client_mux,
+        utp_addr,
+        info_hash,
+        *b"-PC0001-INUTPOK00001",
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("inbound uTP connection must succeed under TransportMode::UtpOnly");
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = snap_rx.borrow().clone();
+            if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                if t.peers.len() == 1 && t.peers[0].transport == "uTP" {
+                    break;
+                }
+            }
+            snap_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("inbound uTP peer should appear in snapshot under UtpOnly");
+
+    drop(utp_conn);
+    client_mux.shutdown();
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn live_transport_mode_update_immediately_closes_violating_inbound_and_outbound_peers() {
+    let piece_len = 65_536usize;
+    let payload: Vec<u8> = (0..(piece_len * 2))
+        .map(|i| ((i * 41 + 3) % 251) as u8)
+        .collect();
+
+    // Part A: Active inbound TCP + uTP peers on a seeding torrent.
+    {
+        let file_name = "live_inbound_switch.bin";
+        let (torrent_bytes, meta) = build_single_file_torrent(
+            file_name,
+            &payload,
+            piece_len,
+            "http://127.0.0.1:1/announce",
+        );
+        let info_hash = meta.info_hash;
+        let tmp_dir = unique_temp_dir("live-inbound-switch");
+        fs::write(tmp_dir.join(file_name), &payload).unwrap();
+
+        let engine = TorrentEngine::spawn(0);
+        let mut events = engine.subscribe_events();
+        apply_settings(
+            &engine,
+            &mut events,
+            test_settings(TransportMode::PreferUtp, 0, 0),
+        )
+        .await;
+
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = events.recv().await {
+                if let EngineEvent::StatusChanged {
+                    info_hash: ih,
+                    status: TorrentStatus::Seeding,
+                } = ev
+                {
+                    if ih == info_hash {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("seeder should enter Seeding");
+
+        let tcp_addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            engine.listen_addr().expect("TCP listen addr").port(),
+        ));
+        let utp_addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            engine.utp_listen_addr().expect("uTP listen addr").port(),
+        ));
+        let (client_mux, _client_rx) = UtpMux::bind("127.0.0.1:0").await.unwrap();
+
+        let mut tcp_peer = PeerConnection::connect(tcp_addr, info_hash, *b"-PC0001-LIVETCP00001")
+            .await
+            .expect("connect inbound TCP peer");
+        let mut utp_peer = PeerConnection::connect_utp(
+            &client_mux,
+            utp_addr,
+            info_hash,
+            *b"-PC0001-LIVEUTP00001",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("connect inbound uTP peer");
+
+        // Drain initial bitfields so subsequent `recv()` observes disconnect promptly.
+        let _ = timeout(Duration::from_secs(2), tcp_peer.recv()).await;
+        let _ = timeout(Duration::from_secs(2), utp_peer.recv()).await;
+
+        let mut snap_rx = engine.snapshots();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = snap_rx.borrow().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    let has_tcp = t.peers.iter().any(|p| p.transport == "TCP");
+                    let has_utp = t.peers.iter().any(|p| p.transport == "uTP");
+                    if has_tcp && has_utp {
+                        break;
+                    }
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("both inbound TCP and uTP peers should be registered");
+
+        // Switch live to TcpOnly: active uTP peer must close immediately while TCP remains.
+        apply_settings(
+            &engine,
+            &mut events,
+            test_settings(TransportMode::TcpOnly, 0, 0),
+        )
+        .await;
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = snap_rx.borrow().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    if t.peers.len() == 1 && t.peers[0].transport == "TCP" {
+                        break;
+                    }
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("uTP peer must be dropped immediately on live switch to TcpOnly");
+
+        let utp_closed = timeout(Duration::from_secs(2), async {
+            loop {
+                if utp_peer.recv().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            utp_closed.is_ok(),
+            "remote uTP peer must observe connection close on switch to TcpOnly"
+        );
+        drop(utp_peer);
+
+        // Switch to PreferUtp, reconnect uTP peer, then switch live to UtpOnly:
+        // active TCP peer must close immediately while uTP remains.
+        apply_settings(
+            &engine,
+            &mut events,
+            test_settings(TransportMode::PreferUtp, 0, 0),
+        )
+        .await;
+        let mut utp_peer2 = PeerConnection::connect_utp(
+            &client_mux,
+            utp_addr,
+            info_hash,
+            *b"-PC0001-LIVEUTP00002",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("reconnect inbound uTP peer");
+        let _ = timeout(Duration::from_secs(2), utp_peer2.recv()).await;
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = snap_rx.borrow().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    let has_tcp = t.peers.iter().any(|p| p.transport == "TCP");
+                    let has_utp = t.peers.iter().any(|p| p.transport == "uTP");
+                    if has_tcp && has_utp {
+                        break;
+                    }
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("both inbound TCP and uTP peers should be registered again");
+
+        apply_settings(
+            &engine,
+            &mut events,
+            test_settings(TransportMode::UtpOnly, 0, 0),
+        )
+        .await;
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = snap_rx.borrow().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    if t.peers.len() == 1 && t.peers[0].transport == "uTP" {
+                        break;
+                    }
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("TCP peer must be dropped immediately on live switch to UtpOnly");
+
+        let tcp_closed = timeout(Duration::from_secs(2), async {
+            loop {
+                if tcp_peer.recv().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            tcp_closed.is_ok(),
+            "remote TCP peer must observe connection close on switch to UtpOnly"
+        );
+
+        drop(tcp_peer);
+        drop(utp_peer2);
+        client_mux.shutdown();
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // Part B: Active outbound TCP + uTP peers on a downloading torrent.
+    {
+        let file_name = "live_outbound_switch.bin";
+        let (_, probe) = build_single_file_torrent(
+            file_name,
+            &payload,
+            piece_len,
+            "http://127.0.0.1:1/announce",
+        );
+        let info_hash = probe.info_hash;
+
+        // Spawn a TCP-only peer and a uTP-only peer that hold connections open (choked).
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_peer_addr = tcp_listener.local_addr().unwrap();
+        let tcp_closed_flag = Arc::new(AtomicUsize::new(0));
+        let tcp_closed_bg = Arc::clone(&tcp_closed_flag);
+        let tcp_peer_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = tcp_listener.accept().await {
+                if let Ok(mut conn) =
+                    PeerConnection::accept(stream, info_hash, *b"-PC0001-OUTTCP000001").await
+                {
+                    let mut bf = Bitfield::new(2);
+                    bf.set_piece(0);
+                    bf.set_piece(1);
+                    let _ = conn
+                        .send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+                        .await;
+                    while conn.recv().await.is_ok() {}
+                    tcp_closed_bg.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let (utp_mux, mut utp_accept_rx) = UtpMux::bind("127.0.0.1:0").await.unwrap();
+        let utp_peer_addr = utp_mux.local_addr();
+        let utp_closed_flag = Arc::new(AtomicUsize::new(0));
+        let utp_closed_bg = Arc::clone(&utp_closed_flag);
+        let utp_peer_task = tokio::spawn(async move {
+            if let Some(stream) = utp_accept_rx.recv().await {
+                if let Ok(mut conn) = PeerConnection::accept_stream(
+                    PeerStream::Utp(stream),
+                    info_hash,
+                    *b"-PC0001-OUTUTP000001",
+                )
+                .await
+                {
+                    let mut bf = Bitfield::new(2);
+                    bf.set_piece(0);
+                    bf.set_piece(1);
+                    let _ = conn
+                        .send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+                        .await;
+                    while conn.recv().await.is_ok() {}
+                    utp_closed_bg.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let tracker = MockTracker::spawn(vec![tcp_peer_addr, utp_peer_addr]).await;
+        let (torrent_bytes, _) =
+            build_single_file_torrent(file_name, &payload, piece_len, &tracker.url());
+        let tmp_dir = unique_temp_dir("live-outbound-switch");
+
+        let engine = TorrentEngine::spawn(0);
+        let mut events = engine.subscribe_events();
+        apply_settings(
+            &engine,
+            &mut events,
+            test_settings(TransportMode::PreferUtp, 0, 0),
+        )
+        .await;
+
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut snap_rx = engine.snapshots();
+        timeout(Duration::from_secs(6), async {
+            loop {
+                let snap = snap_rx.borrow().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    let has_tcp = t.peers.iter().any(|p| p.transport == "TCP");
+                    let has_utp = t.peers.iter().any(|p| p.transport == "uTP");
+                    if has_tcp && has_utp {
+                        break;
+                    }
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("engine should connect outbound to both TCP-only and uTP-only peers");
+
+        // Switch live to TcpOnly: outbound uTP peer must close immediately while TCP stays up.
+        apply_settings(
+            &engine,
+            &mut events,
+            test_settings(TransportMode::TcpOnly, 0, 0),
+        )
+        .await;
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = snap_rx.borrow().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    if t.peers.len() == 1 && t.peers[0].transport == "TCP" {
+                        break;
+                    }
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("outbound uTP peer must close immediately on live switch to TcpOnly");
+
+        timeout(Duration::from_secs(2), utp_peer_task)
+            .await
+            .expect("remote uTP peer task should observe disconnect")
+            .unwrap();
+        assert_eq!(utp_closed_flag.load(Ordering::Relaxed), 1);
+
+        // Switch live to UtpOnly: remaining outbound TCP peer must close immediately too.
+        apply_settings(
+            &engine,
+            &mut events,
+            test_settings(TransportMode::UtpOnly, 0, 0),
+        )
+        .await;
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = snap_rx.borrow().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    if t.peers.is_empty() {
+                        break;
+                    }
+                }
+                snap_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("outbound TCP peer must close immediately on live switch to UtpOnly");
+
+        timeout(Duration::from_secs(2), tcp_peer_task)
+            .await
+            .expect("remote TCP peer task should observe disconnect")
+            .unwrap();
+        assert_eq!(tcp_closed_flag.load(Ordering::Relaxed), 1);
+
+        utp_mux.shutdown();
+        engine.send(EngineCommand::Shutdown).await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

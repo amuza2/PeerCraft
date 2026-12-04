@@ -38,7 +38,10 @@ use crate::modals::{
     CreateTorrentJob, ExistingFilesAction, FilesSortColumn, FilesTabAction, PrefsTab,
     PropertiesDialog, RemoveConfirmAction, RemoveConfirmDialog,
 };
-use crate::player::{MpvCommand, MpvPlayerState, PlayerLaunchError};
+use crate::player::{
+    detect_stream_playback_state, MpvCommand, MpvOverlayTracker, MpvPlayerState, PlayerLaunchError,
+    StreamBufferingReason, StreamPlaybackInputs, StreamPlaybackState,
+};
 use crate::theme;
 use crate::tray::{send_completion_notification, TrayCommand, TrayController};
 use crate::PeercraftUi;
@@ -324,6 +327,7 @@ pub struct PeercraftApp {
     stream_player_notice: Option<StreamPlayerNotice>,
     player_state: Option<MpvPlayerState>,
     player_seek_drag: Option<(InfoHash, f64)>,
+    mpv_overlay: MpvOverlayTracker,
 
     // System tray & desktop notifications
     tray: Option<TrayController>,
@@ -346,10 +350,24 @@ impl PeercraftApp {
     ) -> Self {
         settings.ui_font_size = clamp_ui_font_size(settings.ui_font_size);
         let initial_dark = settings.dark_mode;
-        let initial_font_family = settings.ui_font_family.clone();
-        let initial_font_path = initial_font_family
-            .as_deref()
-            .and_then(theme::resolve_font_path_by_family);
+        // Start scanning OS font directories in the background immediately so opening Preferences
+        // never stalls the UI thread or flashes an unrendered black viewport frame.
+        theme::prefetch_system_fonts(Some(cc.egui_ctx.clone()));
+        let (initial_font_path, initial_applied_family) = match settings.ui_font_family.as_deref() {
+            None => (None, None),
+            Some(fam) => {
+                if theme::try_discovered_system_fonts().is_some() {
+                    (
+                        theme::try_resolve_font_path_by_family(fam),
+                        Some(fam.to_owned()),
+                    )
+                } else {
+                    // Apply System Default immediately; `update()` swaps in the persisted font as
+                    // soon as the background scan completes.
+                    (None, None)
+                }
+            }
+        };
         theme::apply_fonts(&cc.egui_ctx, initial_font_path);
         theme::apply_style(&cc.egui_ctx, initial_dark, settings.ui_font_size);
 
@@ -372,7 +390,7 @@ impl PeercraftApp {
             show_details: true,
             show_status_bar: true,
             dark_mode: initial_dark,
-            applied_font_family: initial_font_family,
+            applied_font_family: initial_applied_family,
             category: SidebarCategory::All,
             selected_label: None,
             selected_hash: None,
@@ -415,6 +433,7 @@ impl PeercraftApp {
             stream_player_notice: None,
             player_state: None,
             player_seek_drag: None,
+            mpv_overlay: MpvOverlayTracker::new(),
             tray: None,
             tray_rx: None,
             tray_repaint_ctx,
@@ -506,7 +525,78 @@ impl PeercraftApp {
             self.bridge.stop_player_session();
             self.player_state = None;
             self.player_seek_drag = None;
+            self.mpv_overlay.reset();
         }
+    }
+
+    fn sync_mpv_buffering_overlay(&mut self) {
+        let Some(p) = self.player_state.as_ref() else {
+            self.mpv_overlay.reset();
+            return;
+        };
+        let torrent = self
+            .ui
+            .snapshot
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == p.info_hash);
+        let (title, buffer_pct, speed_label) = match torrent {
+            Some(t) => {
+                if let Some(file_index) = t.streaming_file_index {
+                    let cursor_frac = (p.duration.is_finite() && p.duration > 0.0)
+                        .then(|| (p.time_pos / p.duration).clamp(0.0, 1.0));
+                    let readiness = file_piece_readiness_at(t, file_index, cursor_frac);
+                    let pct = (readiness.buffer_fraction * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8;
+                    (
+                        torrent_file_display_name(t, file_index),
+                        pct,
+                        format_speed(t.download_rate_bps),
+                    )
+                } else {
+                    (t.name.clone(), 0, format_speed(t.download_rate_bps))
+                }
+            }
+            None => (String::new(), 0, "0 B/s".to_owned()),
+        };
+
+        if let Some(cmd) = self.mpv_overlay.update(
+            self.player_state.as_ref(),
+            &title,
+            buffer_pct,
+            &speed_label,
+            Instant::now(),
+        ) {
+            self.bridge.send_player_command(cmd);
+        }
+    }
+
+    fn is_active_stream_buffering(&self) -> bool {
+        if !self.pending_stream_torrents.is_empty() {
+            return true;
+        }
+        if self.mpv_overlay.is_visible() {
+            return true;
+        }
+        let player_ref = self.player_state.as_ref();
+        self.ui.snapshot.torrents.iter().any(|t| {
+            let Some(file_index) = t.streaming_file_index else {
+                return false;
+            };
+            let mpv = player_ref.filter(|p| p.info_hash == t.info_hash);
+            let cursor_frac = mpv.and_then(|p| {
+                (p.duration.is_finite() && p.duration > 0.0)
+                    .then(|| (p.time_pos / p.duration).clamp(0.0, 1.0))
+            });
+            let readiness = file_piece_readiness_at(t, file_index, cursor_frac);
+            detect_stream_playback_state(StreamPlaybackInputs {
+                metadata_pending: false,
+                initial_buffer_ready: readiness.initial_buffer_ready,
+                mpv,
+            })
+            .is_buffering()
+        })
     }
 
     fn stop_stream_for(&mut self, info_hash: InfoHash) {
@@ -1224,15 +1314,29 @@ impl PeercraftApp {
     fn apply_theme(&mut self, ctx: &egui::Context) {
         self.settings.ui_font_size = clamp_ui_font_size(self.settings.ui_font_size);
         if self.applied_font_family != self.settings.ui_font_family {
-            let font_path = self
-                .settings
-                .ui_font_family
-                .as_deref()
-                .and_then(theme::resolve_font_path_by_family);
-            theme::apply_fonts(ctx, font_path);
-            self.applied_font_family = self.settings.ui_font_family.clone();
+            match self.settings.ui_font_family.as_deref() {
+                None => {
+                    theme::apply_fonts(ctx, None);
+                    self.applied_font_family = None;
+                }
+                Some(family) => {
+                    if theme::try_discovered_system_fonts().is_some() {
+                        let font_path = theme::try_resolve_font_path_by_family(family);
+                        theme::apply_fonts(ctx, font_path);
+                        self.applied_font_family = Some(family.to_owned());
+                    } else {
+                        theme::prefetch_system_fonts(Some(ctx.clone()));
+                    }
+                }
+            }
         }
         theme::apply_style(ctx, self.dark_mode, self.settings.ui_font_size);
+        ctx.request_repaint();
+    }
+
+    fn open_preferences_modal(&mut self, ctx: &egui::Context) {
+        theme::prefetch_system_fonts(Some(ctx.clone()));
+        self.show_preferences_modal = true;
         ctx.request_repaint();
     }
 
@@ -1336,7 +1440,7 @@ impl PeercraftApp {
                             .on_hover_text("Open Preferences (Ctrl+,)")
                             .clicked()
                         {
-                            self.show_preferences_modal = true;
+                            self.open_preferences_modal(ctx);
                             ui.close_menu();
                         }
                         ui.separator();
@@ -1461,7 +1565,7 @@ impl PeercraftApp {
                         )
                         .clicked()
                         {
-                            self.show_preferences_modal = true;
+                            self.open_preferences_modal(ctx);
                         }
 
                         theme::toolbar_divider(ui, dark);
@@ -2837,12 +2941,22 @@ impl PeercraftApp {
         let has_warning = self.existing_files_warning.is_some();
         let labels_list = self.settings.labels.clone();
 
+        let font_size = clamp_ui_font_size(self.settings.ui_font_size);
+        let scale = theme::font_scale(font_size);
         let vp_id = egui::ViewportId::from_hash_of("peercraft_add_torrent_viewport");
         let builder = egui::ViewportBuilder::default()
             .with_app_id(crate::APP_ID)
             .with_title("Add New Torrent")
-            .with_inner_size([600.0, 480.0])
-            .with_min_inner_size([480.0, 380.0]);
+            .with_inner_size(theme::scaled_modal_size(
+                [600.0, 480.0],
+                font_size,
+                [900.0, 700.0],
+            ))
+            .with_min_inner_size(theme::scaled_modal_size(
+                [480.0, 380.0],
+                font_size,
+                [680.0, 520.0],
+            ));
 
         let dark = self.dark_mode;
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
@@ -2855,7 +2969,7 @@ impl PeercraftApp {
             }
 
             egui::TopBottomPanel::bottom("add_torrent_footer")
-                .exact_height(40.0)
+                .exact_height((theme::table_row_height(font_size) + 16.0).max(40.0))
                 .frame(theme::modal_footer_frame(dark))
                 .show(vp_ctx, |ui| {
                     theme::paint_top_hairline(ui, dark);
@@ -2892,173 +3006,197 @@ impl PeercraftApp {
                     theme::modal_header_banner(ui, "Add New Torrent", Some(&dialog.name));
                     ui.add_space(8.0);
 
-                    // Save As card
-                    theme::modal_group_frame(dark).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        theme::modal_section_title(ui, "Save As", dark);
-                        egui::Grid::new("add_torrent_save_grid")
-                            .num_columns(2)
-                            .min_col_width(82.0)
-                            .spacing([10.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label("Location:");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut dialog.save_as)
-                                            .desired_width(
-                                                (ui.available_width() - 88.0).max(160.0),
-                                            ),
-                                    );
-                                    if ui.button("Browse...").clicked() {
-                                        if let Some(folder) = rfd::FileDialog::new()
-                                            .set_title("Choose Download Folder")
-                                            .pick_folder()
-                                        {
-                                            dialog.save_as = folder.to_string_lossy().into_owned();
-                                        }
-                                    }
-                                });
-                                ui.end_row();
-
-                                ui.label("Label:");
-                                let selected_lbl = if dialog.label.is_empty() {
-                                    "(None)".to_owned()
-                                } else {
-                                    dialog.label.clone()
-                                };
-                                egui::ComboBox::from_id_salt("add_torrent_label")
-                                    .width(180.0)
-                                    .selected_text(selected_lbl)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut dialog.label,
-                                            String::new(),
-                                            "(None)",
-                                        );
-                                        for lbl in &labels_list {
-                                            ui.selectable_value(
-                                                &mut dialog.label,
-                                                lbl.clone(),
-                                                lbl,
+                    egui::ScrollArea::vertical()
+                        .id_salt("add_torrent_body_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Save As card
+                            theme::modal_group_frame(dark).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                theme::modal_section_title(ui, "Save As", dark);
+                                egui::Grid::new("add_torrent_save_grid")
+                                    .num_columns(2)
+                                    .min_col_width((82.0 * scale).round())
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Location:");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut dialog.save_as)
+                                                    .desired_width(
+                                                        (ui.available_width() - 96.0 * scale)
+                                                            .max(140.0),
+                                                    ),
                                             );
-                                        }
-                                    });
-                                ui.end_row();
-                            });
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Torrent Options card
-                    theme::modal_group_frame(dark).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        theme::modal_section_title(ui, "Torrent Options", dark);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-                            ui.checkbox(&mut dialog.start_torrent, "Start torrent");
-                            ui.checkbox(&mut dialog.skip_hash_check, "Skip hash check");
-                            ui.checkbox(&mut dialog.add_to_top, "Add to top of queue");
-                        });
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Torrent Contents card
-                    theme::modal_group_frame(dark).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        theme::modal_section_title(ui, "Torrent Contents", dark);
-                        if let Some(ref err) = dialog.parse_error {
-                            ui.colored_label(theme::STATUS_ERROR_FILL, err);
-                            ui.add_space(4.0);
-                        }
-
-                        egui::Grid::new("add_torrent_meta_grid")
-                            .num_columns(2)
-                            .min_col_width(82.0)
-                            .spacing([10.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label("Name:");
-                                ui.add(
-                                    egui::Label::new(RichText::new(&dialog.name).strong()).wrap(),
-                                );
-                                ui.end_row();
-
-                                ui.label("Comment:");
-                                ui.label(if dialog.comment.is_empty() {
-                                    "-"
-                                } else {
-                                    &dialog.comment
-                                });
-                                ui.end_row();
-
-                                ui.label("Size:");
-                                let size_text = dialog
-                                    .total_size
-                                    .map(format_bytes)
-                                    .unwrap_or_else(|| "Unknown (fetching metadata...)".to_owned());
-                                ui.monospace(size_text);
-                                ui.end_row();
-
-                                ui.label("Date:");
-                                let date_text = dialog
-                                    .creation_date
-                                    .map(|ts| format!("Unix {ts}"))
-                                    .unwrap_or_else(|| "-".to_owned());
-                                ui.monospace(date_text);
-                                ui.end_row();
-                            });
-
-                        ui.add_space(4.0);
-                        if let Some(ref status) = dialog.metadata_status {
-                            ui.colored_label(ui.visuals().weak_text_color(), status);
-                        }
-                        if !dialog.files.is_empty() {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Select All").clicked() {
-                                    for f in &mut dialog.files {
-                                        f.selected = true;
-                                    }
-                                }
-                                if ui.small_button("Select None").clicked() {
-                                    for f in &mut dialog.files {
-                                        f.selected = false;
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("add_torrent_files_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    egui::Grid::new("add_torrent_files_grid")
-                                        .striped(true)
-                                        .num_columns(4)
-                                        .spacing([10.0, 3.0])
-                                        .show(ui, |ui| {
-                                            ui.strong("");
-                                            ui.strong("Name");
-                                            ui.strong("Path");
-                                            ui.strong("Size");
-                                            ui.end_row();
-                                            for f in &mut dialog.files {
-                                                ui.checkbox(&mut f.selected, "");
-                                                ui.add(egui::Label::new(&f.name).selectable(false));
-                                                ui.add(egui::Label::new(&f.path).selectable(false));
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format_bytes(f.size))
-                                                            .monospace()
-                                                            .size(11.5),
-                                                    )
-                                                    .selectable(false),
-                                                );
-                                                ui.end_row();
+                                            if ui.button("Browse...").clicked() {
+                                                if let Some(folder) = rfd::FileDialog::new()
+                                                    .set_title("Choose Download Folder")
+                                                    .pick_folder()
+                                                {
+                                                    dialog.save_as =
+                                                        folder.to_string_lossy().into_owned();
+                                                }
                                             }
                                         });
+                                        ui.end_row();
+
+                                        ui.label("Label:");
+                                        let selected_lbl = if dialog.label.is_empty() {
+                                            "(None)".to_owned()
+                                        } else {
+                                            dialog.label.clone()
+                                        };
+                                        egui::ComboBox::from_id_salt("add_torrent_label")
+                                            .width((180.0 * scale).min(ui.available_width()))
+                                            .selected_text(selected_lbl)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut dialog.label,
+                                                    String::new(),
+                                                    "(None)",
+                                                );
+                                                for lbl in &labels_list {
+                                                    ui.selectable_value(
+                                                        &mut dialog.label,
+                                                        lbl.clone(),
+                                                        lbl,
+                                                    );
+                                                }
+                                            });
+                                        ui.end_row();
+                                    });
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Torrent Options card
+                            theme::modal_group_frame(dark).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                theme::modal_section_title(ui, "Torrent Options", dark);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 14.0;
+                                    ui.checkbox(&mut dialog.start_torrent, "Start torrent");
+                                    ui.checkbox(&mut dialog.skip_hash_check, "Skip hash check");
+                                    ui.checkbox(&mut dialog.add_to_top, "Add to top of queue");
                                 });
-                        }
-                    });
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Torrent Contents card
+                            theme::modal_group_frame(dark).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                theme::modal_section_title(ui, "Torrent Contents", dark);
+                                if let Some(ref err) = dialog.parse_error {
+                                    ui.colored_label(theme::STATUS_ERROR_FILL, err);
+                                    ui.add_space(4.0);
+                                }
+
+                                egui::Grid::new("add_torrent_meta_grid")
+                                    .num_columns(2)
+                                    .min_col_width((82.0 * scale).round())
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Name:");
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&dialog.name).strong())
+                                                .wrap(),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label("Comment:");
+                                        ui.add(
+                                            egui::Label::new(if dialog.comment.is_empty() {
+                                                "-"
+                                            } else {
+                                                &dialog.comment
+                                            })
+                                            .wrap(),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label("Size:");
+                                        let size_text =
+                                            dialog.total_size.map(format_bytes).unwrap_or_else(
+                                                || "Unknown (fetching metadata...)".to_owned(),
+                                            );
+                                        ui.monospace(size_text);
+                                        ui.end_row();
+
+                                        ui.label("Date:");
+                                        let date_text = dialog
+                                            .creation_date
+                                            .map(|ts| format!("Unix {ts}"))
+                                            .unwrap_or_else(|| "-".to_owned());
+                                        ui.monospace(date_text);
+                                        ui.end_row();
+                                    });
+
+                                ui.add_space(4.0);
+                                if let Some(ref status) = dialog.metadata_status {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(status)
+                                                .color(ui.visuals().weak_text_color()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if !dialog.files.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Select All").clicked() {
+                                            for f in &mut dialog.files {
+                                                f.selected = true;
+                                            }
+                                        }
+                                        if ui.small_button("Select None").clicked() {
+                                            for f in &mut dialog.files {
+                                                f.selected = false;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    egui::ScrollArea::both()
+                                        .id_salt("add_torrent_files_scroll")
+                                        .max_height((200.0 * scale).round())
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            egui::Grid::new("add_torrent_files_grid")
+                                                .striped(true)
+                                                .num_columns(4)
+                                                .spacing([10.0, 3.0])
+                                                .show(ui, |ui| {
+                                                    ui.strong("");
+                                                    ui.strong("Name");
+                                                    ui.strong("Path");
+                                                    ui.strong("Size");
+                                                    ui.end_row();
+                                                    for f in &mut dialog.files {
+                                                        ui.checkbox(&mut f.selected, "");
+                                                        ui.add(
+                                                            egui::Label::new(&f.name)
+                                                                .selectable(false),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(&f.path)
+                                                                .selectable(false),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format_bytes(f.size))
+                                                                    .monospace(),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        });
+                                }
+                            });
+                        });
                 });
 
             if let Some(ref existing_paths) = self.existing_files_warning {
@@ -3396,14 +3534,18 @@ impl PeercraftApp {
                 )));
         }
 
+        let modal_scale = theme::font_scale(self.settings.ui_font_size);
+        let max_modal_w = (ctx.screen_rect().width() - 32.0).max(340.0);
+
         if self.show_magnet_prompt {
             let mut open = true;
+            let magnet_w = (480.0 * modal_scale).round().min(680.0).min(max_modal_w);
             egui::Window::new("Add Torrent from URL / Magnet")
                 .title_bar(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size(Vec2::new(480.0, 0.0))
+                .fixed_size(Vec2::new(magnet_w, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
                     theme::modal_header_banner(ui, "Add Torrent from URL / Magnet", None);
@@ -3450,12 +3592,13 @@ impl PeercraftApp {
 
         if self.show_about_modal {
             let mut open = true;
+            let about_w = (420.0 * modal_scale).round().min(600.0).min(max_modal_w);
             egui::Window::new("About PeerCraft")
                 .title_bar(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size(Vec2::new(420.0, 0.0))
+                .fixed_size(Vec2::new(about_w, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
                     theme::modal_header_banner(
@@ -3497,12 +3640,13 @@ impl PeercraftApp {
             let mut close_notice = false;
             let mut open_prefs = false;
             let mut copy_url = false;
+            let notice_w = (480.0 * modal_scale).round().min(680.0).min(max_modal_w);
             egui::Window::new("Media Player Not Available")
                 .title_bar(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size(Vec2::new(480.0, 0.0))
+                .fixed_size(Vec2::new(notice_w, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
                     theme::modal_header_banner(
@@ -3547,7 +3691,7 @@ impl PeercraftApp {
             }
             if open_prefs {
                 self.prefs_tab = PrefsTab::General;
-                self.show_preferences_modal = true;
+                self.open_preferences_modal(ctx);
             }
             if !open || close_notice {
                 self.stream_player_notice = None;
@@ -3680,7 +3824,7 @@ impl PeercraftApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-            self.show_preferences_modal = true;
+            self.open_preferences_modal(ctx);
             return;
         }
 
@@ -3761,12 +3905,19 @@ impl eframe::App for PeercraftApp {
             }
         }
 
+        if self.applied_font_family != self.settings.ui_font_family
+            && theme::try_discovered_system_fonts().is_some()
+        {
+            self.apply_theme(ctx);
+        }
+
         self.sync_engine();
         self.process_pending_magnet_streams(ctx);
         self.drain_launch_inputs(ctx);
         self.drain_tray_commands(ctx);
         self.drain_stream_requests(ctx);
         self.player_state = self.bridge.player_ipc_state();
+        self.sync_mpv_buffering_overlay();
         self.update_tray_tooltip();
 
         let external_quit = self.external_shutdown.load(Ordering::Acquire);
@@ -3804,7 +3955,7 @@ impl eframe::App for PeercraftApp {
         self.flush_commands();
         let repaint_ms = if !self.pending_stream_requests.is_empty() {
             50
-        } else if self.has_checking_torrents() {
+        } else if self.is_active_stream_buffering() || self.has_checking_torrents() {
             100
         } else if self
             .player_state
@@ -4947,12 +5098,16 @@ fn render_pieces_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>) {
     paint_pieces_bar(ui, t, ui.style().visuals.dark_mode);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct FilePieceReadiness {
     verified: usize,
     total: usize,
     head_ready: bool,
     tail_ready: bool,
+    initial_buffer_verified: usize,
+    initial_buffer_total: usize,
+    initial_buffer_ready: bool,
+    buffer_fraction: f32,
 }
 
 fn torrent_file_display_name(t: &TorrentSnapshot, file_index: usize) -> String {
@@ -4964,13 +5119,21 @@ fn torrent_file_display_name(t: &TorrentSnapshot, file_index: usize) -> String {
         .unwrap_or_else(|| t.name.clone())
 }
 
-fn file_piece_readiness(t: &TorrentSnapshot, file_index: usize) -> FilePieceReadiness {
+fn file_piece_readiness_at(
+    t: &TorrentSnapshot,
+    file_index: usize,
+    cursor_fraction: Option<f64>,
+) -> FilePieceReadiness {
     let Some(file) = t.files.get(file_index) else {
         return FilePieceReadiness {
             verified: 0,
             total: 0,
             head_ready: false,
             tail_ready: false,
+            initial_buffer_verified: 0,
+            initial_buffer_total: 0,
+            initial_buffer_ready: false,
+            buffer_fraction: 0.0,
         };
     };
     if file.size == 0 {
@@ -4979,6 +5142,10 @@ fn file_piece_readiness(t: &TorrentSnapshot, file_index: usize) -> FilePieceRead
             total: 0,
             head_ready: true,
             tail_ready: true,
+            initial_buffer_verified: 0,
+            initial_buffer_total: 0,
+            initial_buffer_ready: true,
+            buffer_fraction: 1.0,
         };
     }
     if t.piece_length == 0 || t.num_pieces == 0 {
@@ -4987,6 +5154,10 @@ fn file_piece_readiness(t: &TorrentSnapshot, file_index: usize) -> FilePieceRead
             total: 0,
             head_ready: false,
             tail_ready: false,
+            initial_buffer_verified: 0,
+            initial_buffer_total: 0,
+            initial_buffer_ready: false,
+            buffer_fraction: 0.0,
         };
     }
     let offset: u64 = t
@@ -5004,17 +5175,73 @@ fn file_piece_readiness(t: &TorrentSnapshot, file_index: usize) -> FilePieceRead
             total: 0,
             head_ready: false,
             tail_ready: false,
+            initial_buffer_verified: 0,
+            initial_buffer_total: 0,
+            initial_buffer_ready: false,
+            buffer_fraction: 0.0,
         };
     }
     let total = last_piece - first_piece + 1;
     let verified = (first_piece..=last_piece)
         .filter(|&p| t.pieces.has_piece(p))
         .count();
+    let head_ready = t.pieces.has_piece(first_piece);
+    let tail_ready = t.pieces.has_piece(last_piece);
+
+    // Initial playback buffer covers head + leading cursor pieces (~4 MiB, 2..=4 pieces)
+    // plus the trailing boundary piece(s) so progress reaches 100% smoothly before playback.
+    let piece_len = t.piece_length.max(1);
+    let cursor_win_len = (((4 * 1024 * 1024) / piece_len).clamp(2, 4) as usize).min(total);
+    let tail_count = (((2 * 1024 * 1024) / piece_len).clamp(1, 2) as usize).min(total);
+    let head_win_end = first_piece + cursor_win_len - 1;
+    let tail_win_start = last_piece.saturating_sub(tail_count - 1).max(first_piece);
+
+    let mut initial_pieces = Vec::with_capacity(cursor_win_len + tail_count);
+    for p in first_piece..=head_win_end {
+        initial_pieces.push(p);
+    }
+    for p in tail_win_start..=last_piece {
+        if !initial_pieces.contains(&p) {
+            initial_pieces.push(p);
+        }
+    }
+    let initial_buffer_total = initial_pieces.len();
+    let initial_buffer_verified = initial_pieces
+        .iter()
+        .filter(|&&p| t.pieces.has_piece(p))
+        .count();
+    let initial_buffer_ready =
+        initial_buffer_total > 0 && initial_buffer_verified == initial_buffer_total;
+
+    let buffer_fraction = if !initial_buffer_ready {
+        if initial_buffer_total == 0 {
+            0.0
+        } else {
+            (initial_buffer_verified as f32 / initial_buffer_total as f32).clamp(0.0, 1.0)
+        }
+    } else if let Some(frac) = cursor_fraction {
+        let clamped = frac.clamp(0.0, 1.0);
+        let rel = (clamped * (total.saturating_sub(1)) as f64).round() as usize;
+        let cursor_piece = (first_piece + rel).min(last_piece);
+        let win_end = (cursor_piece + cursor_win_len - 1).min(last_piece);
+        let win_total = win_end - cursor_piece + 1;
+        let win_verified = (cursor_piece..=win_end)
+            .filter(|&p| t.pieces.has_piece(p))
+            .count();
+        (win_verified as f32 / win_total.max(1) as f32).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
     FilePieceReadiness {
         verified,
         total,
-        head_ready: t.pieces.has_piece(first_piece),
-        tail_ready: t.pieces.has_piece(last_piece),
+        head_ready,
+        tail_ready,
+        initial_buffer_verified,
+        initial_buffer_total,
+        initial_buffer_ready,
+        buffer_fraction,
     }
 }
 
@@ -5132,14 +5359,28 @@ fn render_player_tab(
 
     // Pending magnet auto-stream waiting for BEP 9/10 metadata.
     let Some(file_index) = t.streaming_file_index else {
-        ui.horizontal(|ui| {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&t.name).strong());
             ui.add_space(8.0);
-            ui.label(
-                RichText::new("Waiting for magnet metadata (BEP 9/10)...")
+            ui.add(
+                egui::Spinner::new()
+                    .size(14.0)
                     .color(theme::STATUS_CHECKING_FILL),
             );
+            ui.label(RichText::new("Waiting for metadata...").color(theme::STATUS_CHECKING_FILL));
         });
+        ui.add_space(6.0);
+        ui.add(
+            egui::ProgressBar::new(0.0)
+                .desired_height(15.0)
+                .fill(theme::STATUS_CHECKING_FILL)
+                .animate(true)
+                .text(format!(
+                    "Fetching magnet metadata (BEP 9/10) • Down: {}",
+                    format_speed(t.download_rate_bps)
+                )),
+        );
         ui.add_space(8.0);
         if ui
             .add(theme::secondary_button("Cancel Queued Stream"))
@@ -5152,43 +5393,81 @@ fn render_player_tab(
 
     let filename = torrent_file_display_name(t, file_index);
     let stream_url = t.stream_url.clone().unwrap_or_default();
-    let readiness = file_piece_readiness(t, file_index);
     let mpv = player_state.filter(|p| p.info_hash == t.info_hash);
     let mpv_connected = mpv.is_some_and(|p| p.is_mpv && p.connected && !p.exited);
+    let cursor_frac = mpv.and_then(|p| {
+        (p.duration.is_finite() && p.duration > 0.0)
+            .then(|| (p.time_pos / p.duration).clamp(0.0, 1.0))
+    });
+    let readiness = file_piece_readiness_at(t, file_index, cursor_frac);
+    let playback_state = detect_stream_playback_state(StreamPlaybackInputs {
+        metadata_pending: false,
+        initial_buffer_ready: readiness.initial_buffer_ready,
+        mpv,
+    });
+    let is_buffering = playback_state.is_buffering();
+    if is_buffering {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
 
-    // Header row: filename + live status + action buttons.
+    // Header row: filename + live status (+ buffering spinner) + action buttons.
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(&filename).strong());
         ui.add_space(8.0);
-        let (status_label, status_color) = match mpv {
-            Some(p) if p.is_mpv && p.connected && !p.exited && p.paused_for_cache => (
-                "Buffering in mpv...".to_owned(),
+        let (status_label, status_color) = match playback_state {
+            StreamPlaybackState::WaitingForMetadata => (
+                "Waiting for metadata...".to_owned(),
                 theme::STATUS_CHECKING_FILL,
             ),
-            Some(p) if p.is_mpv && p.connected && !p.exited => {
-                let state = if p.paused { "Paused" } else { "Playing" };
+            StreamPlaybackState::Buffering(StreamBufferingReason::PausedForCache) => (
+                "Buffering stream...".to_owned(),
+                theme::STATUS_CHECKING_FILL,
+            ),
+            StreamPlaybackState::Buffering(StreamBufferingReason::ConnectingPlayer) => {
+                let name = mpv.map_or("mpv", |p| p.player_name.as_str());
                 (
-                    format!("Connected to {} ({state})", p.player_name),
+                    format!("Connecting to {name} IPC..."),
+                    theme::STATUS_DOWNLOAD_FILL,
+                )
+            }
+            StreamPlaybackState::Buffering(
+                StreamBufferingReason::InitialBuffer | StreamBufferingReason::LoadingPlayer,
+            ) => (
+                "Buffering stream...".to_owned(),
+                theme::STATUS_CHECKING_FILL,
+            ),
+            StreamPlaybackState::Playing => {
+                let name = mpv.map_or("mpv", |p| p.player_name.as_str());
+                (
+                    format!("Connected to {name} (Playing)"),
                     theme::STATUS_SEEDING_FILL,
                 )
             }
-            Some(p) if p.is_mpv && p.connecting && !p.exited => (
-                format!("Connecting to {} IPC...", p.player_name),
-                theme::STATUS_DOWNLOAD_FILL,
-            ),
-            Some(p) if !p.is_mpv && !p.exited => (
-                format!("Playing in {}", p.player_name),
-                theme::STATUS_SEEDING_FILL,
-            ),
-            Some(p) if p.exited => (
-                format!("{} closed", p.player_name),
-                theme::STATUS_INACTIVE_FILL,
-            ),
-            _ => (
-                "Local stream server ready".to_owned(),
-                theme::STATUS_DOWNLOAD_FILL,
-            ),
+            StreamPlaybackState::Paused => {
+                let name = mpv.map_or("mpv", |p| p.player_name.as_str());
+                (
+                    format!("Connected to {name} (Paused)"),
+                    theme::STATUS_SEEDING_FILL,
+                )
+            }
+            StreamPlaybackState::ReadyExternal => match mpv {
+                Some(p) if !p.is_mpv && !p.exited => (
+                    format!("Playing in {}", p.player_name),
+                    theme::STATUS_SEEDING_FILL,
+                ),
+                Some(p) if p.exited => (
+                    format!("{} closed", p.player_name),
+                    theme::STATUS_INACTIVE_FILL,
+                ),
+                _ => (
+                    "Local stream server ready".to_owned(),
+                    theme::STATUS_DOWNLOAD_FILL,
+                ),
+            },
         };
+        if is_buffering {
+            ui.add(egui::Spinner::new().size(14.0).color(status_color));
+        }
         ui.label(RichText::new(status_label).color(status_color));
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5229,27 +5508,55 @@ fn render_player_tab(
     ui.add_space(6.0);
 
     // Buffering / piece readiness bar for the streamed file.
-    let fraction = if readiness.total == 0 {
-        0.0
-    } else {
-        (readiness.verified as f32 / readiness.total as f32).clamp(0.0, 1.0)
-    };
-    let bar_fill = if readiness.head_ready && readiness.tail_ready {
-        theme::STATUS_SEEDING_FILL
-    } else {
-        theme::STATUS_DOWNLOAD_FILL
-    };
-    ui.add(
-        egui::ProgressBar::new(fraction)
-            .desired_height(15.0)
-            .fill(bar_fill)
-            .text(format!(
-                "{:.1}% ready ({} / {} file pieces)",
-                fraction * 100.0,
+    if is_buffering {
+        let buf_pct = (readiness.buffer_fraction * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        let bar_text = if !readiness.initial_buffer_ready && readiness.initial_buffer_total > 0 {
+            format!(
+                "{buf_pct}% initial buffer ready ({} / {} pieces) • {}",
+                readiness.initial_buffer_verified,
+                readiness.initial_buffer_total,
+                format_speed(t.download_rate_bps)
+            )
+        } else {
+            format!(
+                "{buf_pct}% buffered • {} ({} / {} file pieces)",
+                format_speed(t.download_rate_bps),
                 readiness.verified,
                 readiness.total
-            )),
-    );
+            )
+        };
+        ui.add(
+            egui::ProgressBar::new(readiness.buffer_fraction)
+                .desired_height(15.0)
+                .fill(theme::STATUS_CHECKING_FILL)
+                .animate(true)
+                .text(bar_text),
+        );
+    } else {
+        let fraction = if readiness.total == 0 {
+            0.0
+        } else {
+            (readiness.verified as f32 / readiness.total as f32).clamp(0.0, 1.0)
+        };
+        let bar_fill = if readiness.head_ready && readiness.tail_ready {
+            theme::STATUS_SEEDING_FILL
+        } else {
+            theme::STATUS_DOWNLOAD_FILL
+        };
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_height(15.0)
+                .fill(bar_fill)
+                .text(format!(
+                    "{:.1}% ready ({} / {} file pieces)",
+                    fraction * 100.0,
+                    readiness.verified,
+                    readiness.total
+                )),
+        );
+    }
     ui.add_space(3.0);
     ui.horizontal_wrapped(|ui| {
         let head_txt = if readiness.head_ready {
@@ -5352,8 +5659,13 @@ fn render_player_tab(
             if vol_resp.changed() {
                 action = Some(PlayerTabAction::Mpv(MpvCommand::SetVolume(vol)));
             }
-            if p.paused_for_cache {
+            if is_buffering {
                 ui.add_space(8.0);
+                ui.add(
+                    egui::Spinner::new()
+                        .size(13.0)
+                        .color(theme::STATUS_CHECKING_FILL),
+                );
                 ui.label(
                     RichText::new("Buffering stream data from peers...")
                         .color(theme::STATUS_CHECKING_FILL),
@@ -6325,8 +6637,8 @@ mod tests {
     #[test]
     fn pending_magnet_auto_stream_waits_for_metadata_then_selects_primary_media_file() {
         use super::{
-            file_piece_readiness, format_playback_time, resolve_pending_magnet_streams,
-            FilePieceReadiness, PendingStreamResolution, StreamLaunchMode,
+            file_piece_readiness_at, format_playback_time, resolve_pending_magnet_streams,
+            PendingStreamResolution, StreamLaunchMode,
         };
         use bt_core::{FilePriority, FileSnapshot};
         use std::collections::HashMap;
@@ -6453,15 +6765,23 @@ mod tests {
         // Verify piece readiness calculation for file_index 2 (bytes 1536..5632 -> pieces 1..=5).
         torrents[0].pieces.set_piece(1);
         torrents[0].pieces.set_piece(5);
-        assert_eq!(
-            file_piece_readiness(&torrents[0], 2),
-            FilePieceReadiness {
-                verified: 2,
-                total: 5,
-                head_ready: true,
-                tail_ready: true,
-            }
-        );
+        let r_partial = file_piece_readiness_at(&torrents[0], 2, None);
+        assert_eq!(r_partial.verified, 2);
+        assert_eq!(r_partial.total, 5);
+        assert!(r_partial.head_ready);
+        assert!(r_partial.tail_ready);
+        assert!(!r_partial.initial_buffer_ready);
+        assert_eq!(r_partial.initial_buffer_verified, 2);
+        assert_eq!(r_partial.initial_buffer_total, 5);
+        assert!((r_partial.buffer_fraction - 0.4).abs() < 1e-5);
+
+        // Once all initial buffer pieces (1..=5) verify, initial_buffer_ready becomes true.
+        for p in 2..=4 {
+            torrents[0].pieces.set_piece(p);
+        }
+        let r_ready = file_piece_readiness_at(&torrents[0], 2, None);
+        assert!(r_ready.initial_buffer_ready);
+        assert!((r_ready.buffer_fraction - 1.0).abs() < 1e-5);
 
         assert_eq!(format_playback_time(0.0), "00:00");
         assert_eq!(format_playback_time(75.4), "01:15");

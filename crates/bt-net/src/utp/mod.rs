@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +54,7 @@ struct UtpMuxInner {
     routes: RouteMap,
     wire: Option<Arc<WireCounters>>,
     epoch: Instant,
+    accept_inbound: Arc<AtomicBool>,
     demux_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -140,6 +141,7 @@ impl UtpMux {
 
         let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
         let epoch = Instant::now();
+        let accept_inbound = Arc::new(AtomicBool::new(true));
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
 
         let mut tasks = Vec::with_capacity(2);
@@ -150,6 +152,7 @@ impl UtpMux {
                 wire.clone(),
                 dht_forward_tx.clone(),
                 accept_tx.clone(),
+                Arc::clone(&accept_inbound),
                 epoch,
             )));
         }
@@ -160,6 +163,7 @@ impl UtpMux {
                 wire.clone(),
                 dht_forward_tx,
                 accept_tx,
+                Arc::clone(&accept_inbound),
                 epoch,
             )));
         }
@@ -171,6 +175,7 @@ impl UtpMux {
             routes,
             wire,
             epoch,
+            accept_inbound,
             demux_tasks: Mutex::new(tasks),
         });
         Ok((Self { inner }, accept_rx))
@@ -227,6 +232,20 @@ impl UtpMux {
                     )
                 })
         }
+    }
+
+    /// Controls whether this multiplexer accepts new inbound BEP 29 `ST_SYN` connections.
+    ///
+    /// When disabled, incoming `ST_SYN` datagrams are immediately rejected with `ST_RESET`
+    /// without allocating a uTP session or queuing a stream, while non-uTP datagrams (such as
+    /// KRPC DHT packets) continue to be forwarded unaffected.
+    pub fn set_accept_inbound(&self, accept: bool) {
+        self.inner.accept_inbound.store(accept, Ordering::Release);
+    }
+
+    /// Returns whether new inbound BEP 29 `ST_SYN` connections are currently accepted.
+    pub fn accepts_inbound(&self) -> bool {
+        self.inner.accept_inbound.load(Ordering::Acquire)
     }
 
     /// Aborts all background demultiplexer tasks and clears active routes.
@@ -325,6 +344,7 @@ async fn run_demux_loop(
     wire: Option<Arc<WireCounters>>,
     dht_forward_tx: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
     accept_tx: mpsc::Sender<UtpStream>,
+    accept_inbound: Arc<AtomicBool>,
     epoch: Instant,
 ) {
     let mut buf = [0u8; 4096];
@@ -359,6 +379,28 @@ async fn run_demux_loop(
         let conn_id = pkt.header.connection_id;
 
         if pkt.header.packet_type == PacketType::Syn {
+            if !accept_inbound.load(Ordering::Acquire) {
+                let rst = UtpPacket::new(
+                    UtpHeader {
+                        packet_type: PacketType::Reset,
+                        extension: EXT_NONE,
+                        connection_id: conn_id,
+                        timestamp_us: (epoch.elapsed().as_micros() & 0xFFFF_FFFF) as u32,
+                        timestamp_diff_us: 0,
+                        wnd_size: 0,
+                        seq_nr: 0,
+                        ack_nr: pkt.header.seq_nr,
+                    },
+                    Vec::new(),
+                );
+                let encoded = rst.encode();
+                if socket.send_to(&encoded, raw_src).await.is_ok() {
+                    if let Some(ref counters) = wire {
+                        counters.record_tx(encoded.len() as u64);
+                    }
+                }
+                continue;
+            }
             let send_id = conn_id;
             let recv_id = conn_id.wrapping_add(1);
 
@@ -719,6 +761,64 @@ mod tests {
         }
 
         server_task.await.expect("server task ok");
+        client_mux.shutdown();
+        server_mux.shutdown();
+    }
+
+    #[tokio::test]
+    async fn disabling_inbound_accept_rejects_utp_syn_while_preserving_dht_forwarding() {
+        let (dht_tx, mut dht_rx) = mpsc::channel(8);
+        let (server_mux, mut accept_rx) =
+            UtpMux::bind_with_options("127.0.0.1:0", None, Some(dht_tx))
+                .await
+                .expect("bind server mux");
+        let server_addr = server_mux.local_addr();
+        assert!(server_mux.accepts_inbound());
+
+        server_mux.set_accept_inbound(false);
+        assert!(!server_mux.accepts_inbound());
+
+        let (client_mux, _client_accept) =
+            UtpMux::bind("127.0.0.1:0").await.expect("bind client mux");
+        let err = match client_mux
+            .connect(server_addr, Duration::from_secs(2))
+            .await
+        {
+            Ok(_) => panic!("inbound uTP SYN must be rejected when accept_inbound is false"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+        assert!(accept_rx.try_recv().is_err());
+
+        // Non-uTP KRPC DHT datagrams on the same socket must still be forwarded.
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("bind sender");
+        let krpc_ping = b"d1:ad2:id20:01234567890123456789e1:q4:ping1:t2:bb1:y1:qe";
+        sender
+            .send_to(krpc_ping, server_addr)
+            .await
+            .expect("send krpc");
+        let (forwarded, _) = timeout(Duration::from_secs(2), dht_rx.recv())
+            .await
+            .expect("dht forward timeout")
+            .expect("dht packet");
+        assert_eq!(forwarded, krpc_ping);
+
+        // Re-enabling inbound accepts restores uTP connections immediately.
+        server_mux.set_accept_inbound(true);
+        let accept_task = tokio::spawn(async move {
+            timeout(Duration::from_secs(2), accept_rx.recv())
+                .await
+                .expect("accept timeout")
+                .expect("accepted stream")
+        });
+        let client_stream = client_mux
+            .connect(server_addr, Duration::from_secs(2))
+            .await
+            .expect("inbound uTP should succeed after re-enabling");
+        let server_stream = accept_task.await.expect("accept task ok");
+        drop(client_stream);
+        drop(server_stream);
+
         client_mux.shutdown();
         server_mux.shutdown();
     }

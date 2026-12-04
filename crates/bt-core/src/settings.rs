@@ -314,8 +314,8 @@ impl EncryptionMode {
 /// Peer transport protocol preference (BEP 29 uTP vs. TCP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransportMode {
-    #[default]
     PreferUtp,
+    #[default]
     PreferTcp,
     TcpOnly,
     UtpOnly,
@@ -342,10 +342,11 @@ impl TransportMode {
 
     pub fn from_str_lossy(s: &str) -> Self {
         match s {
+            "PreferUtp" => Self::PreferUtp,
             "PreferTcp" => Self::PreferTcp,
             "TcpOnly" => Self::TcpOnly,
             "UtpOnly" => Self::UtpOnly,
-            _ => Self::PreferUtp,
+            _ => Self::PreferTcp,
         }
     }
 }
@@ -442,7 +443,7 @@ impl Default for EngineSettings {
             enable_dht_new_torrents: true,
             enable_lpd: true,
             enable_utp: true,
-            transport_mode: TransportMode::PreferUtp,
+            transport_mode: TransportMode::PreferTcp,
             enable_udp_trackers: true,
             enable_scrape: true,
             enable_pex: true,
@@ -1103,5 +1104,49 @@ mod tests {
         s.alt_upload_kbps = 0;
         assert_eq!(s.effective_upload_kbps(true), 150);
         assert_eq!(s.effective_upload_kbps(false), 0);
+    }
+
+    #[test]
+    fn transport_mode_defaults_to_prefer_tcp_and_preserves_saved_modes() {
+        assert_eq!(TransportMode::default(), TransportMode::PreferTcp);
+        assert_eq!(
+            TransportMode::default().display_label(),
+            "Prefer TCP (TCP > uTP)"
+        );
+        assert_eq!(
+            EngineSettings::default().transport_mode,
+            TransportMode::PreferTcp
+        );
+        assert_eq!(
+            TransportMode::from_str_lossy("unknown"),
+            TransportMode::PreferTcp
+        );
+
+        // Fresh/legacy settings without `transport_mode` default to PreferTcp (unless enable_utp=false).
+        let mut legacy = BTreeMap::new();
+        insert_i64(&mut legacy, "listen_port", 6881);
+        let decoded = EngineSettings::decode(&BencodeValue::Dict(legacy).encode());
+        assert_eq!(decoded.transport_mode, TransportMode::PreferTcp);
+
+        let mut legacy_no_utp = BTreeMap::new();
+        insert_bool(&mut legacy_no_utp, "enable_utp", false);
+        let decoded_no_utp = EngineSettings::decode(&BencodeValue::Dict(legacy_no_utp).encode());
+        assert_eq!(decoded_no_utp.transport_mode, TransportMode::TcpOnly);
+
+        // Explicit saved transport modes must round-trip unchanged.
+        for mode in [
+            TransportMode::PreferUtp,
+            TransportMode::PreferTcp,
+            TransportMode::TcpOnly,
+            TransportMode::UtpOnly,
+        ] {
+            let s = EngineSettings {
+                transport_mode: mode,
+                enable_utp: mode != TransportMode::TcpOnly,
+                ..EngineSettings::default()
+            };
+            let rt = EngineSettings::decode(&s.encode());
+            assert_eq!(rt.transport_mode, mode);
+        }
     }
 }

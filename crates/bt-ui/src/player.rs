@@ -77,8 +77,17 @@ impl fmt::Display for PlayerLaunchError {
     }
 }
 
+/// Overlay slot ID used for PeerCraft's centered `mpv` loading/buffering OSD overlay.
+pub const MPV_BUFFERING_OVERLAY_ID: u32 = 1;
+
+/// Rotating braille spinner frames displayed in the `mpv` buffering OSD overlay.
+pub const MPV_SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Minimum interval between `osd-overlay` updates sent over `mpv` JSON IPC.
+pub const MPV_OVERLAY_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Commands dispatched from the in-app **Player** tab to a connected `mpv` JSON IPC session.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MpvCommand {
     TogglePause,
     SetPause(bool),
@@ -87,6 +96,8 @@ pub enum MpvCommand {
     SetVolume(f64),
     SetMute(bool),
     FocusWindow,
+    SetOsdOverlay { id: u32, data: String },
+    ClearOsdOverlay { id: u32 },
     Quit,
 }
 
@@ -101,6 +112,8 @@ pub struct MpvPlayerState {
     pub exited: bool,
     pub paused: bool,
     pub paused_for_cache: bool,
+    pub core_idle: bool,
+    pub playback_time: Option<f64>,
     pub time_pos: f64,
     pub duration: f64,
     pub volume: f64,
@@ -120,6 +133,8 @@ impl MpvPlayerState {
             exited: false,
             paused: false,
             paused_for_cache: false,
+            core_idle: is_mpv,
+            playback_time: None,
             time_pos: 0.0,
             duration: 0.0,
             volume: 100.0,
@@ -127,6 +142,243 @@ impl MpvPlayerState {
             media_title: None,
             last_error: None,
         }
+    }
+}
+
+/// Specific reason an active stream is currently in a loading/buffering state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamBufferingReason {
+    /// Head/tail/initial cursor pieces are not yet verified.
+    InitialBuffer,
+    /// Waiting for `mpv` JSON IPC connection handshake.
+    ConnectingPlayer,
+    /// `mpv` is connected and waiting for first frame (`core-idle == true` or `playback-time == None`).
+    LoadingPlayer,
+    /// `mpv` stalled mid-stream waiting for cache (`paused-for-cache == true`).
+    PausedForCache,
+}
+
+/// High-level playback vs. buffering status for the in-app **Player** tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPlaybackState {
+    /// Queued on a magnet link waiting for BEP 9/10 metadata.
+    WaitingForMetadata,
+    /// Actively buffering or loading playback data.
+    Buffering(StreamBufferingReason),
+    /// Media is actively playing.
+    Playing,
+    /// User explicitly paused playback.
+    Paused,
+    /// Stream server is ready without an active `mpv` IPC playback session.
+    ReadyExternal,
+}
+
+impl StreamPlaybackState {
+    /// Returns `true` when the UI should display a buffering/loading spinner and fast repaints.
+    pub const fn is_buffering(self) -> bool {
+        matches!(self, Self::WaitingForMetadata | Self::Buffering(_))
+    }
+}
+
+/// Inputs used to evaluate [`StreamPlaybackState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamPlaybackInputs<'a> {
+    pub metadata_pending: bool,
+    pub initial_buffer_ready: bool,
+    pub mpv: Option<&'a MpvPlayerState>,
+}
+
+/// Determines whether the active stream is waiting for metadata, buffering, playing, or paused.
+pub fn detect_stream_playback_state(inputs: StreamPlaybackInputs<'_>) -> StreamPlaybackState {
+    if inputs.metadata_pending {
+        return StreamPlaybackState::WaitingForMetadata;
+    }
+
+    if let Some(p) = inputs.mpv.filter(|p| p.is_mpv && !p.exited) {
+        if p.connecting && !p.connected {
+            return StreamPlaybackState::Buffering(StreamBufferingReason::ConnectingPlayer);
+        }
+        if p.connected {
+            if p.paused_for_cache {
+                return StreamPlaybackState::Buffering(StreamBufferingReason::PausedForCache);
+            }
+            let has_started_playback = p.playback_time.is_some_and(|t| t > 0.0);
+            if p.paused {
+                if has_started_playback || p.playback_time.is_some() {
+                    return StreamPlaybackState::Paused;
+                }
+                return StreamPlaybackState::Buffering(StreamBufferingReason::LoadingPlayer);
+            }
+            if p.core_idle || p.playback_time.is_none() {
+                return StreamPlaybackState::Buffering(if !inputs.initial_buffer_ready {
+                    StreamBufferingReason::InitialBuffer
+                } else {
+                    StreamBufferingReason::LoadingPlayer
+                });
+            }
+            if !inputs.initial_buffer_ready && !has_started_playback {
+                return StreamPlaybackState::Buffering(StreamBufferingReason::InitialBuffer);
+            }
+            return StreamPlaybackState::Playing;
+        }
+    }
+
+    if !inputs.initial_buffer_ready {
+        return StreamPlaybackState::Buffering(StreamBufferingReason::InitialBuffer);
+    }
+
+    StreamPlaybackState::ReadyExternal
+}
+
+/// Returns `true` when `mpv` should display the centered loading/buffering OSD overlay:
+/// active during initial startup before `playback-time > 0.0`, mid-stream `paused-for-cache`,
+/// or `core-idle` while not user-paused.
+pub fn should_show_mpv_buffering_overlay(p: &MpvPlayerState) -> bool {
+    if !p.is_mpv || !p.connected || p.exited {
+        return false;
+    }
+    if p.paused_for_cache {
+        return true;
+    }
+    let playback_started = p.playback_time.is_some_and(|t| t > 0.0);
+    if !playback_started {
+        return true;
+    }
+    p.core_idle && !p.paused
+}
+
+/// Escapes arbitrary text so it can be embedded inside an ASS (`ass-events`) dialogue string
+/// without injecting ASS override tags (`{...}`) or control line breaks.
+pub fn escape_ass_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats a centered (`\an5`) ASS `osd-overlay` payload with rotating spinner, status text,
+/// optional escaped stream title, buffer percentage, and download speed.
+pub fn format_mpv_buffering_overlay_ass(
+    status: &str,
+    spinner: &str,
+    title: &str,
+    buffer_pct: u8,
+    speed_label: &str,
+) -> String {
+    let clamped_pct = buffer_pct.min(100);
+    let safe_status = escape_ass_text(status);
+    let safe_speed = escape_ass_text(speed_label);
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        format!(
+            "{{\\an5\\fs26\\bord2\\c&HFFFFFF&\\3c&H000000&}}{safe_status} {spinner}\\N{{\\fs16\\c&HB0B8C4&}}{clamped_pct}% buffered • {safe_speed}"
+        )
+    } else {
+        let truncated: String = if trimmed_title.chars().count() > 64 {
+            let mut s: String = trimmed_title.chars().take(61).collect();
+            s.push_str("...");
+            s
+        } else {
+            trimmed_title.to_owned()
+        };
+        let safe_title = escape_ass_text(&truncated);
+        format!(
+            "{{\\an5\\fs26\\bord2\\c&HFFFFFF&\\3c&H000000&}}{safe_status} {spinner}\\N{{\\fs18\\c&HE2E8F0&}}{safe_title}\\N{{\\fs16\\c&HB0B8C4&}}{clamped_pct}% buffered • {safe_speed}"
+        )
+    }
+}
+
+/// Tracks throttled `mpv` buffering `osd-overlay` refreshes and immediate clear transitions.
+#[derive(Debug, Default)]
+pub struct MpvOverlayTracker {
+    visible: bool,
+    active_info_hash: Option<InfoHash>,
+    spinner_index: usize,
+    last_sent_at: Option<Instant>,
+}
+
+impl MpvOverlayTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Evaluates current `mpv` state at `now` and returns an [`MpvCommand`] when an overlay
+    /// update is due (~250ms throttle while buffering) or should be cleared immediately.
+    pub fn update(
+        &mut self,
+        mpv: Option<&MpvPlayerState>,
+        stream_title: &str,
+        buffer_pct: u8,
+        speed_label: &str,
+        now: Instant,
+    ) -> Option<MpvCommand> {
+        let Some(p) = mpv else {
+            self.reset();
+            return None;
+        };
+        if !p.is_mpv || !p.connected || p.exited {
+            self.reset();
+            return None;
+        }
+        if self.active_info_hash != Some(p.info_hash) {
+            self.active_info_hash = Some(p.info_hash);
+            self.visible = false;
+            self.spinner_index = 0;
+            self.last_sent_at = None;
+        }
+
+        if should_show_mpv_buffering_overlay(p) {
+            let due = !self.visible
+                || self.last_sent_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= MPV_OVERLAY_UPDATE_INTERVAL
+                });
+            if !due {
+                return None;
+            }
+            let spinner = MPV_SPINNER_FRAMES[self.spinner_index % MPV_SPINNER_FRAMES.len()];
+            self.spinner_index = self.spinner_index.wrapping_add(1);
+            self.last_sent_at = Some(now);
+            self.visible = true;
+
+            let data = format_mpv_buffering_overlay_ass(
+                "Buffering stream...",
+                spinner,
+                stream_title,
+                buffer_pct,
+                speed_label,
+            );
+            Some(MpvCommand::SetOsdOverlay {
+                id: MPV_BUFFERING_OVERLAY_ID,
+                data,
+            })
+        } else if self.visible {
+            self.visible = false;
+            self.last_sent_at = None;
+            Some(MpvCommand::ClearOsdOverlay {
+                id: MPV_BUFFERING_OVERLAY_ID,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.visible = false;
+        self.active_info_hash = None;
+        self.spinner_index = 0;
+        self.last_sent_at = None;
     }
 }
 
@@ -447,6 +699,28 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn json_escape_string(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Formats an [`MpvCommand`] into a newline-terminated `mpv` JSON IPC request.
 pub fn encode_mpv_command(cmd: MpvCommand) -> String {
     match cmd {
@@ -475,6 +749,13 @@ pub fn encode_mpv_command(cmd: MpvCommand) -> String {
         }
         MpvCommand::FocusWindow => {
             "{\"command\":[\"set_property\",\"window-minimized\",false]}\n".to_owned()
+        }
+        MpvCommand::SetOsdOverlay { id, data } => {
+            let escaped = json_escape_string(&data);
+            format!("{{\"command\":[\"osd-overlay\",{id},\"ass-events\",{escaped}]}}\n")
+        }
+        MpvCommand::ClearOsdOverlay { id } => {
+            format!("{{\"command\":[\"osd-overlay\",{id},\"none\",\"\"]}}\n")
         }
         MpvCommand::Quit => "{\"command\":[\"quit\"]}\n".to_owned(),
     }
@@ -506,6 +787,23 @@ pub fn apply_mpv_ipc_line(state: &mut MpvPlayerState, line: &str) -> bool {
         "paused-for-cache" => {
             if let Some(b) = parse_json_bool(raw_data) {
                 state.paused_for_cache = b;
+                return true;
+            }
+        }
+        "core-idle" => {
+            if let Some(b) = parse_json_bool(raw_data) {
+                state.core_idle = b;
+                return true;
+            }
+        }
+        "playback-time" => {
+            if raw_data.trim() == "null" {
+                if state.playback_time.is_some() {
+                    state.playback_time = None;
+                    return true;
+                }
+            } else if let Some(v) = parse_json_f64(raw_data) {
+                state.playback_time = Some(v.max(0.0));
                 return true;
             }
         }
@@ -809,9 +1107,12 @@ impl ActivePlayerSession {
         }
     }
 
-    /// Gracefully stops the IPC loop and asks `mpv` to quit (if connected).
+    /// Gracefully stops the IPC loop, clears any buffering overlay, and asks `mpv` to quit.
     pub fn stop_and_quit(&mut self) {
         if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(MpvCommand::ClearOsdOverlay {
+                id: MPV_BUFFERING_OVERLAY_ID,
+            });
             let _ = tx.send(MpvCommand::Quit);
         }
         self.stop_flag.store(true, Ordering::Release);
@@ -863,6 +1164,8 @@ const MPV_OBSERVE_INIT: &str = concat!(
     "{\"command\":[\"observe_property\",5,\"mute\"]}\n",
     "{\"command\":[\"observe_property\",6,\"paused-for-cache\"]}\n",
     "{\"command\":[\"observe_property\",7,\"media-title\"]}\n",
+    "{\"command\":[\"observe_property\",8,\"core-idle\"]}\n",
+    "{\"command\":[\"observe_property\",9,\"playback-time\"]}\n",
 );
 
 #[cfg(unix)]
@@ -927,17 +1230,19 @@ fn run_mpv_ipc_worker(
         // Drain any queued UI commands first (including Quit before honoring stop_flag).
         let mut should_quit = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
+            let is_focus = matches!(cmd, MpvCommand::FocusWindow);
+            let is_quit = matches!(cmd, MpvCommand::Quit);
             let payload = encode_mpv_command(cmd);
             if stream.write_all(payload.as_bytes()).is_err() {
                 should_quit = true;
                 break;
             }
-            if matches!(cmd, MpvCommand::FocusWindow) {
+            if is_focus {
                 let _ = stream.write_all(
                     b"{\"command\":[\"set_property\",\"ontop\",true]}\n{\"command\":[\"set_property\",\"ontop\",false]}\n",
                 );
             }
-            if matches!(cmd, MpvCommand::Quit) {
+            if is_quit {
                 should_quit = true;
                 break;
             }
@@ -1066,16 +1371,23 @@ fn run_mpv_ipc_worker(
         });
 
     loop {
-        if stop_flag.load(Ordering::Acquire) {
+        let mut should_quit = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let is_quit = matches!(cmd, MpvCommand::Quit);
+            let payload = encode_mpv_command(cmd);
+            if writer.write_all(payload.as_bytes()).is_err() || is_quit {
+                should_quit = true;
+                break;
+            }
+        }
+        if should_quit || stop_flag.load(Ordering::Acquire) {
             break;
         }
         match cmd_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(cmd) => {
+                let is_quit = matches!(cmd, MpvCommand::Quit);
                 let payload = encode_mpv_command(cmd);
-                if writer.write_all(payload.as_bytes()).is_err() {
-                    break;
-                }
-                if matches!(cmd, MpvCommand::Quit) {
+                if writer.write_all(payload.as_bytes()).is_err() || is_quit {
                     break;
                 }
             }
@@ -1315,5 +1627,254 @@ mod tests {
             &mut st,
             "{\"event\":\"property-change\",\"id\":2,\"name\":\"time-pos\",\"data\":null}\n"
         ));
+
+        // core-idle and playback-time (numeric and null reset) are tracked accurately.
+        assert!(st.core_idle);
+        assert_eq!(st.playback_time, None);
+        assert!(apply_mpv_ipc_line(
+            &mut st,
+            "{\"event\":\"property-change\",\"id\":8,\"name\":\"core-idle\",\"data\":false}\n"
+        ));
+        assert!(!st.core_idle);
+        assert!(apply_mpv_ipc_line(
+            &mut st,
+            "{\"event\":\"property-change\",\"id\":9,\"name\":\"playback-time\",\"data\":12.5}\n"
+        ));
+        assert_eq!(st.playback_time, Some(12.5));
+        assert!(apply_mpv_ipc_line(
+            &mut st,
+            "{\"event\":\"property-change\",\"id\":9,\"name\":\"playback-time\",\"data\":null}\n"
+        ));
+        assert_eq!(st.playback_time, None);
+        assert!(!apply_mpv_ipc_line(
+            &mut st,
+            "{\"event\":\"property-change\",\"id\":9,\"name\":\"playback-time\",\"data\":null}\n"
+        ));
+    }
+
+    #[test]
+    fn buffering_state_detection_covers_metadata_buffer_mpv_cache_pause_and_playing() {
+        let hash = InfoHash::new([0x22; 20]);
+
+        // 1. Metadata pending -> WaitingForMetadata (buffering).
+        let state = detect_stream_playback_state(StreamPlaybackInputs {
+            metadata_pending: true,
+            initial_buffer_ready: false,
+            mpv: None,
+        });
+        assert_eq!(state, StreamPlaybackState::WaitingForMetadata);
+        assert!(state.is_buffering());
+
+        // 2. Metadata ready, initial head/tail/cursor buffer incomplete -> Buffering(InitialBuffer).
+        let state = detect_stream_playback_state(StreamPlaybackInputs {
+            metadata_pending: false,
+            initial_buffer_ready: false,
+            mpv: None,
+        });
+        assert_eq!(
+            state,
+            StreamPlaybackState::Buffering(StreamBufferingReason::InitialBuffer)
+        );
+        assert!(state.is_buffering());
+
+        // 3. mpv connecting -> Buffering(ConnectingPlayer).
+        let mut mpv = MpvPlayerState::new(hash, "mpv".to_owned(), true);
+        let state = detect_stream_playback_state(StreamPlaybackInputs {
+            metadata_pending: false,
+            initial_buffer_ready: true,
+            mpv: Some(&mpv),
+        });
+        assert_eq!(
+            state,
+            StreamPlaybackState::Buffering(StreamBufferingReason::ConnectingPlayer)
+        );
+        assert!(!should_show_mpv_buffering_overlay(&mpv));
+
+        // 4. mpv connected at startup (core_idle=true, playback_time=None) -> Buffering & overlay active.
+        mpv.connecting = false;
+        mpv.connected = true;
+        let state = detect_stream_playback_state(StreamPlaybackInputs {
+            metadata_pending: false,
+            initial_buffer_ready: true,
+            mpv: Some(&mpv),
+        });
+        assert_eq!(
+            state,
+            StreamPlaybackState::Buffering(StreamBufferingReason::LoadingPlayer)
+        );
+        assert!(state.is_buffering());
+        assert!(should_show_mpv_buffering_overlay(&mpv));
+
+        // 5. Playback starts (playback_time > 0, core_idle=false, paused_for_cache=false) -> Playing & overlay clears.
+        mpv.core_idle = false;
+        mpv.playback_time = Some(1.25);
+        let state = detect_stream_playback_state(StreamPlaybackInputs {
+            metadata_pending: false,
+            initial_buffer_ready: true,
+            mpv: Some(&mpv),
+        });
+        assert_eq!(state, StreamPlaybackState::Playing);
+        assert!(!state.is_buffering());
+        assert!(!should_show_mpv_buffering_overlay(&mpv));
+
+        // 6. User explicitly pauses (paused=true, core_idle=true) -> Paused (NOT buffering, NO overlay).
+        mpv.paused = true;
+        mpv.core_idle = true;
+        let state = detect_stream_playback_state(StreamPlaybackInputs {
+            metadata_pending: false,
+            initial_buffer_ready: true,
+            mpv: Some(&mpv),
+        });
+        assert_eq!(state, StreamPlaybackState::Paused);
+        assert!(!state.is_buffering());
+        assert!(!should_show_mpv_buffering_overlay(&mpv));
+
+        // 7. Mid-stream paused-for-cache -> Buffering(PausedForCache) & overlay active again!
+        mpv.paused = false;
+        mpv.paused_for_cache = true;
+        let state = detect_stream_playback_state(StreamPlaybackInputs {
+            metadata_pending: false,
+            initial_buffer_ready: true,
+            mpv: Some(&mpv),
+        });
+        assert_eq!(
+            state,
+            StreamPlaybackState::Buffering(StreamBufferingReason::PausedForCache)
+        );
+        assert!(state.is_buffering());
+        assert!(should_show_mpv_buffering_overlay(&mpv));
+    }
+
+    #[test]
+    fn mpv_overlay_tracker_throttles_updates_advances_spinner_and_clears_immediately_on_playback() {
+        let hash = InfoHash::new([0x33; 20]);
+        let mut mpv = MpvPlayerState::new(hash, "mpv".to_owned(), true);
+        mpv.connecting = false;
+        mpv.connected = true;
+
+        let mut tracker = MpvOverlayTracker::new();
+        let t0 = Instant::now();
+
+        // First buffering tick emits frame 0 immediately.
+        let cmd0 = tracker
+            .update(Some(&mpv), "movie.mkv", 25, "1.2 MB/s", t0)
+            .expect("initial overlay command");
+        assert!(tracker.is_visible());
+        match cmd0 {
+            MpvCommand::SetOsdOverlay { id, data } => {
+                assert_eq!(id, MPV_BUFFERING_OVERLAY_ID);
+                assert!(data.contains(MPV_SPINNER_FRAMES[0]));
+                assert!(data.contains("25% buffered • 1.2 MB/s"));
+            }
+            other => panic!("expected SetOsdOverlay, got {other:?}"),
+        }
+
+        // Within 250ms throttle window -> no duplicate IPC write.
+        assert!(tracker
+            .update(
+                Some(&mpv),
+                "movie.mkv",
+                30,
+                "1.5 MB/s",
+                t0 + Duration::from_millis(120)
+            )
+            .is_none());
+
+        // After 250ms -> emits next spinner frame with updated progress/speed.
+        let cmd1 = tracker
+            .update(
+                Some(&mpv),
+                "movie.mkv",
+                60,
+                "2.4 MB/s",
+                t0 + MPV_OVERLAY_UPDATE_INTERVAL,
+            )
+            .expect("throttled overlay refresh");
+        match cmd1 {
+            MpvCommand::SetOsdOverlay { data, .. } => {
+                assert!(data.contains(MPV_SPINNER_FRAMES[1]));
+                assert!(data.contains("60% buffered • 2.4 MB/s"));
+            }
+            other => panic!("expected SetOsdOverlay, got {other:?}"),
+        }
+
+        // Playback begins immediately (even only 10ms after last frame) -> clears overlay WITHOUT throttle delay.
+        mpv.core_idle = false;
+        mpv.playback_time = Some(0.5);
+        mpv.paused_for_cache = false;
+        let clear = tracker
+            .update(
+                Some(&mpv),
+                "movie.mkv",
+                100,
+                "2.4 MB/s",
+                t0 + MPV_OVERLAY_UPDATE_INTERVAL + Duration::from_millis(10),
+            )
+            .expect("overlay must clear immediately once playback starts");
+        assert_eq!(
+            clear,
+            MpvCommand::ClearOsdOverlay {
+                id: MPV_BUFFERING_OVERLAY_ID
+            }
+        );
+        assert!(!tracker.is_visible());
+
+        // Subsequent playing ticks emit nothing.
+        assert!(tracker
+            .update(
+                Some(&mpv),
+                "movie.mkv",
+                100,
+                "2.4 MB/s",
+                t0 + Duration::from_secs(2)
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn mpv_osd_overlay_ass_formatting_and_json_escaping_handle_special_characters() {
+        // Exact compact format without title.
+        let ass_no_title =
+            format_mpv_buffering_overlay_ass("Buffering stream...", "⠋", "", 45, "1.2 MB/s");
+        assert_eq!(
+            encode_mpv_command(MpvCommand::SetOsdOverlay {
+                id: 1,
+                data: ass_no_title,
+            }),
+            "{\"command\":[\"osd-overlay\",1,\"ass-events\",\"{\\\\an5\\\\fs26\\\\bord2\\\\c&HFFFFFF&\\\\3c&H000000&}Buffering stream... ⠋\\\\N{\\\\fs16\\\\c&HB0B8C4&}45% buffered • 1.2 MB/s\"]}\n"
+        );
+
+        // Clear command format.
+        assert_eq!(
+            encode_mpv_command(MpvCommand::ClearOsdOverlay { id: 1 }),
+            "{\"command\":[\"osd-overlay\",1,\"none\",\"\"]}\n"
+        );
+
+        // Special characters in filename: braces, backslashes, quotes, and newlines must be escaped cleanly.
+        let nasty_title = "Show {1080p} \"Cut\"\\Ep\n01.mkv";
+        let ass_with_title = format_mpv_buffering_overlay_ass(
+            "Buffering stream...",
+            "⠙",
+            nasty_title,
+            100,
+            "3.5 MB/s",
+        );
+        assert!(ass_with_title.contains(r"Show \{1080p\}"));
+        assert!(ass_with_title.contains(r"\\Ep 01.mkv"));
+        assert!(!ass_with_title.contains('\n'));
+
+        let json_line = encode_mpv_command(MpvCommand::SetOsdOverlay {
+            id: 1,
+            data: ass_with_title.clone(),
+        });
+        assert!(json_line.ends_with('\n'));
+        assert!(json_line.contains("\\\"Cut\\\""));
+        // Verify JSON string field round-trips cleanly back to the exact ASS text.
+        let data_start =
+            json_line.find("\"ass-events\",").expect("ass-events token") + "\"ass-events\",".len();
+        let data_end = json_line.rfind("]}").expect("closing bracket");
+        let parsed = parse_json_string(&json_line[data_start..data_end])
+            .expect("encoded ASS payload must be valid JSON string");
+        assert_eq!(parsed, ass_with_title);
     }
 }

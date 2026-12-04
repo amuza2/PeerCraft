@@ -136,6 +136,18 @@ pub async fn fetch_metadata_counted_with_proxy(
     .map_err(|_| MetadataFetchError::Timeout)?
 }
 
+/// Negotiates BEP 10, downloads all BEP 9 `ut_metadata` pieces over an already-connected
+/// [`PeerConnection`] (TCP or uTP), and returns the raw `info` dictionary bytes after
+/// verifying `SHA-1 == info_hash`.
+pub async fn fetch_metadata_over_connection(
+    conn: PeerConnection,
+    info_hash: InfoHash,
+) -> Result<Vec<u8>, MetadataFetchError> {
+    timeout(TOTAL_TIMEOUT, fetch_over_connection_inner(conn, info_hash))
+        .await
+        .map_err(|_| MetadataFetchError::Timeout)?
+}
+
 async fn recv_step(conn: &mut PeerConnection) -> Result<PeerMessage, MetadataFetchError> {
     timeout(STEP_TIMEOUT, conn.recv())
         .await
@@ -196,6 +208,13 @@ async fn fetch_inner(
     if let Some(wire) = counters {
         conn.attach_wire_counters(wire);
     }
+    fetch_over_connection_inner(conn, info_hash).await
+}
+
+async fn fetch_over_connection_inner(
+    mut conn: PeerConnection,
+    info_hash: InfoHash,
+) -> Result<Vec<u8>, MetadataFetchError> {
     if !conn.remote_supports_extensions() {
         return Err(MetadataFetchError::ExtensionsUnsupported);
     }

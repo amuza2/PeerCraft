@@ -22,7 +22,10 @@ pub struct BlockSpec {
 /// 1. `start_piece` (current playback cursor piece),
 /// 2. `head_pieces` and `tail_pieces` (container header/footer boundary pieces of the streamed file),
 /// 3. remaining lookahead window pieces in ascending order (clamped to `file_last_piece`),
-/// 4. normal file priority / rarest-first (or sequential) order for everything else.
+/// 4. all remaining unverified pieces of the streamed file in strict ascending sequential order
+///    (`window_end + 1 ..= file_last_piece`, wrapping to `file_first_piece .. start_piece` only if needed),
+/// 5. normal file priority / rarest-first (or sequential) order for *other* files once every piece
+///    of the streamed file is already verified or in-flight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCursor {
     /// Index of the file currently being streamed within the torrent's file list.
@@ -42,10 +45,10 @@ pub struct StreamCursor {
 }
 
 impl StreamCursor {
-    /// Returns a sensible lookahead window in pieces (~16 MiB, clamped to `4..=64` pieces).
+    /// Returns a sensible lookahead window in pieces (~32 MiB ahead, clamped to `12..=128` pieces).
     pub fn default_window_pieces(piece_length: u64) -> u32 {
-        let target_bytes: u64 = 16 * 1024 * 1024;
-        (target_bytes / piece_length.max(1)).clamp(4, 64) as u32
+        let target_bytes: u64 = 32 * 1024 * 1024;
+        (target_bytes / piece_length.max(1)).clamp(12, 128) as u32
     }
 
     /// Builds a [`StreamCursor`] scoped to `file_index` in `info`, computing leading and trailing
@@ -116,13 +119,114 @@ impl StreamCursor {
         self.seek_to_piece(piece_index)
     }
 
+    /// Advances `start_piece` forward past any contiguous verified pieces within
+    /// `[start_piece, file_last_piece]`, stopping at the first unverified piece (or at
+    /// `file_last_piece` if the entire suffix is already verified).
+    /// Returns `true` if `start_piece` moved.
+    pub fn advance_past_verified(&mut self, our_bitfield: &Bitfield) -> bool {
+        let num_pieces = our_bitfield.num_pieces();
+        if num_pieces == 0 {
+            return false;
+        }
+        let max_valid = (num_pieces - 1) as u32;
+        if self.file_first_piece > max_valid {
+            return false;
+        }
+        let file_last = self
+            .file_last_piece
+            .min(max_valid)
+            .max(self.file_first_piece);
+        let orig = self.start_piece;
+        let mut cursor = self.start_piece.clamp(self.file_first_piece, file_last);
+        while cursor < file_last && our_bitfield.has_piece(cursor as usize) {
+            cursor = cursor.saturating_add(1);
+        }
+        self.start_piece = cursor;
+        self.start_piece != orig
+    }
+
+    /// Returns up to `max_count` unverified, non-skipped pieces on the immediate playback frontier
+    /// in strict streaming urgency order:
+    /// `start_piece` -> `head_pieces` -> `tail_pieces` -> ascending pieces starting at
+    /// `start_piece + 1` through `file_last_piece`.
+    ///
+    /// Used by the engine to detect slow-peer head-of-line blocking on the active cursor
+    /// frontier and allow mini-endgame racing across fast peers.
+    pub fn urgent_frontier_pieces(
+        &self,
+        our_bitfield: &Bitfield,
+        piece_priorities: &[FilePriority],
+        max_count: usize,
+    ) -> Vec<u32> {
+        if max_count == 0 {
+            return Vec::new();
+        }
+        let num_pieces = our_bitfield.num_pieces();
+        if num_pieces == 0 {
+            return Vec::new();
+        }
+        let max_valid = (num_pieces - 1) as u32;
+        if self.file_first_piece > max_valid {
+            return Vec::new();
+        }
+        let file_last = self
+            .file_last_piece
+            .min(max_valid)
+            .max(self.file_first_piece);
+        let start = self.start_piece.clamp(self.file_first_piece, file_last);
+
+        let mut out = Vec::with_capacity(max_count);
+        let mut try_push = |p: u32| -> bool {
+            let idx = p as usize;
+            if idx >= num_pieces || out.contains(&p) {
+                return false;
+            }
+            let prio = piece_priorities
+                .get(idx)
+                .copied()
+                .unwrap_or(FilePriority::Normal);
+            if prio == FilePriority::Skip || our_bitfield.has_piece(idx) {
+                return false;
+            }
+            out.push(p);
+            out.len() >= max_count
+        };
+
+        if try_push(start) {
+            return out;
+        }
+        for &p in &self.head_pieces {
+            if try_push(p) {
+                return out;
+            }
+        }
+        for &p in &self.tail_pieces {
+            if try_push(p) {
+                return out;
+            }
+        }
+        let win_start = start.saturating_add(1);
+        if win_start <= file_last {
+            for p in win_start..=file_last {
+                if try_push(p) {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
     /// Inclusive end of the sequential lookahead window, clamped to `file_last_piece`.
     fn lookahead_end_inclusive(&self, num_pieces: usize) -> u32 {
         let max_valid = num_pieces.saturating_sub(1) as u32;
-        self.start_piece
-            .saturating_add(self.window_pieces.saturating_sub(1))
-            .min(self.file_last_piece)
+        let file_last = self
+            .file_last_piece
             .min(max_valid)
+            .max(self.file_first_piece);
+        let start = self.start_piece.clamp(self.file_first_piece, file_last);
+        start
+            .saturating_add(self.window_pieces.saturating_sub(1))
+            .min(file_last)
     }
 }
 
@@ -236,20 +340,27 @@ impl PiecePicker {
         if num_pieces == 0 {
             return None;
         }
+        let max_valid = (num_pieces - 1) as u32;
+        if cursor.file_first_piece > max_valid {
+            return None;
+        }
+        let file_first = cursor.file_first_piece;
+        let file_last = cursor.file_last_piece.min(max_valid).max(file_first);
+        let start = cursor.start_piece.clamp(file_first, file_last);
 
-        // 1. Current cursor piece.
+        // Priority 1a: Current cursor piece.
         if Self::is_stream_candidate(
-            cursor.start_piece,
+            start,
             num_pieces,
             our_bitfield,
             peer_bitfield,
             in_flight,
             piece_priorities,
         ) {
-            return Some(cursor.start_piece);
+            return Some(start);
         }
 
-        // 2. Leading boundary (head) pieces of the streamed file.
+        // Priority 1b: Leading boundary (head) pieces of the streamed file.
         for &p in &cursor.head_pieces {
             if Self::is_stream_candidate(
                 p,
@@ -263,7 +374,7 @@ impl PiecePicker {
             }
         }
 
-        // 3. Trailing boundary (tail) pieces of the streamed file.
+        // Priority 1c: Trailing boundary (tail) pieces of the streamed file.
         for &p in &cursor.tail_pieces {
             if Self::is_stream_candidate(
                 p,
@@ -277,11 +388,46 @@ impl PiecePicker {
             }
         }
 
-        // 4. Remaining lookahead window pieces in ascending order.
-        let win_start = cursor.start_piece.saturating_add(1);
+        // Priority 1d: Remaining lookahead window pieces in ascending order.
+        let win_start = start.saturating_add(1);
         let win_end = cursor.lookahead_end_inclusive(num_pieces);
         if win_start <= win_end {
             for p in win_start..=win_end {
+                if Self::is_stream_candidate(
+                    p,
+                    num_pieces,
+                    our_bitfield,
+                    peer_bitfield,
+                    in_flight,
+                    piece_priorities,
+                ) {
+                    return Some(p);
+                }
+            }
+        }
+
+        // Priority 2a: Remaining unverified pieces of the streamed file beyond the lookahead
+        // window in strict ascending sequential order (`win_end + 1 ..= file_last`) — never rarest-first.
+        let rem_start = win_end.max(start).saturating_add(1);
+        if rem_start <= file_last {
+            for p in rem_start..=file_last {
+                if Self::is_stream_candidate(
+                    p,
+                    num_pieces,
+                    our_bitfield,
+                    peer_bitfield,
+                    in_flight,
+                    piece_priorities,
+                ) {
+                    return Some(p);
+                }
+            }
+        }
+
+        // Priority 2b: Wrap around to earlier pieces of the streamed file (`file_first .. start`)
+        // in ascending sequential order if needed (e.g. after a forward seek).
+        if file_first < start {
+            for p in file_first..start {
                 if Self::is_stream_candidate(
                     p,
                     num_pieces,
@@ -299,9 +445,11 @@ impl PiecePicker {
     }
 
     /// Streaming-aware piece selector:
-    /// prioritizes **current cursor piece** -> **head/tail boundary pieces** ->
-    /// **lookahead window pieces** (ascending), then falls back to normal prioritized
-    /// sequential or rarest-first selection while strictly preserving `FilePriority::Skip`.
+    /// 1. **current cursor piece** -> **head/tail boundary pieces** -> **lookahead window pieces** (ascending),
+    /// 2. remaining unverified pieces of the **streamed file** in strict ascending sequential order
+    ///    (`window_end + 1 ..= file_last_piece`, wrapping to `file_first_piece .. start_piece` if needed) — never rarest-first,
+    /// 3. normal prioritized sequential or rarest-first selection for *other* files once every piece
+    ///    of the streamed file is already verified, in-flight, skipped, or unavailable on `peer_bitfield`.
     pub fn select_streaming(
         cursor: &StreamCursor,
         our_bitfield: &Bitfield,
@@ -340,9 +488,10 @@ impl PiecePicker {
     }
 
     /// Streaming-aware block-level endgame selector:
-    /// prioritizes any missing piece in the active streaming cursor/head/tail/lookahead window
+    /// prioritizes any missing piece in the active streaming cursor/head/tail/lookahead window,
+    /// then any remaining missing piece of the streamed file in strict ascending sequential order
     /// (even if already in-flight so fast peers can assist slow peers on the playback frontier),
-    /// then falls back to [`Self::select_endgame_least_active`], strictly respecting `Skip`.
+    /// then falls back to [`Self::select_endgame_least_active`] for other files, strictly respecting `Skip`.
     pub fn select_streaming_endgame(
         cursor: &StreamCursor,
         our_bitfield: &Bitfield,
@@ -872,9 +1021,9 @@ mod tests {
 
     #[test]
     fn streaming_picker_prioritizes_cursor_head_tail_lookahead_and_handles_seeks() {
-        // 12-piece torrent; piece 8 is rarest (avail=1) and High priority,
-        // while streamed file spans pieces 0..=11 with cursor at 4, window=3 (4,5,6),
-        // head=[0, 1], tail=[11].
+        // 12-piece streamed file (0..=11) with cursor at 4, window=3 (4, 5, 6),
+        // head=[0, 1], tail=[11]. Piece 8 is rarest (avail=1) and High priority,
+        // piece 2 is Skip.
         let num_pieces = 12;
         let mut ours = Bitfield::new(num_pieces);
         let mut peer = Bitfield::new(num_pieces);
@@ -897,14 +1046,13 @@ mod tests {
             tail_pieces: vec![11],
         };
 
-        // Expected order:
+        // Expected order before seek:
         // 1. cursor start_piece (4)
         // 2. head_pieces (0, 1)
         // 3. tail_pieces (11)
         // 4. remaining lookahead window (5, 6)
-        // 5. normal rarest-first / priority fallback: High piece 8 before Normal pieces (10, 9, 7, 3)
-        //    and NEVER Skip piece 2!
-        let expected_before_seek = [4u32, 0, 1, 11, 5, 6, 8];
+        // 5. strict ascending sequential fallback on streamed file: 7 BEFORE rarer/High 8!
+        let expected_before_seek = [4u32, 0, 1, 11, 5, 6, 7, 8];
         for &exp in &expected_before_seek {
             let picked = PiecePicker::select_streaming(
                 &cursor, &ours, &peer, &in_flight, &avail, &prios, false,
@@ -916,31 +1064,174 @@ mod tests {
         // Now seek cursor to piece 9 (window 3 -> 9, 10, 11; 11 already verified).
         assert!(cursor.seek_to_piece(9));
         assert_eq!(
-            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, false),
             Some(9)
         );
         ours.set_piece(9);
         assert_eq!(
-            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, false),
             Some(10)
         );
         ours.set_piece(10);
 
-        // Next falls back to sequential (piece 3; piece 2 is Skip -> never picked!).
+        // Suffix 9..=11 is verified -> wraps around ascending to 0..9 (piece 3; piece 2 is Skip -> never picked!).
         assert_eq!(
-            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, false),
             Some(3)
         );
         ours.set_piece(3);
-        assert_eq!(
-            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
-            Some(7)
-        );
-        ours.set_piece(7);
         // Only Skip piece 2 remains -> must return None!
         assert_eq!(
-            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, true),
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, false),
             None
+        );
+    }
+
+    #[test]
+    fn streaming_picker_falls_back_sequentially_beyond_inflight_window_never_rarest_first() {
+        // Multi-file torrent:
+        // - File 0 (streamed): pieces 0..=11
+        // - File 1 (other):    pieces 12..=15
+        let num_pieces = 16;
+        let ours = Bitfield::new(num_pieces);
+        let mut peer = Bitfield::new(num_pieces);
+        for i in 0..num_pieces {
+            peer.set_piece(i);
+        }
+        let mut in_flight = Bitfield::new(num_pieces);
+        // Make back of streamed file (piece 10, avail=1) and other file (piece 14, avail=1, High)
+        // much rarer than the next sequential piece after the window (piece 6, avail=20).
+        let avail = [20, 20, 20, 20, 20, 20, 20, 15, 12, 10, 1, 20, 8, 9, 1, 7];
+        let mut prios = vec![FilePriority::Normal; num_pieces];
+        prios[14] = FilePriority::High;
+
+        // Cursor at piece 3, window=3 -> lookahead covers 3, 4, 5; head=[0, 1], tail=[11].
+        let cursor = StreamCursor {
+            file_index: 0,
+            file_first_piece: 0,
+            file_last_piece: 11,
+            start_piece: 3,
+            window_pieces: 3,
+            head_pieces: vec![0, 1],
+            tail_pieces: vec![11],
+        };
+
+        // Mark cursor, head, tail, and entire lookahead window (0, 1, 3, 4, 5, 11) as in-flight.
+        for &p in &[0usize, 1, 3, 4, 5, 11] {
+            in_flight.set_piece(p);
+        }
+
+        // Next pick MUST be window_end + 1 = 6 (strict sequential), NOT rarer piece 10 or High piece 14.
+        for expected in [6u32, 7, 8, 9, 10] {
+            assert_eq!(
+                PiecePicker::select_streaming(
+                    &cursor, &ours, &peer, &in_flight, &avail, &prios, false,
+                ),
+                Some(expected)
+            );
+            in_flight.set_piece(expected as usize);
+        }
+
+        // Once 3..=11 are all in-flight, wraps around to file_first..start -> picks piece 2 BEFORE file 1!
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, false),
+            Some(2)
+        );
+        in_flight.set_piece(2);
+
+        // Now EVERY piece of the streamed file (0..=11) is in-flight -> Priority 3 falls back to
+        // normal FilePriority / rarest-first on other files (High piece 14 first, then rarest Normal 15).
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, false),
+            Some(14)
+        );
+        in_flight.set_piece(14);
+        assert_eq!(
+            PiecePicker::select_streaming(&cursor, &ours, &peer, &in_flight, &avail, &prios, false),
+            Some(15)
+        );
+    }
+
+    #[test]
+    fn stream_cursor_advance_past_verified_skips_contiguous_prefix_and_clamps() {
+        let mut ours = Bitfield::new(12);
+        let mut cursor = StreamCursor {
+            file_index: 1,
+            file_first_piece: 4,
+            file_last_piece: 9,
+            start_piece: 4,
+            window_pieces: 12,
+            head_pieces: vec![4, 5],
+            tail_pieces: vec![8, 9],
+        };
+
+        // Piece 5 verified out of order while 4 is still missing -> cursor stays at 4.
+        ours.set_piece(5);
+        assert!(!cursor.advance_past_verified(&ours));
+        assert_eq!(cursor.start_piece, 4);
+
+        // Piece 4 verifies -> skips contiguous verified prefix (4, 5) straight to 6!
+        ours.set_piece(4);
+        assert!(cursor.advance_past_verified(&ours));
+        assert_eq!(cursor.start_piece, 6);
+
+        // Already at first unverified piece (6) -> no-op.
+        assert!(!cursor.advance_past_verified(&ours));
+        assert_eq!(cursor.start_piece, 6);
+
+        // Verify remaining suffix 6..=9 (plus unrelated piece 10 in next file) -> clamps at file_last_piece (9).
+        for p in 6..=10 {
+            ours.set_piece(p);
+        }
+        assert!(cursor.advance_past_verified(&ours));
+        assert_eq!(cursor.start_piece, 9);
+        assert!(!cursor.advance_past_verified(&ours));
+        assert_eq!(cursor.start_piece, 9);
+
+        // Verify default_window_pieces scales dynamically with piece size (~32 MiB) and enforces >= 12 minimum.
+        assert_eq!(StreamCursor::default_window_pieces(256 * 1024), 128);
+        assert_eq!(StreamCursor::default_window_pieces(1024 * 1024), 32);
+        assert_eq!(StreamCursor::default_window_pieces(2 * 1024 * 1024), 16);
+        assert_eq!(StreamCursor::default_window_pieces(4 * 1024 * 1024), 12);
+        assert_eq!(StreamCursor::default_window_pieces(16 * 1024 * 1024), 12);
+    }
+
+    #[test]
+    fn stream_cursor_urgent_frontier_orders_playback_pieces_and_skips_verified() {
+        let mut ours = Bitfield::new(10);
+        let prios = vec![FilePriority::Normal; 10];
+        let mut cursor = StreamCursor {
+            file_index: 0,
+            file_first_piece: 0,
+            file_last_piece: 9,
+            start_piece: 0,
+            window_pieces: 12,
+            head_pieces: vec![0, 1],
+            tail_pieces: vec![9],
+        };
+
+        // Initially: start(0), head(1), tail(9).
+        assert_eq!(
+            cursor.urgent_frontier_pieces(&ours, &prios, 3),
+            vec![0, 1, 9]
+        );
+
+        // Once head/tail verified and cursor advances to 2 -> next 3 sequential pieces (2, 3, 4).
+        ours.set_piece(0);
+        ours.set_piece(1);
+        ours.set_piece(9);
+        assert!(cursor.advance_past_verified(&ours));
+        assert_eq!(cursor.start_piece, 2);
+        assert_eq!(
+            cursor.urgent_frontier_pieces(&ours, &prios, 3),
+            vec![2, 3, 4]
+        );
+
+        // If piece 3 is already verified out-of-order -> frontier skips it: (2, 4, 5).
+        ours.set_piece(3);
+        assert_eq!(
+            cursor.urgent_frontier_pieces(&ours, &prios, 3),
+            vec![2, 4, 5]
         );
     }
 
