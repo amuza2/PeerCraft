@@ -5,6 +5,38 @@ All notable changes to **PeerCraft** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-04
+
+### Added
+- **Local Media Streaming & `mpv` Player Tab (`bt-engine`, `bt-ui`)**
+  - Added a loopback HTTP/1.1 `Range`-request streaming server with sequential head/tail piece prioritization and live buffer readiness telemetry.
+  - Added an integrated **Player** tab with `mpv` launch and JSON IPC controls (play/pause, seek `-10s`/`+10s`, volume/mute, **Focus Player**, **Copy Stream URL**, and **Stop Streaming**).
+- **Multi-Torrent Selection & Batch Actions (`bt-ui`)**
+  - Added `TorrentSelection` supporting `Ctrl+Click` / `Cmd+Click` toggles, `Shift+Click` contiguous range selection over the filtered/sorted view, and `Ctrl+A` select-all.
+  - Wired toolbar buttons, keyboard shortcuts (`Space`, `Delete`), and context-menu actions (**Start**, **Pause**, **Stop**, **Update Tracker**, **Force Recheck**, **Queue Up/Down**, **Priority**, **Labels**, **Remove**) to operate on all selected torrents with count indicators.
+- **Preferences Shortcuts Reference (`bt-ui`)**
+  - Added a **Shortcuts** tab (`PrefsTab::Shortcuts`) in **Preferences** listing all active keyboard and mouse shortcuts in grouped cards with keycap-style badges.
+- **Add Magnet Input UX (`bt-ui`)**
+  - Auto-focused the **Add Magnet** input field on open (`Enter` to submit) and added a right-click context menu (**Cut**, **Copy**, **Paste**, **Select All**) using UTF-8-safe cursor slicing and native OS clipboard commands.
+
+### Changed
+- **Default Peer Transport (`bt-net`, `bt-engine`, `bt-ui`, `bt-cli`)**
+  - Changed the default `TransportMode` from `PreferUtp` to `PreferTcp` (`Prefer TCP (TCP > uTP)`) for higher out-of-the-box throughput while keeping uTP fallback and inbound reachability intact.
+- **Application & Tray Branding (`bt-ui`)**
+  - Updated PeerCraft's desktop application, window, and system tray icons to the new engraved pirate captain squircle artwork.
+
+### Fixed
+- **`FetchingMetadata` Magnet Discovery & Tracker Updates (`bt-engine`, `bt-net`)**
+  - Replaced the one-time `Option<DhtClient>` snapshot with live `SharedDht` and `SharedSettings` in `magnet.rs`, fixing the startup race where magnets added before DHT finished initializing never ran `get_peers`.
+  - Added `MetadataProgress` snapshot reporting and `PeerDisconnectGuard` so tracker rows transition out of `"updating..."` (with live status, `Update In` countdowns, and seed/peer counts) and active metadata peers appear in the **Peers** tab.
+  - Switched metadata peer dialing to `dial_peer_with_mode` (supporting both uTP and TCP), replaced permanent `seen_peers` exclusion with a 50-second retry cooldown, deduplicated `&tr=` tracker URLs, enforced `TRACKER_ANNOUNCE_HARD_TIMEOUT` with periodic re-announce backoff, and wired `AnnounceAllTrackers`, `AddTracker`, `RemoveTracker`, and `UpdateTorrentProperties` while metadata is still fetching.
+- **Strict `TcpOnly` & `UtpOnly` Enforcement (`bt-net`, `bt-engine`)**
+  - Gated inbound TCP and `UtpMux` accepts (sending BEP 29 `ST_RESET` on disallowed `ST_SYN` packets without disrupting KRPC DHT forwarding).
+  - Broadcast live `TransportMode` updates over a `watch` channel so switching to `TcpOnly` or `UtpOnly` immediately closes violating active peer sessions without requiring pause/resume.
+- **Typography & Modal Layout (`bt-ui`)**
+  - Restored clean proportional sans-serif typography across the torrent table, sidebar, and status bar so `Ratio` (`0.000`) and torrent names render without unintended monospace clipping.
+  - Added padded framing and bottom scroll clearance (`16px`) to **Add New Torrent** (`Torrent Contents`) so horizontal scrollbars never cover the bottom file row.
+
 ## [0.3.1] - 2026-12-03
 
 ### Added
