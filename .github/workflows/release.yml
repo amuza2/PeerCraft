@@ -66,6 +66,9 @@ jobs:
               install -Dm644 "assets/icons/peercraft-${size}.png" "$PKG_DIR/assets/icons/peercraft-${size}.png"
             fi
           done
+          if [[ -f assets/geoip/geoip.bin ]]; then
+            install -Dm644 assets/geoip/geoip.bin "$PKG_DIR/assets/geoip/geoip.bin"
+          fi
           install -Dm755 scripts/install-linux.sh "$PKG_DIR/scripts/install-linux.sh"
           install -Dm644 README.md "$PKG_DIR/README.md"
           install -Dm644 CHANGELOG.md "$PKG_DIR/CHANGELOG.md"
@@ -196,6 +199,10 @@ jobs:
           if (Test-Path "target/x86_64-pc-windows-msvc/release/peercraft-cli.exe") {
             Copy-Item "target/x86_64-pc-windows-msvc/release/peercraft-cli.exe" "$PkgDir/peercraft-cli.exe"
           }
+          if (Test-Path "assets/geoip/geoip.bin") {
+            New-Item -ItemType Directory -Force -Path "$PkgDir/assets/geoip" | Out-Null
+            Copy-Item "assets/geoip/geoip.bin" "$PkgDir/assets/geoip/geoip.bin"
+          }
           Copy-Item "README.md" "$PkgDir/README.md"
           Copy-Item "CHANGELOG.md" "$PkgDir/CHANGELOG.md"
           Copy-Item "LICENSE" "$PkgDir/LICENSE"
@@ -276,6 +283,9 @@ jobs:
           cp "assets/icons/peercraft-512.png" "$ICONSET_DIR/icon_256x256@2x.png"
           cp "assets/icons/peercraft-512.png" "$ICONSET_DIR/icon_512x512.png"
           iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/PeerCraft.icns"
+          if [[ -f "assets/geoip/geoip.bin" ]]; then
+            install -m644 "assets/geoip/geoip.bin" "$APP_DIR/Contents/Resources/geoip.bin"
+          fi
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>

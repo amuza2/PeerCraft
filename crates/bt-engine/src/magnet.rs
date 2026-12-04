@@ -8,8 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bt_core::{
-    decode_peer_id, lookup_country, normalize_socket_addr, EngineEvent, InfoHash, Metainfo, PeerId,
-    PeerSnapshot,
+    decode_peer_id, normalize_socket_addr, EngineEvent, InfoHash, Metainfo, PeerId, PeerSnapshot,
 };
 use bt_net::{
     announce_counted_with_proxy, fetch_metadata_over_connection, AnnounceEvent, AnnounceRequest,
@@ -19,6 +18,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
+use crate::geoip::SharedGeoIp;
 use crate::{
     active_proxy_config, dial_peer_with_mode, effective_transport_mode, is_dialable_peer_addr,
     is_udp_tracker_url, lock_dht, lock_settings, normalize_tracker_url, udp_trackers_enabled,
@@ -94,6 +94,7 @@ pub(crate) struct MetadataFetchContext {
     pub settings: SharedSettings,
     pub utp_mux: Option<UtpMux>,
     pub wire_counters: Arc<WireCounters>,
+    pub geoip: SharedGeoIp,
 }
 
 struct MagnetTrackerState {
@@ -358,6 +359,7 @@ async fn fetch_inner(
         settings,
         utp_mux,
         wire_counters,
+        geoip,
     } = ctx;
 
     let mut tracker_order = dedup_tracker_urls(&trackers);
@@ -531,6 +533,7 @@ async fn fetch_inner(
             let settings_peer = Arc::clone(&settings);
             let utp_peer = utp_mux.clone();
             let progress_peer = progress_tx.clone();
+            let geoip_peer = Arc::clone(&geoip);
             peer_set.spawn(async move {
                 let (transport_mode, encryption_mode, proxy) = {
                     let s = lock_settings(&settings_peer);
@@ -568,7 +571,7 @@ async fn fetch_inner(
                 conn.attach_wire_counters(wire);
                 let peer_snap = PeerSnapshot {
                     addr: addr.to_string(),
-                    country: lookup_country(addr.ip()).to_owned(),
+                    country: geoip_peer.lookup_country_code(addr.ip()),
                     client: decode_peer_id(conn.remote_peer_id()),
                     transport: conn.transport_kind().to_owned(),
                     progress: 0.0,

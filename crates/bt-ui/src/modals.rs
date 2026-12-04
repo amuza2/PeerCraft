@@ -326,6 +326,30 @@ fn wrapped_checkbox_cell(
     .inner
 }
 
+fn fixed_label_cell(ui: &mut egui::Ui, width: f32, enabled: bool, text: &str) {
+    ui.scope(|ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        ui.add_enabled(enabled, egui::Label::new(text).wrap());
+    });
+}
+
+fn fixed_checkbox_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    checked: &mut bool,
+    text: &str,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        ui.checkbox(checked, text)
+    })
+    .inner
+}
+
 fn render_general_page(
     ui: &mut egui::Ui,
     settings: &mut EngineSettings,
@@ -713,20 +737,107 @@ fn render_queueing_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: 
     });
 }
 
+const BANDWIDTH_GRID_SPACING_X: f32 = 12.0;
+
+fn bandwidth_label_column_width(
+    ui: &egui::Ui,
+    card_inner_width: f32,
+    input_width: f32,
+    col_spacing: f32,
+) -> f32 {
+    let max_label = responsive_label_width(card_inner_width, input_width, col_spacing);
+    let font = egui::FontId::proportional(theme::body_font_size(ui));
+    let text_color = ui.visuals().text_color();
+    let alt_text_w = ui
+        .painter()
+        .layout_no_wrap(
+            "Alternate upload rate when not downloading (kB/s):".to_owned(),
+            font.clone(),
+            text_color,
+        )
+        .size()
+        .x;
+    let checkbox_total_w = ui.spacing().icon_width + ui.spacing().icon_spacing + alt_text_w + 8.0;
+    let longest_plain_w = [
+        "Maximum upload rate (kB/s): [0: unlimited]",
+        "Maximum download rate (kB/s): [0: unlimited]",
+        "Maximum number of connected peers per torrent:",
+    ]
+    .iter()
+    .map(|lbl| {
+        ui.painter()
+            .layout_no_wrap((*lbl).to_owned(), font.clone(), text_color)
+            .size()
+            .x
+            + 8.0
+    })
+    .fold(0.0_f32, f32::max);
+    checkbox_total_w
+        .max(longest_plain_w)
+        .ceil()
+        .min(max_label)
+        .max(120.0)
+}
+
+fn fixed_grid_u64_row(
+    ui: &mut egui::Ui,
+    label_width: f32,
+    input_width: f32,
+    label: &str,
+    value: &mut u64,
+    enabled: bool,
+) -> egui::Response {
+    let input_h = responsive_input_height(ui);
+    fixed_label_cell(ui, label_width, enabled, label);
+    let resp = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized(
+                [input_width, input_h],
+                egui::DragValue::new(value).range(0..=1_000_000),
+            )
+        })
+        .inner;
+    ui.end_row();
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fixed_grid_usize_row(
+    ui: &mut egui::Ui,
+    label_width: f32,
+    input_width: f32,
+    label: &str,
+    value: &mut usize,
+    min: usize,
+    max: usize,
+) -> egui::Response {
+    let input_h = responsive_input_height(ui);
+    fixed_label_cell(ui, label_width, true, label);
+    let resp = ui.add_sized(
+        [input_width, input_h],
+        egui::DragValue::new(value).range(min..=max),
+    );
+    ui.end_row();
+    resp
+}
+
 fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark: bool) {
     let input_w = responsive_input_width(ui);
     let input_h = responsive_input_height(ui);
+    // Compute a single shared label column width across all three cards so every numeric
+    // input lines up on the exact same vertical axis.
+    let card_inner_w = (ui.available_width() - 20.0).max(200.0);
+    let label_w = bandwidth_label_column_width(ui, card_inner_w, input_w, BANDWIDTH_GRID_SPACING_X);
 
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Global Upload Rate Limiting", dark);
-        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("prefs_bw_up_grid")
             .num_columns(2)
             .min_col_width(0.0)
-            .spacing([12.0, 6.0])
+            .spacing([BANDWIDTH_GRID_SPACING_X, 6.0])
             .show(ui, |ui| {
-                grid_u64_row(
+                fixed_grid_u64_row(
                     ui,
                     label_w,
                     input_w,
@@ -734,7 +845,7 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
                     &mut settings.max_upload_kbps,
                     true,
                 );
-                wrapped_checkbox_cell(
+                fixed_checkbox_cell(
                     ui,
                     label_w,
                     &mut settings.alt_upload_when_not_downloading,
@@ -755,13 +866,12 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Global Download Rate Limiting", dark);
-        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("prefs_bw_down_grid")
             .num_columns(2)
             .min_col_width(0.0)
-            .spacing([12.0, 6.0])
+            .spacing([BANDWIDTH_GRID_SPACING_X, 6.0])
             .show(ui, |ui| {
-                grid_u64_row(
+                fixed_grid_u64_row(
                     ui,
                     label_w,
                     input_w,
@@ -776,13 +886,12 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
     theme::modal_group_frame(dark).show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::modal_section_title(ui, "Number of Connections", dark);
-        let label_w = responsive_label_width(ui.available_width(), input_w, 12.0);
         egui::Grid::new("prefs_bw_conn_grid")
             .num_columns(2)
             .min_col_width(0.0)
-            .spacing([12.0, 6.0])
+            .spacing([BANDWIDTH_GRID_SPACING_X, 6.0])
             .show(ui, |ui| {
-                grid_usize_row(
+                fixed_grid_usize_row(
                     ui,
                     label_w,
                     input_w,
@@ -791,7 +900,7 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
                     1,
                     2000,
                 );
-                grid_usize_row(
+                fixed_grid_usize_row(
                     ui,
                     label_w,
                     input_w,
@@ -800,7 +909,7 @@ fn render_bandwidth_page(ui: &mut egui::Ui, settings: &mut EngineSettings, dark:
                     1,
                     500,
                 );
-                grid_usize_row(
+                fixed_grid_usize_row(
                     ui,
                     label_w,
                     input_w,
@@ -3497,6 +3606,75 @@ mod tests {
         assert_eq!(
             TRANSFER_HISTORY_PERIOD_CHOICES,
             &[1, 7, 14, 31, 90, 365, TRANSFER_HISTORY_ALL_TIME]
+        );
+    }
+
+    #[test]
+    fn bandwidth_cards_align_numeric_inputs_to_exact_same_column() {
+        let ctx = egui::Context::default();
+        theme::apply_style(&ctx, false, DEFAULT_UI_FONT_SIZE);
+        let mut settings = EngineSettings::default();
+        let mut left_xs: Vec<f32> = Vec::new();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(620.0, 500.0),
+            )),
+            ..Default::default()
+        };
+
+        // Run two frames so egui Grid caches stabilize.
+        for _ in 0..2 {
+            left_xs.clear();
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let input_w = responsive_input_width(ui);
+                    let card_inner_w = (ui.available_width() - 20.0).max(200.0);
+                    let label_w = bandwidth_label_column_width(
+                        ui,
+                        card_inner_w,
+                        input_w,
+                        BANDWIDTH_GRID_SPACING_X,
+                    );
+                    assert!(label_w >= 200.0);
+
+                    for (grid_id, lbl) in [
+                        ("bw_test_up", "Maximum upload rate (kB/s): [0: unlimited]"),
+                        ("bw_test_dn", "Maximum download rate (kB/s): [0: unlimited]"),
+                        ("bw_test_cn", "Number of upload slots per torrent:"),
+                    ] {
+                        theme::modal_group_frame(false).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::Grid::new(grid_id)
+                                .num_columns(2)
+                                .min_col_width(0.0)
+                                .spacing([BANDWIDTH_GRID_SPACING_X, 6.0])
+                                .show(ui, |ui| {
+                                    let resp = fixed_grid_u64_row(
+                                        ui,
+                                        label_w,
+                                        input_w,
+                                        lbl,
+                                        &mut settings.max_upload_kbps,
+                                        true,
+                                    );
+                                    left_xs.push(resp.rect.left());
+                                });
+                        });
+                    }
+                });
+            });
+            raw.time = Some(0.1);
+        }
+
+        assert_eq!(left_xs.len(), 3);
+        assert!(
+            (left_xs[0] - left_xs[1]).abs() < 0.5,
+            "upload vs download input x mismatch: {left_xs:?}"
+        );
+        assert!(
+            (left_xs[0] - left_xs[2]).abs() < 0.5,
+            "upload vs connections input x mismatch: {left_xs:?}"
         );
     }
 }

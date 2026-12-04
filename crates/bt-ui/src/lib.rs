@@ -60,6 +60,22 @@ pub fn tray_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
         .map(|icon| (icon.width, icon.height, icon.rgba))
 }
 
+/// Returns the embedded PeerCraft app icon decoded as an [`egui::ColorImage`] (preferring
+/// `256×256` with `128×128` fallback) for crisp in-UI rendering such as the About dialog.
+pub fn app_icon_color_image() -> Option<egui::ColorImage> {
+    let icon = shared_window_icon()?;
+    let width = usize::try_from(icon.width).ok()?;
+    let height = usize::try_from(icon.height).ok()?;
+    let expected_len = width.checked_mul(height)?.checked_mul(4)?;
+    if icon.rgba.len() != expected_len {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [width, height],
+        &icon.rgba,
+    ))
+}
+
 /// Returns multi-resolution `(width, height, rgba)` tray pixmaps (`32`, `64`, `128`) so
 /// StatusNotifierItem trays on Linux can pick the sharpest native size for any panel scale.
 pub fn tray_icon_pixmaps() -> Vec<(u32, u32, Vec<u8>)> {
@@ -233,6 +249,10 @@ mod tests {
         let pixmaps = tray_icon_pixmaps();
         let dims: Vec<(u32, u32)> = pixmaps.iter().map(|(w, h, _)| (*w, *h)).collect();
         assert_eq!(dims, vec![(32, 32), (64, 64), (128, 128)]);
+
+        // About modal ColorImage helper decodes the same high-res icon cleanly.
+        let color_img = app_icon_color_image().expect("app icon ColorImage must decode");
+        assert_eq!(color_img.size, [256, 256]);
 
         // Fallback skips corrupt bytes without panicking and returns None when all fail.
         let fallback = decode_png_icon(&[b"not-a-png", ICON_128_PNG]).expect("should fall back");

@@ -11,6 +11,11 @@ peercraft-*-linux-*/
 peercraft-*-linux-*.tar.gz
 SHA256SUMS.txt
 
+# Generated offline GeoIP databases and source CSV dumps
+assets/geoip/*.bin
+dbip-country-lite-*.csv
+dbip-country-lite-*.csv.gz
+
 # Peercraft local downloads, torrents, and runtime session/config state
 /downloads/
 *.torrent

@@ -179,6 +179,93 @@ enum AddSource {
     Magnet { uri: String },
 }
 
+const ADD_FILE_CHECK_COL_W: f32 = 28.0;
+const ADD_FILE_NAME_MIN: f32 = 90.0;
+const ADD_FILE_NAME_MAX: f32 = 640.0;
+const ADD_FILE_PATH_MIN: f32 = 90.0;
+const ADD_FILE_PATH_MAX: f32 = 720.0;
+const ADD_FILE_SIZE_MIN: f32 = 64.0;
+const ADD_FILE_SIZE_MAX: f32 = 200.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AddTorrentFileColumns {
+    initialized: bool,
+    name: f32,
+    path: f32,
+    size: f32,
+}
+
+impl Default for AddTorrentFileColumns {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            name: 180.0,
+            path: 200.0,
+            size: 84.0,
+        }
+    }
+}
+
+impl AddTorrentFileColumns {
+    fn ensure_initialized(&mut self, avail_w: f32, scale: f32) {
+        if self.initialized {
+            return;
+        }
+        let size = (84.0 * scale)
+            .round()
+            .clamp(ADD_FILE_SIZE_MIN, ADD_FILE_SIZE_MAX);
+        let flex = (avail_w - ADD_FILE_CHECK_COL_W - size - 16.0).max(200.0);
+        let name = (flex * 0.44)
+            .round()
+            .clamp(ADD_FILE_NAME_MIN, ADD_FILE_NAME_MAX);
+        let path = (flex - name)
+            .round()
+            .clamp(ADD_FILE_PATH_MIN, ADD_FILE_PATH_MAX);
+        self.name = name;
+        self.path = path;
+        self.size = size;
+        self.initialized = true;
+    }
+
+    fn total_width(&self) -> f32 {
+        ADD_FILE_CHECK_COL_W + self.name + self.path + self.size
+    }
+
+    fn resize_name(&mut self, delta: f32) {
+        self.name = (self.name + delta).clamp(ADD_FILE_NAME_MIN, ADD_FILE_NAME_MAX);
+    }
+
+    fn resize_path(&mut self, delta: f32) {
+        self.path = (self.path + delta).clamp(ADD_FILE_PATH_MIN, ADD_FILE_PATH_MAX);
+    }
+
+    fn resize_size(&mut self, delta: f32) {
+        self.size = (self.size + delta).clamp(ADD_FILE_SIZE_MIN, ADD_FILE_SIZE_MAX);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSelectionState {
+    None,
+    Partial,
+    All,
+}
+
+fn files_selection_state(files: &[DialogFileEntry]) -> FileSelectionState {
+    let selected = files.iter().filter(|f| f.selected).count();
+    if selected == 0 {
+        FileSelectionState::None
+    } else if selected == files.len() {
+        FileSelectionState::All
+    } else {
+        FileSelectionState::Partial
+    }
+}
+
+fn next_select_all_state(state: FileSelectionState) -> bool {
+    !matches!(state, FileSelectionState::All)
+}
+
 struct AddTorrentDialog {
     source: AddSource,
     info_hash: Option<InfoHash>,
@@ -192,6 +279,7 @@ struct AddTorrentDialog {
     total_size: Option<u64>,
     creation_date: Option<i64>,
     files: Vec<DialogFileEntry>,
+    file_cols: AddTorrentFileColumns,
     parse_error: Option<String>,
     resolved_meta: Option<(Metainfo, Vec<u8>)>,
     metadata_rx: Option<MagnetPreviewRx>,
@@ -311,6 +399,7 @@ pub struct PeercraftApp {
     focus_magnet_input: bool,
     show_preferences_modal: bool,
     show_about_modal: bool,
+    about_icon_texture: Option<egui::TextureHandle>,
     download_dir_input: String,
 
     // Live telemetry & logger
@@ -424,6 +513,7 @@ impl PeercraftApp {
             focus_magnet_input: false,
             show_preferences_modal: false,
             show_about_modal: false,
+            about_icon_texture: None,
             download_dir_input: dir_str,
             speed_history: VecDeque::with_capacity(SPEED_HISTORY_CAPACITY),
             last_sample_at: Instant::now(),
@@ -995,6 +1085,7 @@ impl PeercraftApp {
                     total_size: Some(total_size),
                     creation_date: meta.creation_date,
                     files,
+                    file_cols: AddTorrentFileColumns::default(),
                     parse_error: None,
                     resolved_meta: None,
                     metadata_rx: None,
@@ -1018,6 +1109,7 @@ impl PeercraftApp {
                     total_size: None,
                     creation_date: None,
                     files: Vec::new(),
+                    file_cols: AddTorrentFileColumns::default(),
                     parse_error: Some(err),
                     resolved_meta: None,
                     metadata_rx: None,
@@ -1049,6 +1141,7 @@ impl PeercraftApp {
                     total_size: magnet.exact_length,
                     creation_date: None,
                     files: Vec::new(),
+                    file_cols: AddTorrentFileColumns::default(),
                     parse_error: None,
                     resolved_meta: None,
                     metadata_rx: Some(rx),
@@ -3288,110 +3381,343 @@ impl PeercraftApp {
                                     );
                                 }
                                 if !dialog.files.is_empty() {
+                                    let selected_count =
+                                        dialog.files.iter().filter(|f| f.selected).count();
+                                    let selected_bytes: u64 = dialog
+                                        .files
+                                        .iter()
+                                        .filter(|f| f.selected)
+                                        .map(|f| f.size)
+                                        .sum();
                                     ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button("Select All").clicked() {
-                                            for f in &mut dialog.files {
-                                                f.selected = true;
-                                            }
-                                        }
-                                        if ui.small_button("Select None").clicked() {
-                                            for f in &mut dialog.files {
-                                                f.selected = false;
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                    egui::Frame::group(ui.style())
-                                        .fill(theme::surface_bg(dark))
-                                        .stroke(theme::hairline_stroke(dark))
-                                        .inner_margin(Margin::symmetric(8, 6))
-                                        .show(ui, |ui| {
-                                            let avail_w = ui.available_width();
-                                            let row_h = theme::table_row_height(font_size);
-                                            let check_w = 24.0;
-                                            let size_w = (82.0 * scale).round();
-                                            let spacing_x = 10.0;
-                                            let fixed_w = check_w + size_w + spacing_x * 3.0 + 14.0;
-                                            let flex_w = (avail_w - fixed_w).max(220.0);
-                                            let name_w = (flex_w * 0.44).round().max(110.0);
-                                            let path_w = (flex_w - name_w).round().max(110.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{selected_count} of {} file{} selected ({})",
+                                            dialog.files.len(),
+                                            if dialog.files.len() == 1 { "" } else { "s" },
+                                            format_bytes(selected_bytes),
+                                        ))
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                    );
+                                    ui.add_space(4.0);
+                                    theme::table_surface_frame(dark).show(ui, |ui| {
+                                        let outer_avail_w = ui.available_width();
+                                        dialog.file_cols.ensure_initialized(outer_avail_w, scale);
+                                        let header_h = theme::table_header_height(font_size);
+                                        let row_h = theme::table_row_height(font_size);
+                                        let content_w =
+                                            dialog.file_cols.total_width().max(outer_avail_w);
 
-                                            egui::ScrollArea::both()
-                                                .id_salt("add_torrent_files_scroll")
-                                                .min_scrolled_height((150.0 * scale).round())
-                                                .max_height((220.0 * scale).round())
-                                                .auto_shrink([false, false])
-                                                .show(ui, |ui| {
-                                                    egui::Grid::new("add_torrent_files_grid")
-                                                        .striped(true)
-                                                        .num_columns(4)
-                                                        .min_col_width(0.0)
-                                                        .spacing([spacing_x, 4.0])
-                                                        .show(ui, |ui| {
-                                                            ui.add_sized(
-                                                                [check_w, row_h],
-                                                                egui::Label::new("")
-                                                                    .selectable(false),
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt("add_torrent_files_hscroll")
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = 0.0;
+
+                                                // Sticky resizable header row with tri-state select-all checkbox.
+                                                let (header_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(content_w, header_h),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    header_rect,
+                                                    CornerRadius::ZERO,
+                                                    theme::panel_bg(dark),
+                                                );
+                                                ui.painter().hline(
+                                                    header_rect.x_range(),
+                                                    header_rect
+                                                        .bottom()
+                                                        .round_to_pixels(ui.pixels_per_point()),
+                                                    theme::hairline_stroke(dark),
+                                                );
+
+                                                let x0 = header_rect.left();
+                                                let x_name = x0 + ADD_FILE_CHECK_COL_W;
+                                                let x_path = x_name + dialog.file_cols.name;
+                                                let x_size = x_path + dialog.file_cols.path;
+                                                let x_end = x_size + dialog.file_cols.size;
+
+                                                // Header cell 0: tri-state select/deselect all checkbox.
+                                                let sel_state =
+                                                    files_selection_state(&dialog.files);
+                                                let mut header_checked =
+                                                    matches!(sel_state, FileSelectionState::All);
+                                                let is_indeterminate = matches!(
+                                                    sel_state,
+                                                    FileSelectionState::Partial
+                                                );
+                                                let check_rect = Rect::from_min_max(
+                                                    Pos2::new(x0, header_rect.top()),
+                                                    Pos2::new(x_name, header_rect.bottom()),
+                                                );
+                                                let check_resp = ui
+                                                    .scope_builder(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(check_rect)
+                                                            .layout(Layout::centered_and_justified(
+                                                                Direction::LeftToRight,
+                                                            )),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Checkbox::without_text(
+                                                                    &mut header_checked,
+                                                                )
+                                                                .indeterminate(is_indeterminate),
+                                                            )
+                                                            .on_hover_text(
+                                                                if matches!(
+                                                                    sel_state,
+                                                                    FileSelectionState::All
+                                                                ) {
+                                                                    "Deselect all files"
+                                                                } else {
+                                                                    "Select all files"
+                                                                },
+                                                            )
+                                                        },
+                                                    )
+                                                    .inner;
+                                                if check_resp.changed() {
+                                                    let target = next_select_all_state(sel_state);
+                                                    for f in &mut dialog.files {
+                                                        f.selected = target;
+                                                    }
+                                                }
+
+                                                // Static divider after checkbox column.
+                                                ui.painter().vline(
+                                                    x_name.round_to_pixels(ui.pixels_per_point()),
+                                                    header_rect.y_range().shrink(3.0),
+                                                    theme::hairline_stroke(dark),
+                                                );
+
+                                                // Header labels for Name, Path, Size (strictly clipped).
+                                                for (label, left, right, right_align) in [
+                                                    ("Name", x_name, x_path, false),
+                                                    ("Path", x_path, x_size, false),
+                                                    ("Size", x_size, x_end, true),
+                                                ] {
+                                                    let cell_rect = Rect::from_min_max(
+                                                        Pos2::new(left, header_rect.top()),
+                                                        Pos2::new(right, header_rect.bottom()),
+                                                    );
+                                                    let layout = if right_align {
+                                                        Layout::right_to_left(Align::Center)
+                                                    } else {
+                                                        Layout::left_to_right(Align::Center)
+                                                    };
+                                                    ui.scope_builder(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(cell_rect)
+                                                            .layout(layout),
+                                                        |ui| {
+                                                            ui.set_clip_rect(
+                                                                cell_rect.intersect(ui.clip_rect()),
                                                             );
-                                                            ui.add_sized(
-                                                                [name_w, row_h],
+                                                            ui.add_space(theme::CELL_PAD_X);
+                                                            ui.add(
                                                                 egui::Label::new(
-                                                                    RichText::new("Name").strong(),
+                                                                    RichText::new(label).strong(),
                                                                 )
                                                                 .selectable(false)
-                                                                .halign(Align::LEFT),
+                                                                .truncate(),
                                                             );
-                                                            ui.add_sized(
-                                                                [path_w, row_h],
-                                                                egui::Label::new(
-                                                                    RichText::new("Path").strong(),
-                                                                )
-                                                                .selectable(false)
-                                                                .halign(Align::LEFT),
-                                                            );
-                                                            ui.add_sized(
-                                                                [size_w, row_h],
-                                                                egui::Label::new(
-                                                                    RichText::new("Size").strong(),
-                                                                )
-                                                                .selectable(false)
-                                                                .halign(Align::RIGHT),
-                                                            );
-                                                            ui.end_row();
-                                                            for f in &mut dialog.files {
-                                                                ui.checkbox(&mut f.selected, "");
-                                                                ui.add_sized(
-                                                                    [name_w, row_h],
-                                                                    egui::Label::new(&f.name)
-                                                                        .selectable(false)
-                                                                        .truncate()
-                                                                        .halign(Align::LEFT),
-                                                                )
-                                                                .on_hover_text(&f.name);
-                                                                ui.add_sized(
-                                                                    [path_w, row_h],
-                                                                    egui::Label::new(&f.path)
-                                                                        .selectable(false)
-                                                                        .truncate()
-                                                                        .halign(Align::LEFT),
-                                                                )
-                                                                .on_hover_text(&f.path);
-                                                                ui.add_sized(
-                                                                    [size_w, row_h],
-                                                                    egui::Label::new(format_bytes(
-                                                                        f.size,
-                                                                    ))
-                                                                    .selectable(false)
-                                                                    .halign(Align::RIGHT),
+                                                        },
+                                                    );
+                                                }
+
+                                                // Draggable column resize handles at Name|Path, Path|Size, and Size right edge.
+                                                for (handle_idx, handle_x) in
+                                                    [(0usize, x_path), (1usize, x_size), (2usize, x_end)]
+                                                {
+                                                    let handle_rect = Rect::from_center_size(
+                                                        Pos2::new(handle_x, header_rect.center().y),
+                                                        Vec2::new(8.0, header_h),
+                                                    );
+                                                    let handle_id = ui
+                                                        .id()
+                                                        .with(("add_file_col_resize", handle_idx));
+                                                    let resp = ui
+                                                        .interact(
+                                                            handle_rect,
+                                                            handle_id,
+                                                            Sense::drag(),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            CursorIcon::ResizeHorizontal,
+                                                        );
+                                                    let active = resp.dragged() || resp.hovered();
+                                                    let stroke = if active {
+                                                        Stroke::new(2.0_f32, theme::SELECTION_BG)
+                                                    } else {
+                                                        theme::hairline_stroke(dark)
+                                                    };
+                                                    ui.painter().vline(
+                                                        handle_x
+                                                            .round_to_pixels(ui.pixels_per_point()),
+                                                        header_rect.y_range().shrink(2.0),
+                                                        stroke,
+                                                    );
+                                                    if resp.dragged() {
+                                                        let dx = resp.drag_delta().x;
+                                                        match handle_idx {
+                                                            0 => dialog.file_cols.resize_name(dx),
+                                                            1 => dialog.file_cols.resize_path(dx),
+                                                            _ => dialog.file_cols.resize_size(dx),
+                                                        }
+                                                    }
+                                                }
+
+                                                // Vertically scrollable striped file rows.
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("add_torrent_files_vscroll")
+                                                    .min_scrolled_height((140.0 * scale).round())
+                                                    .max_height((210.0 * scale).round())
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                                        for (idx, f) in
+                                                            dialog.files.iter_mut().enumerate()
+                                                        {
+                                                            let (row_rect, _) = ui
+                                                                .allocate_exact_size(
+                                                                    Vec2::new(content_w, row_h),
+                                                                    Sense::hover(),
                                                                 );
-                                                                ui.end_row();
-                                                            }
-                                                        });
-                                                    // Bottom padding ensures a horizontal scrollbar never overlaps the last row.
-                                                    ui.add_space(16.0);
-                                                });
-                                        });
+                                                            let hovered =
+                                                                ui.rect_contains_pointer(row_rect);
+                                                            let bg = if hovered {
+                                                                theme::table_hover_bg(dark)
+                                                            } else if idx % 2 == 0 {
+                                                                theme::table_row_even(dark)
+                                                            } else {
+                                                                theme::table_row_odd(dark)
+                                                            };
+                                                            ui.painter().rect_filled(
+                                                                row_rect,
+                                                                CornerRadius::ZERO,
+                                                                bg,
+                                                            );
+
+                                                            let rx0 = row_rect.left();
+                                                            let rx_name =
+                                                                rx0 + ADD_FILE_CHECK_COL_W;
+                                                            let rx_path =
+                                                                rx_name + dialog.file_cols.name;
+                                                            let rx_size =
+                                                                rx_path + dialog.file_cols.path;
+                                                            let rx_end =
+                                                                rx_size + dialog.file_cols.size;
+
+                                                            let row_check_rect = Rect::from_min_max(
+                                                                Pos2::new(rx0, row_rect.top()),
+                                                                Pos2::new(
+                                                                    rx_name,
+                                                                    row_rect.bottom(),
+                                                                ),
+                                                            );
+                                                            ui.scope_builder(
+                                                                egui::UiBuilder::new()
+                                                                    .max_rect(row_check_rect)
+                                                                    .layout(
+                                                                        Layout::centered_and_justified(
+                                                                            Direction::LeftToRight,
+                                                                        ),
+                                                                    ),
+                                                                |ui| {
+                                                                    ui.add(
+                                                                        egui::Checkbox::without_text(
+                                                                            &mut f.selected,
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            );
+
+                                                            let name_rect = Rect::from_min_max(
+                                                                Pos2::new(rx_name, row_rect.top()),
+                                                                Pos2::new(
+                                                                    rx_path,
+                                                                    row_rect.bottom(),
+                                                                ),
+                                                            );
+                                                            ui.scope_builder(
+                                                                egui::UiBuilder::new()
+                                                                    .max_rect(name_rect)
+                                                                    .layout(Layout::left_to_right(
+                                                                        Align::Center,
+                                                                    )),
+                                                                |ui| {
+                                                                    ui.set_clip_rect(
+                                                                        name_rect.intersect(
+                                                                            ui.clip_rect(),
+                                                                        ),
+                                                                    );
+                                                                    theme::table_cell_left(
+                                                                        ui, &f.name, false,
+                                                                    )
+                                                                    .on_hover_text(&f.name);
+                                                                },
+                                                            );
+
+                                                            let path_rect = Rect::from_min_max(
+                                                                Pos2::new(rx_path, row_rect.top()),
+                                                                Pos2::new(
+                                                                    rx_size,
+                                                                    row_rect.bottom(),
+                                                                ),
+                                                            );
+                                                            ui.scope_builder(
+                                                                egui::UiBuilder::new()
+                                                                    .max_rect(path_rect)
+                                                                    .layout(Layout::left_to_right(
+                                                                        Align::Center,
+                                                                    )),
+                                                                |ui| {
+                                                                    ui.set_clip_rect(
+                                                                        path_rect.intersect(
+                                                                            ui.clip_rect(),
+                                                                        ),
+                                                                    );
+                                                                    theme::table_cell_left(
+                                                                        ui, &f.path, false,
+                                                                    )
+                                                                    .on_hover_text(&f.path);
+                                                                },
+                                                            );
+
+                                                            let size_rect = Rect::from_min_max(
+                                                                Pos2::new(rx_size, row_rect.top()),
+                                                                Pos2::new(
+                                                                    rx_end,
+                                                                    row_rect.bottom(),
+                                                                ),
+                                                            );
+                                                            ui.scope_builder(
+                                                                egui::UiBuilder::new()
+                                                                    .max_rect(size_rect)
+                                                                    .layout(Layout::left_to_right(
+                                                                        Align::Center,
+                                                                    )),
+                                                                |ui| {
+                                                                    ui.set_clip_rect(
+                                                                        size_rect.intersect(
+                                                                            ui.clip_rect(),
+                                                                        ),
+                                                                    );
+                                                                    theme::table_cell_right(
+                                                                        ui,
+                                                                        &format_bytes(f.size),
+                                                                        false,
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                        ui.add_space(6.0);
+                                                    });
+                                            });
+                                    });
                                 }
                             });
                         });
@@ -3893,8 +4219,29 @@ impl PeercraftApp {
         }
 
         if self.show_about_modal {
+            if self.about_icon_texture.is_none() {
+                if let Some(color_image) = crate::app_icon_color_image() {
+                    let handle = ctx.load_texture(
+                        "peercraft_about_icon",
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.about_icon_texture = Some(handle);
+                }
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.show_about_modal = false;
+            }
+        }
+
+        if self.show_about_modal {
             let mut open = true;
-            let about_w = (420.0 * modal_scale).round().min(600.0).min(max_modal_w);
+            let about_w = (360.0 * modal_scale)
+                .round()
+                .clamp(340.0, 480.0)
+                .min(max_modal_w);
+            let icon_sz = (88.0 * modal_scale).round().clamp(80.0, 96.0);
+            let about_icon = self.about_icon_texture.as_ref().map(|t| t.id());
             egui::Window::new("About PeerCraft")
                 .title_bar(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -3903,34 +4250,66 @@ impl PeercraftApp {
                 .fixed_size(Vec2::new(about_w, 0.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    theme::modal_header_banner(
-                        ui,
-                        "PeerCraft",
-                        Some(concat!("v", env!("CARGO_PKG_VERSION"))),
-                    );
-                    ui.add_space(8.0);
-                    ui.label("Pure-Rust, engine-first desktop BitTorrent client.");
-                    ui.add_space(6.0);
-                    egui::Grid::new("about_modal_grid")
-                        .num_columns(2)
-                        .min_col_width(96.0)
-                        .spacing([10.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label("Version:");
-                            ui.monospace(env!("CARGO_PKG_VERSION"));
-                            ui.end_row();
-                            ui.label("Architecture:");
-                            ui.monospace("bt-core / bt-net / bt-storage / bt-engine / bt-ui");
-                            ui.end_row();
-                        });
-                    ui.add_space(10.0);
+                    ui.set_width(ui.available_width());
+                    let body_sz = theme::body_font_size(ui);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+                        if let Some(tex_id) = about_icon {
+                            ui.add(
+                                egui::Image::new((tex_id, Vec2::splat(icon_sz)))
+                                    .fit_to_exact_size(Vec2::splat(icon_sz)),
+                            );
+                            ui.add_space(10.0);
+                        }
+                        ui.label(
+                            RichText::new("PeerCraft")
+                                .size((body_sz + 7.0).round())
+                                .strong(),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new("Pure-Rust, engine-first desktop BitTorrent client.")
+                                .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("bt-core · bt-net · bt-storage · bt-engine · bt-ui")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("IP Geolocation by DB-IP (db-ip.com)")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(12.0);
+                    });
                     ui.separator();
-                    ui.add_space(4.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(theme::primary_button("Close")).clicked() {
+                    ui.add_space(6.0);
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .add_sized(
+                                [92.0, (body_sz + 12.0).round().max(26.0)],
+                                theme::primary_button("Close"),
+                            )
+                            .clicked()
+                        {
                             self.show_about_modal = false;
                         }
                     });
+                    ui.add_space(2.0);
                 });
             if !open {
                 self.show_about_modal = false;
@@ -5555,8 +5934,20 @@ fn render_peers_tab(
                             });
                             row.col(|ui| {
                                 ui.add_space(theme::CELL_PAD_X);
-                                let full_name = flags::country_name(&p.country);
-                                flags::inline_flag(ui, &p.country).on_hover_text(full_name);
+                                if flags::is_known_country_or_lan(&p.country) {
+                                    let full_name = flags::country_name(&p.country);
+                                    flags::inline_flag(ui, &p.country).on_hover_text(full_name);
+                                } else {
+                                    let dim_color = if is_sel {
+                                        Color32::WHITE
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(RichText::new("--").color(dim_color))
+                                            .selectable(false),
+                                    );
+                                }
                             });
                             row.col(|ui| {
                                 theme::table_cell_left(ui, &p.client, is_sel);
@@ -6592,12 +6983,15 @@ mod tests {
     use crate::theme;
 
     use super::{
-        apply_selection_nav, downloading_pill_colors, format_rate_limit, format_status_bar_text,
-        format_swarm_count, matches_search_query, should_pause_on_toggle, slice_char_range,
-        sort_peers, sort_trackers, speed_graph_palette, speed_plot_y_ceiling,
-        speed_sample_from_snapshot, splice_char_range, step_selection, table_row_tail_fill,
-        toggle_sort, torrent_peer_counts, torrent_seed_counts, PeerSortColumn, SelectionNav,
-        SpeedSample, TorrentSelection, TrackerSortColumn, MIN_SPEED_Y_CEILING_BPS,
+        apply_selection_nav, downloading_pill_colors, files_selection_state, format_rate_limit,
+        format_status_bar_text, format_swarm_count, matches_search_query, next_select_all_state,
+        should_pause_on_toggle, slice_char_range, sort_peers, sort_trackers, speed_graph_palette,
+        speed_plot_y_ceiling, speed_sample_from_snapshot, splice_char_range, step_selection,
+        table_row_tail_fill, toggle_sort, torrent_peer_counts, torrent_seed_counts,
+        AddTorrentFileColumns, DialogFileEntry, FileSelectionState, PeerSortColumn, SelectionNav,
+        SpeedSample, TorrentSelection, TrackerSortColumn, ADD_FILE_NAME_MAX, ADD_FILE_NAME_MIN,
+        ADD_FILE_PATH_MAX, ADD_FILE_PATH_MIN, ADD_FILE_SIZE_MAX, ADD_FILE_SIZE_MIN,
+        MIN_SPEED_Y_CEILING_BPS,
     };
 
     #[test]
@@ -7471,5 +7865,71 @@ mod tests {
         let cursor3 = splice_char_range(&mut s, 11, 20, "");
         assert_eq!(s, "magnet:?dn=&xt=abc");
         assert_eq!(cursor3, 11);
+    }
+
+    #[test]
+    fn add_torrent_file_columns_initialize_and_clamp_resize_bounds() {
+        let mut cols = AddTorrentFileColumns::default();
+        cols.ensure_initialized(560.0, 1.0);
+        assert!(cols.initialized);
+        let init_name = cols.name;
+        let init_path = cols.path;
+        let init_size = cols.size;
+        assert!((ADD_FILE_NAME_MIN..=ADD_FILE_NAME_MAX).contains(&init_name));
+        assert!((ADD_FILE_PATH_MIN..=ADD_FILE_PATH_MAX).contains(&init_path));
+        assert!((ADD_FILE_SIZE_MIN..=ADD_FILE_SIZE_MAX).contains(&init_size));
+
+        // Second call preserves user-resized widths while dialog stays open.
+        cols.resize_name(40.0);
+        cols.resize_path(-20.0);
+        cols.resize_size(16.0);
+        let resized = cols;
+        cols.ensure_initialized(800.0, 1.2);
+        assert_eq!(cols, resized);
+
+        // Extreme drags clamp cleanly to min/max bounds without underflow or overlap.
+        cols.resize_name(-10_000.0);
+        assert_eq!(cols.name, ADD_FILE_NAME_MIN);
+        cols.resize_name(10_000.0);
+        assert_eq!(cols.name, ADD_FILE_NAME_MAX);
+
+        cols.resize_path(-10_000.0);
+        assert_eq!(cols.path, ADD_FILE_PATH_MIN);
+        cols.resize_path(10_000.0);
+        assert_eq!(cols.path, ADD_FILE_PATH_MAX);
+
+        cols.resize_size(-10_000.0);
+        assert_eq!(cols.size, ADD_FILE_SIZE_MIN);
+        cols.resize_size(10_000.0);
+        assert_eq!(cols.size, ADD_FILE_SIZE_MAX);
+    }
+
+    #[test]
+    fn add_torrent_header_tristate_selection_tracks_all_partial_none_and_toggles() {
+        let mut files = vec![
+            DialogFileEntry {
+                name: "a.mkv".to_owned(),
+                path: "pack/a.mkv".to_owned(),
+                size: 100,
+                selected: true,
+            },
+            DialogFileEntry {
+                name: "b.mkv".to_owned(),
+                path: "pack/b.mkv".to_owned(),
+                size: 200,
+                selected: true,
+            },
+        ];
+
+        assert_eq!(files_selection_state(&files), FileSelectionState::All);
+        assert!(!next_select_all_state(FileSelectionState::All));
+
+        files[0].selected = false;
+        assert_eq!(files_selection_state(&files), FileSelectionState::Partial);
+        assert!(next_select_all_state(FileSelectionState::Partial));
+
+        files[1].selected = false;
+        assert_eq!(files_selection_state(&files), FileSelectionState::None);
+        assert!(next_select_all_state(FileSelectionState::None));
     }
 }

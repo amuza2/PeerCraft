@@ -132,6 +132,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## License
+## Offline GeoIP Database (Optional)
+
+PeerCraft resolves peer country flags locally using a compact binary prefix database (`geoip.bin`, format `PCGEOIP1`). Build it from a [DB-IP Country Lite](https://db-ip.com/db/download/ip-to-country-lite) CSV using the stdlib-only converter:
+
+```bash
+python3 scripts/build-geoip.py dbip-country-lite-YYYY-MM.csv.gz assets/geoip/geoip.bin
+```
+
+Place `geoip.bin` in `~/.config/peercraft/geoip.bin` (`%APPDATA%\PeerCraft\geoip.bin` on Windows) or alongside the binary under `assets/geoip/geoip.bin`. When no database is present, local peers display `LAN` and public peers display `--`.
+
+## License & Attribution
 
 This project is licensed under the [MIT License](LICENSE).
+
+Optional offline GeoIP data: IP Geolocation by DB-IP ([db-ip.com](https://db-ip.com)), licensed under CC BY 4.0.

@@ -52,6 +52,10 @@ for size in 16 32 48 64 256 512; do
     fi
 done
 
+if [[ -f "$REPO_ROOT/assets/geoip/geoip.bin" ]]; then
+    install -Dm644 "$REPO_ROOT/assets/geoip/geoip.bin" "$APPDIR/usr/share/peercraft/geoip.bin"
+fi
+
 mkdir -p "$APPDIR/usr/share/applications"
 cat > "$APPDIR/usr/share/applications/peercraft.desktop" << 'EOF'
 [Desktop Entry]

@@ -39,6 +39,10 @@ if [[ -f "$REPO_ROOT/assets/icons/peercraft-256.png" ]]; then
     install -Dm644 "$REPO_ROOT/assets/icons/peercraft-256.png" "$PIXMAPS_DIR/peercraft.png"
 fi
 
+if [[ -f "$REPO_ROOT/assets/geoip/geoip.bin" ]]; then
+    install -Dm644 "$REPO_ROOT/assets/geoip/geoip.bin" "$PREFIX/share/peercraft/geoip.bin"
+fi
+
 mkdir -p "$APPS_DIR"
 cat > "$APPS_DIR/peercraft.desktop" << EOF
 [Desktop Entry]
@@ -64,8 +68,14 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$ICONS_DIR" >/dev/null 2>&1 || true
 fi
 
+# Clear KDE Plasma icon cache so updated hicolor icons appear immediately.
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+rm -f "$CACHE_DIR/icon-cache.kcache" "$HOME/.cache/icon-cache.kcache"
+
 if command -v kbuildsycoca6 >/dev/null 2>&1; then
     kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+    kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
 fi
 
 echo "Installed PeerCraft to $BIN_DIR/peercraft and $APPS_DIR/peercraft.desktop"

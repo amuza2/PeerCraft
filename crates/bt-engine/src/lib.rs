@@ -6,6 +6,7 @@
 //! - a `broadcast` event stream (`EngineEvent`) for observers/tests.
 
 pub mod choker;
+pub mod geoip;
 mod magnet;
 pub mod rate_limit;
 pub mod session;
@@ -26,12 +27,12 @@ use bt_core::extension::{
 };
 use bt_core::{
     blocks_for_piece, clamp_transfer_history_days, compute_piece_priorities, decode_peer_id,
-    lookup_country, normalize_ip, normalize_socket_addr, sanitize_client_version, utc_day_index,
-    AddTorrentOptions, BencodeValue, Bitfield, BlockSpec, EncryptionMode, EngineCommand,
-    EngineEvent, EngineSettings, EngineSnapshot, FileMode, FilePriority, FileSnapshot, InfoHash,
-    MagnetLink, Metainfo, PeerId, PeerMessage, PeerSnapshot, PeerState, PiecePicker, ProxyType,
-    SpeedWindow, StreamCursor, TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus,
-    TrackerSnapshot, TransferHistory, TransportMode, DEFAULT_BLOCK_SIZE,
+    normalize_ip, normalize_socket_addr, sanitize_client_version, utc_day_index, AddTorrentOptions,
+    BencodeValue, Bitfield, BlockSpec, EncryptionMode, EngineCommand, EngineEvent, EngineSettings,
+    EngineSnapshot, FileMode, FilePriority, FileSnapshot, InfoHash, MagnetLink, Metainfo, PeerId,
+    PeerMessage, PeerSnapshot, PeerState, PiecePicker, ProxyType, SpeedWindow, StreamCursor,
+    TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
+    TransferHistory, TransportMode, DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
     announce_counted_with_proxy, announce_with_proxy, bind_tcp_v6_only, bind_udp_v6_only,
@@ -47,6 +48,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use crate::choker::{Choker, RECHOKE_INTERVAL};
+pub use crate::geoip::{
+    default_geoip_search_paths, GeoIpResolver, SharedGeoIp, GEOIP_CACHE_CAPACITY,
+};
 use crate::magnet::{
     dedup_tracker_urls, log_event, spawn_metadata_fetcher, timestamp_hms, MetadataControl,
     MetadataFetchContext, MetadataOutcome, MetadataProgress,
@@ -682,6 +686,7 @@ struct EngineResources {
     listen_port: u16,
     listen_port_v6: Option<u16>,
     proxy: SharedProxy,
+    geoip: SharedGeoIp,
 }
 
 /// RAII guard for engine-wide active peer connections (`max_global_connections`).
@@ -753,6 +758,7 @@ pub struct EngineHandle {
     settings: SharedSettings,
     up_limiter: TokenBucketLimiter,
     utp_mux: Option<UtpMux>,
+    geoip: SharedGeoIp,
 }
 
 impl EngineHandle {
@@ -941,6 +947,7 @@ impl EngineHandle {
         let settings = Arc::clone(&self.settings);
         let utp_mux = self.utp_mux.clone();
         let wire_counters = self.traffic.wire();
+        let geoip = Arc::clone(&self.geoip);
         let event_tx = self.event_tx.clone();
         tokio::spawn(async move {
             let res = match MagnetLink::parse(&uri) {
@@ -956,6 +963,7 @@ impl EngineHandle {
                             settings,
                             utp_mux,
                             wire_counters,
+                            geoip,
                         },
                         &event_tx,
                     )
@@ -1065,6 +1073,8 @@ struct SharedDownloadState {
     listen_port_v6: Option<u16>,
     /// Engine-wide active proxy configuration (kept in sync with `EngineSettings`).
     proxy: SharedProxy,
+    /// Engine-wide offline GeoIP resolver with bounded lookup cache.
+    geoip: SharedGeoIp,
     have_tx: broadcast::Sender<u32>,
     block_event_tx: broadcast::Sender<BlockEvent>,
     peer_feed_tx: broadcast::Sender<SocketAddr>,
@@ -2332,6 +2342,13 @@ impl TorrentEngine {
         let (lsd_announce_tx, lsd_announce_rx) = mpsc::channel::<InfoHash>(128);
         let (local_limit_tx, _) = watch::channel(initial_settings.limit_local_peer_bandwidth);
         let (transport_mode_tx, _) = watch::channel(initial_effective_transport);
+        let geoip: SharedGeoIp = Arc::new(GeoIpResolver::load_default(session_path.as_deref()));
+        if let Some(msg) = geoip.startup_log_message() {
+            let _ = event_tx.send(EngineEvent::Log {
+                info_hash: None,
+                message: format!("[{}] {msg}", magnet::timestamp_hms()),
+            });
+        }
         let engine_res = EngineResources {
             global_conns: Arc::new(AtomicUsize::new(0)),
             tracker_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TRACKER_ANNOUNCES)),
@@ -2354,6 +2371,7 @@ impl TorrentEngine {
             listen_port: effective_port,
             listen_port_v6,
             proxy: Arc::new(Mutex::new(initial_proxy.clone())),
+            geoip,
         };
         let shared_settings: SharedSettings = Arc::new(Mutex::new(initial_settings));
 
@@ -4683,6 +4701,7 @@ impl TorrentEngine {
                                                     settings: Arc::clone(&settings_coord),
                                                     utp_mux: res_coord.utp_mux.clone(),
                                                     wire_counters: res_coord.traffic.wire(),
+                                                    geoip: Arc::clone(&res_coord.geoip),
                                                 },
                                                 meta_tx.clone(),
                                                 meta_progress_tx.clone(),
@@ -5482,6 +5501,7 @@ impl TorrentEngine {
             settings: shared_settings,
             up_limiter: engine_res.up_limiter,
             utp_mux: engine_res.utp_mux.clone(),
+            geoip: Arc::clone(&engine_res.geoip),
         }
     }
 }
@@ -6015,6 +6035,7 @@ fn build_shared_state(
         listen_port: res.listen_port,
         listen_port_v6: res.listen_port_v6,
         proxy: res.proxy,
+        geoip: res.geoip,
         have_tx,
         block_event_tx,
         peer_feed_tx,
@@ -6365,6 +6386,7 @@ fn handle_add_magnet(
                         settings: Arc::clone(settings),
                         utp_mux: res.utp_mux.clone(),
                         wire_counters: res.traffic.wire(),
+                        geoip: Arc::clone(&res.geoip),
                     },
                     meta_tx.clone(),
                     meta_progress_tx.clone(),
@@ -7188,6 +7210,7 @@ fn evaluate_queue(
                         settings: Arc::clone(settings_coord),
                         utp_mux: res_coord.utp_mux.clone(),
                         wire_counters: res_coord.traffic.wire(),
+                        geoip: Arc::clone(&res_coord.geoip),
                     },
                     meta_tx.clone(),
                     meta_progress_tx.clone(),
@@ -8598,7 +8621,8 @@ async fn handle_inbound_seeding_peer(
     let is_utp = conn.transport_kind() == "uTP";
     let transport = conn.transport_kind().to_owned();
     let client_name = decode_peer_id(conn.remote_peer_id());
-    let country = lookup_country(addr.ip()).to_owned();
+    let geoip = Arc::clone(&lock_state(&shared).geoip);
+    let country = geoip.lookup_country_code(addr.ip());
     let (
         num_pieces,
         bitfield_bytes,
@@ -10512,7 +10536,8 @@ async fn run_peer_session(
     }
     let transport = conn.transport_kind().to_owned();
     let client_name = decode_peer_id(conn.remote_peer_id());
-    let country = lookup_country(addr.ip()).to_owned();
+    let geoip = Arc::clone(&lock_state(&shared).geoip);
+    let country = geoip.lookup_country_code(addr.ip());
     if fell_back_plaintext {
         log_event(
             &event_tx,
@@ -13911,6 +13936,7 @@ mod tests {
             listen_port: 0,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
         let shared = build_shared_state(
             meta,
@@ -14195,6 +14221,7 @@ mod tests {
             listen_port: 0,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
         build_shared_state(
             meta,
@@ -15707,6 +15734,7 @@ mod tests {
             listen_port: 0,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
 
         let public_shared = build_shared_state(
@@ -16464,6 +16492,7 @@ mod tests {
             listen_port: 0,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
         let shared = build_shared_state(
             meta,
@@ -16600,6 +16629,7 @@ mod tests {
             listen_port: 0,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
         let shared = build_shared_state(
             meta,
@@ -16826,6 +16856,7 @@ mod tests {
             listen_port: 0,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
         let shared = build_shared_state(
             meta,
@@ -16987,6 +17018,7 @@ mod tests {
             listen_port: 0,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
         let shared = build_shared_state(
             meta.clone(),
@@ -17112,6 +17144,7 @@ mod tests {
             listen_port,
             listen_port_v6: None,
             proxy: Arc::new(Mutex::new(None)),
+            geoip: Arc::new(GeoIpResolver::empty()),
         };
         let shared = build_shared_state(
             meta,
@@ -17576,6 +17609,7 @@ mod tests {
                 settings: test_settings,
                 utp_mux: None,
                 wire_counters: wire,
+                geoip: Arc::new(GeoIpResolver::empty()),
             },
             &event_tx,
         )
@@ -18633,6 +18667,7 @@ mod tests {
                 settings: Arc::clone(&settings),
                 utp_mux: None,
                 wire_counters: Arc::new(WireCounters::new()),
+                geoip: Arc::new(GeoIpResolver::empty()),
             },
             meta_tx,
             progress_tx,

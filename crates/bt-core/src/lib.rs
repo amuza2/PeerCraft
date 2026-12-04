@@ -29,7 +29,7 @@ pub use engine::{
     AddTorrentOptions, EngineCommand, EngineEvent, EngineSnapshot, FilePriority, FileSnapshot,
     PeerSnapshot, TorrentPriority, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
 };
-pub use geoip::lookup_country;
+pub use geoip::{resolve_country_code, resolve_peer_location, GeoIpDb, GeoIpError, PeerLocation};
 pub use history::{
     clamp_transfer_history_days, utc_day_index, TransferHistory, DEFAULT_TRANSFER_HISTORY_DAYS,
     MAX_TRANSFER_HISTORY_DAYS, SECONDS_PER_DAY, TRANSFER_HISTORY_ALL_TIME,
