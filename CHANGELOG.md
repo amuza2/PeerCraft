@@ -5,6 +5,30 @@ All notable changes to **PeerCraft** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-04
+
+### Added
+- **Offline Binary-Search GeoIP Resolver (`bt-core`, `bt-engine`, `scripts/build-geoip.py`)**
+  - Replaced the coarse `/8` first-octet country heuristic with a pure, zero-I/O `PCGEOIP1` binary-search prefix table (`bt-core/src/geoip.rs`) supporting IPv4, IPv6, and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) addresses, strict binary integrity checks, and special/non-routable IPv4/IPv6 range classification (`LAN` vs. unmapped `--`).
+  - Added startup `geoip.bin` loading in `bt-engine` (checking user config dir first, then executable-relative `assets/geoip/geoip.bin` / `geoip.bin`) with a bounded 4096-entry per-IP lookup cache.
+  - Added `scripts/build-geoip.py` (Python stdlib only) to convert DB-IP Country Lite `.csv` / `.csv.gz` datasets into merged `PCGEOIP1` `geoip.bin` files, with `"IP Geolocation by DB-IP (db-ip.com)"` attribution in **About** and `LICENSE`.
+- **Expanded Vector Country Flags (`bt-ui`)**
+  - Replaced the ~35-country flag `match` in `flags.rs` with a data-driven `FlagPattern` renderer covering ~195+ ISO-3166-1 sovereign country codes, full ISO country name tooltips, and clean `"--"` rendering for unmapped IPs.
+- **Add New Torrent Table Controls (`bt-ui`)**
+  - Added draggable column resize handles to the **Torrent Contents** header and a tri-state header checkbox (checked / indeterminate / unchecked) to select or deselect all files in one click.
+
+### Changed
+- **Centered About Window (`bt-ui`)**
+  - Redesigned **Help → About** with a centered layout featuring the PeerCraft app icon, bold title, live `env!("CARGO_PKG_VERSION")` (fixing the stale `v0.3.1` display), wrapped crate architecture summary, and DB-IP credit.
+- **Bandwidth Preferences Alignment (`bt-ui`)**
+  - Standardized label column widths across all three **Preferences → Bandwidth** cards so every numeric input textbox aligns cleanly in a single vertical column.
+- **Pirate Parrot Branding (`assets/icons`, `bt-ui`)**
+  - Updated PeerCraft's desktop, window, `.ico`, `.icns`, and system tray icons to the transparent-corner engraved pirate parrot squircle artwork.
+
+### Fixed
+- **Linux Desktop Icon Refresh (`scripts/install-linux.sh`)**
+  - Updated `scripts/install-linux.sh` to resolve icons from both repo (`assets/icons`) and release tarball (`icons/`) layouts, remove stale `peercraft.svg` files, and clear `~/.cache/icon-cache.kcache` alongside `kbuildsycoca6 --noincremental` for immediate KDE Plasma icon updates.
+
 ## [0.3.2] - 2026-12-04
 
 ### Added
