@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icons/peercraft-128.png" alt="PeerCraft logo" width="128" height="128" />
+  <img src="assets/icons/peercraft-256.png" alt="PeerCraft logo" width="256" height="256" />
 </p>
 
 # PeerCraft
